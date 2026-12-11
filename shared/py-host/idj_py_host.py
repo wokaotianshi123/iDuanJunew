@@ -1,0 +1,478 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""iDuanJu 桌面端 Python 宿主（stdio JSON-RPC）。
+
+为什么要有这个文件：桌面端没有内嵌 CPython（iOS 有 `Packages/PythonHost`，Android
+有 Chaquopy），`py:` 源要跑起来只有两条路——引 pyo3/rustpython，或者**起一个 python
+子进程**。第二条是 guoappxp 已经验证过的做法，许可同为 GPL-3.0，所以这里把它的
+宿主协议对齐后重写了一份，只做 iDuanJu 需要的部分。
+
+协议（与 guoappxp `py_spider_host.py --rpc` 逐字节兼容，宿主可互换）：
+
+    请求  {"id": 1, "method": "call", "params": {"path": "...", "request": {...}}}
+    回包  {"id": 1, "ok": true, "data": ...} / {"id": 1, "ok": false, "error": "..."}
+    method: status | validate | call | dispose | disposeAll
+
+宿主回调（本文件的扩展，iDuanJu 的 `_idj_host` ABI 需要；guoappxp 的源不会触发）：
+
+    子进程 → 父进程  {"host": 7, "call": "http", "args": "{...}"}
+    父进程 → 子进程  {"hostResult": 7, "ok": true, "data": ...}
+
+两处必须照抄的工程细节（都是真机上踩出来的）：
+
+1. **stdout 与日志分流**：脚本 `print` 和 RPC 共用 stdout 时，中文 Windows 的 cp936
+   会让父进程按 UTF-8 解码失败并中断整个 stream；匿名管道只有几 KB，脚本打满就
+   死在 print 里。所以先把真 stdout 复制一份专给 RPC，再把 fd 1 指向 stderr。
+2. **stdin 按字节读**：中文 Windows 文本模式会把请求里的中文路径解成乱码，
+   蜘蛛文件直接找不到。
+
+用法：`python idj_py_host.py --rpc`，父进程负责写请求、读回包。
+"""
+
+import ast
+import base64
+import importlib.util
+import json
+import os
+import queue
+import sys
+import threading
+import traceback
+import types
+
+# 桌面端脚本库：`shared/tvbox/py` 放到 sys.path，TVBox 方言的 `from base.spider import Spider`
+# 才能导入；`ios_site/` 那套 requests/lxml/Crypto shim 是纯 Python，桌面端同样可用。
+_TVBOX_PY = os.environ.get("IDJ_TVBOX_PY") or ""
+if _TVBOX_PY:
+    for _entry in (_TVBOX_PY, os.path.join(_TVBOX_PY, "ios_site")):
+        if os.path.isdir(_entry) and _entry not in sys.path:
+            sys.path.insert(0, _entry)
+
+# 小果 py 源的核心方法（缺失即不可用）。缺省方法由 _fill_defaults 补空实现。
+CORE_METHODS = (
+    "getName",
+    "init",
+    "homeContent",
+    "homeVideoContent",
+    "categoryContent",
+    "detailContent",
+    "searchContent",
+    "playerContent",
+)
+DEFAULTED_METHODS = (
+    "getDependence",
+    "destroy",
+    "localProxy",
+    "isVideoFormat",
+    "manualVideoCheck",
+    "action",
+)
+REQUIRED_METHODS = CORE_METHODS + DEFAULTED_METHODS
+
+HOST_CALL_TIMEOUT = float(os.environ.get("IDJ_HOST_CALL_TIMEOUT") or 60)
+
+_instances = {}
+_instances_lock = threading.Lock()
+_rpc_out = None
+_write_lock = threading.Lock()
+_inbox = queue.Queue()
+_pending = {}
+_pending_lock = threading.Lock()
+_host_seq = 0
+_host_key = ""
+
+
+# ---------------------------------------------------------------- 通道
+
+def _write(message):
+    with _write_lock:
+        _rpc_out.write(json.dumps(message, ensure_ascii=False) + "\n")
+        _rpc_out.flush()
+
+
+def _reader():
+    """单独一个线程读 stdin：蜘蛛发起宿主回调时，主线程要能阻塞等回包。"""
+    stream = getattr(sys.stdin, "buffer", sys.stdin)
+    for raw in stream:
+        if isinstance(raw, bytes):
+            line = raw.decode("utf-8", "replace")
+        else:
+            line = raw
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            message = json.loads(line)
+        except Exception:  # noqa: BLE001 坏行直接丢，不拖累后续请求
+            continue
+        if not isinstance(message, dict):
+            continue
+        if "hostResult" in message:
+            with _pending_lock:
+                entry = _pending.get(message["hostResult"])
+                if entry is not None:
+                    entry["reply"] = message
+                    entry["event"].set()
+            continue
+        _inbox.put(message)
+
+    # stdin 关闭 = 父进程没了。必须主动收尾，否则桌面端每次异常退出都会留下
+    # 一个 40MB+ 的 python 僵尸进程（任务管理器里越攒越多）。
+    with _pending_lock:
+        entries = list(_pending.values())
+    for entry in entries:
+        entry["reply"] = {"ok": False, "error": "宿主已关闭"}
+        entry["event"].set()
+    _inbox.put(None)
+
+
+def _host_call(name, args_json):
+    """同步宿主回调：发请求、等父进程回包。"""
+    global _host_seq
+    with _pending_lock:
+        _host_seq += 1
+        request_id = _host_seq
+        entry = {"event": threading.Event(), "reply": None}
+        _pending[request_id] = entry
+    try:
+        _write({"host": request_id, "call": name, "args": args_json})
+        if not entry["event"].wait(HOST_CALL_TIMEOUT):
+            raise TimeoutError("宿主无响应：%s" % name)
+        reply = entry["reply"] or {}
+        if reply.get("ok") is True:
+            return {"v": reply.get("data")}
+        return {"e": str(reply.get("error") or "宿主调用失败")}
+    finally:
+        with _pending_lock:
+            _pending.pop(request_id, None)
+
+
+class Interrupted(Exception):
+    """脚本超时被打断（与内嵌宿主的语义对齐，脚本可以捕获）。"""
+
+
+_host_module = types.ModuleType("_idj_host")
+_host_module.call = lambda name, args_json="{}": json.dumps(
+    _host_call(str(name), str(args_json)), ensure_ascii=False
+)
+_host_module.get_key = lambda: _host_key
+_host_module.set_key = lambda key: _set_key(key)
+_host_module.Interrupted = Interrupted
+sys.modules.setdefault("_idj_host", _host_module)
+
+
+def _set_key(key):
+    global _host_key
+    _host_key = str(key or "")
+
+
+# ---------------------------------------------------------------- 校验
+
+def validate_source(text):
+    """静态校验：语法能否通过、有没有可用方法。返回手机与桌面同一套结果结构。"""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError as error:
+        return {"ok": False, "error": "语法错误：%s（第 %s 行）" % (error.msg, error.lineno)}
+    methods = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    methods.setdefault(item.name, node.name)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.col_offset == 0:
+            methods.setdefault(node.name, "")
+    missing = [name for name in CORE_METHODS if name not in methods]
+    if missing:
+        return {
+            "ok": False,
+            "error": "缺少核心方法：%s" % "、".join(missing),
+            "methods": sorted(methods),
+        }
+    return {"ok": True, "methods": sorted(methods)}
+
+
+# ---------------------------------------------------------------- 加载与调用
+
+def _load_spider(path):
+    with _instances_lock:
+        cached = _instances.get(path)
+    if cached is not None:
+        return cached[1]
+    if not os.path.isfile(path):
+        raise FileNotFoundError("蜘蛛文件不存在：%s" % path)
+    module_name = "idj_spider_%d" % (abs(hash(path)) % 10 ** 8)
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError("无法加载脚本：%s" % path)
+    module = importlib.util.module_from_spec(spec)
+    module.__file__ = path
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    spider_class = getattr(module, "Spider", None)
+    if spider_class is None:
+        # 兼容"直接写函数"的老壳方言：用模块本身当实例容器。
+        spider = module
+    else:
+        spider = spider_class()
+    _fill_defaults(spider)
+    with _instances_lock:
+        _instances[path] = (module, spider)
+    return spider
+
+
+def _fill_defaults(spider):
+    filled = []
+    for name in DEFAULTED_METHODS:
+        if callable(getattr(spider, name, None)):
+            continue
+
+        def stub(*_args, **_kwargs):
+            return None
+
+        setattr(spider, name, stub)
+        filled.append(name)
+    spider._idj_filled = filled
+
+
+def _arity(fn, args):
+    """脚本作者常把方法签名少写参数，按 arity 回退，别让 TypeError 冒到用户面前。"""
+    try:
+        return fn(*args)
+    except TypeError:
+        for count in range(len(args) - 1, -1, -1):
+            try:
+                return fn(*args[:count])
+            except TypeError:
+                continue
+        raise
+
+
+def _norm_pg(value):
+    try:
+        page = int(value)
+    except (TypeError, ValueError):
+        return 1
+    return page if page > 0 else 1
+
+
+def _home(spider, request):
+    result = _arity(spider.homeContent, (True,))
+    if isinstance(result, dict):
+        return result
+    if isinstance(result, str):
+        try:
+            return json.loads(result)
+        except Exception:  # noqa: BLE001
+            return {"list": []}
+    return {"list": result or []}
+
+
+def dispatch(spider, request):
+    action = str(request.get("action") or "")
+    if action == "ping":
+        return {
+            "name": str(spider.getName() or ""),
+            "methods": [n for n in REQUIRED_METHODS if callable(getattr(spider, n, None))],
+            "filled": list(getattr(spider, "_idj_filled", [])),
+        }
+    if action == "categories":
+        return _home(spider, request)
+    if action == "catalog":
+        query = str(request.get("query") or "").strip()
+        page = _norm_pg(request.get("page") or 1)
+        category = str(request.get("category") or "")
+        extend = request.get("extend") or {}
+        if query:
+            result = _arity(spider.searchContent, (query, False, page))
+        elif category:
+            flag = request.get("filter")
+            if flag is None:
+                flag = bool(extend)
+            result = _arity(spider.categoryContent, (category, page, flag, extend))
+        else:
+            home = _home(spider, request)
+            items = home.get("list") or []
+            if not items:
+                # TVBox 方言的源大多只有 homeContent，没有 homeVideoContent；
+                # 上游把它列为核心方法，但这里不能直接取属性，否则一个能正常
+                # 出首页的源会在"首页没列表"时炸掉。
+                video_method = getattr(spider, "homeVideoContent", None)
+                video = _arity(video_method, ()) if callable(video_method) else None
+                if isinstance(video, dict):
+                    items = video.get("list") or []
+                    home = dict(home)
+                    home["list"] = items
+            return home
+        if isinstance(result, dict):
+            return result
+        if isinstance(result, str):
+            try:
+                return json.loads(result)
+            except Exception:  # noqa: BLE001
+                return {"list": []}
+        return {"list": result or []}
+    if action == "detail":
+        vod_id = str(request.get("vodId") or "")
+        result = _arity(spider.detailContent, ([vod_id],))
+        if isinstance(result, dict):
+            return result
+        if isinstance(result, str):
+            try:
+                return json.loads(result)
+            except Exception:  # noqa: BLE001
+                return {"list": []}
+        return {"list": []}
+    if action == "resolve":
+        flag = str(request.get("flag") or "")
+        play_id = str(request.get("playId") or "")
+        result = _arity(spider.playerContent, (flag, play_id, []))
+        return result if isinstance(result, dict) else {}
+    if action == "search":
+        query = str(request.get("query") or "").strip()
+        page = _norm_pg(request.get("page") or 1)
+        result = _arity(spider.searchContent, (query, False, page))
+        return result if isinstance(result, dict) else {"list": result or []}
+    raise ValueError("不支持的动作：%s" % action)
+
+
+def handle(path, request_json):
+    try:
+        request = json.loads(request_json) if request_json else {}
+        if not isinstance(request, dict):
+            raise ValueError("请求格式不正确")
+        spider = _load_spider(path)
+        if not getattr(spider, "_idj_inited", False):
+            extend = request.get("extend")
+            extend_text = extend if isinstance(extend, str) else json.dumps(
+                extend or "", ensure_ascii=False, sort_keys=True
+            )
+            _set_key(request.get("siteKey") or "")
+            try:
+                spider.init(extend_text)
+            except TypeError:
+                spider.init()
+            spider._idj_inited = True
+            spider._idj_extend = extend_text
+        data = dispatch(spider, request)
+        return json.dumps({"ok": True, "data": _jsonable(data)}, ensure_ascii=False)
+    except Exception as error:  # noqa: BLE001
+        detail = "".join(traceback.format_exception_only(type(error), error)).strip()
+        return json.dumps({"ok": False, "error": "py: %s" % detail}, ensure_ascii=False)
+
+
+def _jsonable(value):
+    if isinstance(value, (bytes, bytearray)):
+        return base64.b64encode(bytes(value)).decode("ascii")
+    if isinstance(value, dict):
+        return {str(k): _jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(v) for v in value]
+    return value
+
+
+def dispose(path):
+    with _instances_lock:
+        cached = _instances.pop(path, None)
+    if cached is not None:
+        try:
+            cached[1].destroy()
+        except Exception:  # noqa: BLE001
+            pass
+    return {"ok": True}
+
+
+def dispose_all():
+    with _instances_lock:
+        paths = list(_instances.keys())
+    for path in paths:
+        dispose(path)
+    return {"ok": True}
+
+
+def _status():
+    return {"available": True, "python": sys.version.split()[0], "executable": sys.executable}
+
+
+# ---------------------------------------------------------------- 主循环
+
+def _rpc_main():
+    global _rpc_out
+
+    # 1) 把 RPC 通道与脚本输出彻底分开（见文件头）。
+    try:
+        sys.stdout.flush()
+        rpc_fd = os.dup(1)
+        os.dup2(2, 1)
+        _rpc_out = os.fdopen(rpc_fd, "w", encoding="utf-8", newline="\n", buffering=1)
+        sys.stdout = sys.stderr
+        try:
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:  # noqa: BLE001
+            pass
+    except Exception:  # noqa: BLE001 复制失败就退回原 stdout（至少还能用）
+        _rpc_out = sys.stdout
+
+    threading.Thread(target=_reader, name="idj-rpc-reader", daemon=True).start()
+
+    while True:
+        request = _inbox.get()
+        if request is None:
+            break
+        reply = None
+        try:
+            request_id = request.get("id")
+            method = request.get("method")
+            params = request.get("params") or {}
+            if method == "status":
+                reply = {"id": request_id, "ok": True, "data": _status()}
+            elif method == "validate":
+                reply = {
+                    "id": request_id,
+                    "ok": True,
+                    "data": validate_source(params.get("source") or ""),
+                }
+            elif method == "call":
+                raw = handle(params.get("path") or "", json.dumps(params.get("request") or {}, ensure_ascii=False))
+                parsed = json.loads(raw)
+                reply = {"id": request_id, "ok": parsed.get("ok") is True, "data": parsed.get("data")}
+                if parsed.get("ok") is not True:
+                    reply["error"] = parsed.get("error") or "py_exec"
+            elif method == "dispose":
+                reply = {"id": request_id, "ok": True, "data": dispose(params.get("path") or "")}
+            elif method == "disposeAll":
+                reply = {"id": request_id, "ok": True, "data": dispose_all()}
+            elif method == "setKey":
+                _set_key(params.get("key"))
+                reply = {"id": request_id, "ok": True, "data": {"key": True}}
+            else:
+                reply = {"id": request_id, "ok": False, "error": "unknown method %s" % method}
+        except Exception as error:  # noqa: BLE001
+            reply = {
+                "id": request.get("id") if isinstance(request, dict) else None,
+                "ok": False,
+                "error": str(error),
+            }
+        try:
+            _write(reply)
+        except Exception:  # noqa: BLE001 写不出去说明父进程没了
+            break
+
+
+if __name__ == "__main__":
+    if "--rpc" in sys.argv:
+        _rpc_main()
+    elif "--validate" in sys.argv:
+        target = sys.argv[sys.argv.index("--validate") + 1]
+        with open(target, encoding="utf-8") as handle_in:
+            report = json.dumps(validate_source(handle_in.read()), ensure_ascii=False)
+        # 这里必须显式 UTF-8：Windows 中文系统的 stdout 默认 cp936，
+        # 父进程（Dart/构建脚本）按 UTF-8 读就会在中文理由上炸掉。
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:  # noqa: BLE001 python < 3.7 或已换过流
+            pass
+        print(report)
+    else:
+        print("用法：python idj_py_host.py --rpc（父进程通过 stdio 驱动）", file=sys.stderr)
+        sys.exit(2)

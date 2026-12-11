@@ -1,0 +1,4 @@
+# 纯文本清单：每行一个站点，支持「名称,网址」或裸网址
+示例甲站,https://a.example.com/
+示例乙站 https://b.example.com/
+https://c.example.com/

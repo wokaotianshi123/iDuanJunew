@@ -1,0 +1,18 @@
+{
+  "name": "演示 TVBox 配置",
+  "spider": "https://tvbox.example.com/spider.jar",
+  "sites": [
+    {
+      "key": "demo",
+      "name": "演示站点",
+      "type": 1,
+      "api": "https://tvbox.example.com/api.php/provide/vod/",
+      "searchable": 1,
+      "quickSearch": 1
+    }
+  ],
+  "parses": [
+    { "name": "解析一", "type": 1, "url": "https://tvbox.example.com/parse?url=" }
+  ],
+  "lives": []
+}

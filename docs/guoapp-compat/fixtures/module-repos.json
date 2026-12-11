@@ -1,0 +1,7 @@
+{
+  "items": [
+    { "name": "示例仓库", "url": "https://example.com/modules/index.json" },
+    { "name": "备用仓库", "url": "https://example.net/modules/index.json" }
+  ],
+  "active": 0
+}

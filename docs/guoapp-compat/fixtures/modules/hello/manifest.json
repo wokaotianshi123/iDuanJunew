@@ -1,0 +1,13 @@
+{
+  "id": "hello",
+  "name": "示例站",
+  "version": "1.0.0",
+  "description": "兼容层回归用最小模块：只出静态目录",
+  "runtime": "js",
+  "api": 1,
+  "hosts": ["example.com"],
+  "capabilities": ["search"],
+  "baseUrl": "https://example.com",
+  "adult": false,
+  "allowEmptyCatalog": false
+}

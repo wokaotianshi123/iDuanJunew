@@ -1,0 +1,29 @@
+{
+  "format": 1,
+  "modules": [
+    {
+      "id": "hello",
+      "name": "示例站",
+      "version": "1.0.0",
+      "description": "兼容层回归用最小模块",
+      "api": 1,
+      "adult": false,
+      "repo": "https://example.com/modules/hello.zip",
+      "path": "hello.zip",
+      "sha256": {
+        "hello.zip": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "bundled": false
+    },
+    {
+      "id": "hello2",
+      "name": "示例站二",
+      "version": "1.0.2",
+      "description": "合集布局回归用第二个模块",
+      "api": 2,
+      "adult": false,
+      "repo": "https://example.com/modules/hello2.zip",
+      "bundled": false
+    }
+  ]
+}

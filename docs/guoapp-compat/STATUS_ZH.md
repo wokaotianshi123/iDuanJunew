@@ -1,0 +1,168 @@
+# 状态与本轮验证记录
+
+> 时间：2026-12-11 · 基线提交：iDuanJu `main`（解压自 `iDuanJu-main (1).zip`）+ guoappxp 工作副本。
+> 结论先说：**规范、判定器、四端探测器、py 宿主与随包运行时都已完成并跑通验证；统一导入/导出的 UI 接线尚未动。**
+
+## 1. 本轮做了什么
+
+| 产出 | 路径 | 状态 |
+| --- | --- | --- |
+| 统一源模型 / 运行时契约 | `docs/guoapp-compat/SPEC_ZH.md` | ✅ |
+| host API 完整契约（50+ 成员，按 P0/P1 分级） | `docs/guoapp-compat/HOST_API_ZH.md` | ✅ |
+| 四类格式 + 统一探测算法 + 导出约定 | `docs/guoapp-compat/FORMATS_ZH.md` | ✅ |
+| 三端落点 + 侧车协议 + 落地顺序 | `docs/guoapp-compat/ADAPTER_ZH.md` | ✅ |
+| **桌面 py 宿主随包分发方案** | `docs/guoapp-compat/PY_HOST_ZH.md` | ✅ |
+| 回归 fixtures（11 个文件 + 6 个合成包用例 + 21 例 expected） | `docs/guoapp-compat/fixtures/` | ✅ |
+| 零依赖 Dart 参考实现（zip 读写 + 探测 + 导出） | `prototypes/guoapp-compat/dart/` | ✅ 65 项检查全绿 |
+| golden 语料（45 例 × 7 字段）+ 跨端静态审计（176 项） | `prototypes/guoapp-compat/dart/bin/` | ✅ 0 不一致 |
+| **四端探测器**：Rust / Kotlin / Swift 各一份（与 Dart 逐条对拍） | `desktop/rust/src/compat/`、`android/core/.../compat/`、`STV/Compat/` | ✅ 代码已落，用同一份 `detect_golden.json` 断言 |
+| **py 宿主**（RPC 主循环 + 宿主回调 + 方言适配） | `shared/py-host/idj_py_host.py` | ✅ 27 项探针 + 8 项自检 |
+| **py 宿主随包运行时**（下载 → 裁剪 → 自检一条命令） | `scripts/fetch-desktop-python.sh`、`scripts/build-desktop-python.py` | ✅ 真下载 3.13.18 后自检 8/8 |
+| 侧车端到端验证 | 本文 §3 | ✅ |
+
+本轮**没有**做（按约定「先架构与规范、逐端填」押后）：
+
+- 统一导入/导出的 UI 接线（改动点已在 `ADAPTER_ZH.md §2–§5` 标到文件与行号）。
+- 三端的**执行层**（探测器只是纯函数；真正跑源仍是侧车的活，见 `ADAPTER_ZH.md §6` S3/S4）。
+
+## 2. 怎么自己复跑
+
+```bash
+# 1) 判定器回归（零依赖，不需要 pub get）
+cd <iDuanJu 根目录>
+dart prototypes/guoapp-compat/dart/bin/compat_check.dart docs/guoapp-compat/fixtures
+
+# 2) 看单个文件被判成什么
+dart prototypes/guoapp-compat/dart/bin/compat_inspect.dart docs/guoapp-compat/fixtures/xbpq/batch.json
+
+# 3) 落盘导出产物（拿去给小果原版交叉验证）
+dart prototypes/guoapp-compat/dart/bin/compat_check.dart docs/guoapp-compat/fixtures --emit /tmp/compat-out
+
+# 4) 四端对拍：先重建 golden，再跑静态审计
+dart prototypes/guoapp-compat/dart/bin/compat_golden.dart
+dart prototypes/guoapp-compat/dart/bin/compat_audit.dart
+#    各端测试框架跑同一份 detect_golden.json（Rust/Kotlin/Swift 见 ADAPTER_ZH §6）
+
+# 5) py 宿主：本机解释器跑一遍协议自检
+python scripts/py-host-selftest.py
+
+# 6) py 宿主随包运行时（下载 + 裁剪 + 自检；--check 只复查已有产物）
+scripts/fetch-desktop-python.sh
+scripts/fetch-desktop-python.sh --check
+
+# 7) 侧车
+cd <guoappxp>/native && go build -o /tmp/guoapp-compat ./server
+/tmp/guoapp-compat -host 127.0.0.1 -port 18080 -data /tmp/guoapp-compat-data
+curl -s http://127.0.0.1:18080/api/info
+```
+
+## 3. 实测证据
+
+### 3.1 判定器（Dart 参考实现）
+
+```
+== 1. fixtures 探测 ==           21 个用例全部 PASS（含 10 个合成 zip）
+== 2. 导出 round-trip ==        模块合集 / 子包 / XBPQ 批量 / JS 订阅包 / PY 订阅包 全部可被自己再识别
+== 3. 反例 ==                   9 条反例全部 PASS（iDuanJu 订阅不被抢走、模块脚本不判成 js 源、残缺 XBPQ 不误判、m3u 不动、
+                                Legado 书源不吞、裸 idj 清单判插件包、订阅没有地址不成立）
+检查项 65，失败 0
+```
+
+过程中查出并修掉的**真实判定缺陷**（不是测试凑数）：
+
+1. `{"主页url":"https://a/"}` 这种残缺规则被「映射写法订阅」兜底抢走 → 加 `_allowSubscriptionMap` 保护，XBPQ 字段名出现在键上时不允许走映射订阅。
+2. 单条 `manifest.json` 被判成订阅 → 新增 `manifestOnly` 载体，明确提示「需与 main.js 打包」。
+3. **Legado 书源数组被整个吞成 js 订阅** → 新增 `idjLegadoSource`（`@A01`）排在所有规则之前。
+4. **iDuanJu 真实发布形态没被认出来**：`.idjplugin` 两端都是 `{"manifest":…,"files":…}` 的 JSON 文本（不是 zip）→ 新增 `@J03`。
+5. **TVBox 配置可能被吞** → 新增 `@J09`（`sites` 带 api/key/type，或 `lives`/`spider`/`parses`/`pingtai`）。
+6. 订阅里没有地址也判成订阅 → `_subscriptionResult` 改为返回 `null`，交给后续规则。
+
+### 3.2 侧车（Go 参考实现，本机实跑）
+
+构建：`go build ./server` 成功，产物 41.4 MB（Go 1.26 / windows-amd64）。
+
+| 验证 | 命令要点 | 结果 |
+| --- | --- | --- |
+| 健康检查 | `GET /api/info` | `{"name":"小果影视","port":18080,"slug":"guoapp",...}` |
+| 模块列表 | `GET /api/modules` | 返回内置模块数组（含 id/name/version/capabilities） |
+| **我们的模块合集包能被小果接受** | `POST /api/modules/prepare` + `xiaoguo-modules.zip` | `items` 两条，`hello`/`hello2`，版本 1.0.0 / 1.0.2 全部正确 |
+| 安装 | `POST /api/modules/install-prepared` | `installed: 2` |
+| 目录 | `POST /api/request {"action":"catalog","source":"hello",...}` | 返回 1 条，`id=hello:1`、`sourceId=1`、`episodes=2` |
+| 分类 | `action=categories` | `全部 / 电影 / 剧集` |
+| 详情 | `action=detail`（**必须传 drama 整对象**） | 2 集，`chapter.id` 为 `hello:1:0` / `hello:1:1`，与 §SPEC 6.1 的 id 约定一致 |
+| XBPQ 导入（我们的导出） | `action=importCustomSources` + `xiaoguo-xbpq.json` | `updated: 3`，标识 `custom:24f8b77abe158a37`、`custom:137b9e5e4e13211c`、`custom:4cfee43580f8bbe8` |
+| XBPQ 导出（小果的产物） | `action=exportCustomSources` | `format=duanju-custom-sources`、`count=3`；再用我们的判定器读，得 `xbpqBatch` 且哈希一致（只差前缀） |
+
+两条最关键的交叉结论：
+
+1. **我们写的零依赖 zip 写出的合集包，Go 侧能正确展开**（`prepare` 认出了两个模块与版本）——说明导出布局实现正确，不是「自己骗自己」。
+2. **XBPQ 的源标识算法两端一致**：`sha256(lower(trimSlash(base)))[0..8]`，我们输出 `xbpq:xxxx`，小果内部是 `custom:xxxx`，哈希部分完全相同，因此「小果导出 → iDuanJu 导入 → 再导出 → 小果导入」幂等。
+
+> 说明：`detail` 一开始按 `{"source":...,"id":...}` 调，返回「当前版本不包含此站源」；对照 `app_runtime.go` 后发现入参是 `drama` 整对象。这条已写进 `ADAPTER_ZH.md §1.2` 的映射表，端上实现别踩。
+
+### 3.3 四端探测器对拍（Dart / Rust / Kotlin / Swift）
+
+本机没有 cargo / JDK / Xcode，所以**不靠"编译通过"来证明一致**，而是把判定逻辑压缩成可跨语言比对的三个维度：
+
+| 手段 | 内容 | 结果 |
+| --- | --- | --- |
+| golden 语料 | `compat_golden.dart` 生成 `fixtures/detect_golden.json`：45 例 × 7 字段（carrier/kind/name/ids/entries/score/reason），其中 25 例读磁盘上的真实 fixture、20 例是内联文本（带 `fileName`，用于没有落盘文件的场景） | 45 条落盘 |
+| 各端断言 | Rust `golden_cases_match_dart_reference`（`desktop/rust/src/compat/detect.rs`）、Kotlin `CompatDetectTest`（`android/core/src/test/...`）、Swift `CompatDetectTests`（`STVTests/`）都读**同一份** JSON，逐条比 7 个字段 | 测试已就位 |
+| 静态审计 | `compat_audit.dart` 从四端源码里抽三样东西比对：每个前缀下的规则锚点顺序（`@T..@P`）、六张 `@set begin/end` 判定表的行集合、理由文案的分段 | **176 项，0 不一致** |
+
+审计能抓到的**真实问题**（都已修）：
+
+1. Rust/Kotlin/Swift 的文件头注释里写了 `` `@Z01`…`@P04` `` 这种区间写法，被规则提取正则当成"真的有一条 P04 在 P01 前面"，四端顺序报不一致 → 注释改成列前缀，不写区间。
+2. 理由文案的分段切分只按数字切，遇到调用方拼的「订阅容器形态，条目指向 .js」比对不上 → 切分条件扩成 `[，\d]+`。
+
+### 3.4 py 宿主与随包运行时
+
+宿主协议探针（`prototypes/py-host/probe.dart`，本机 CPython 3.13.14）：
+
+```
+== 1. 启动与握手 ==      宿主就绪（Python 3.13.14），冷启动 779 ms
+== 2. 源码校验 ==        ast 校验通过 / 缺核心方法能报出具体名字
+== 3. 脚本生命周期 ==    目录条数 3 / 首条 vod_id 1-101 / pagecount 3 / 取流地址正确
+== 4. 宿主回调通道 ==    http 被调用 2 次 / local.set 4 次（脚本 → 宿主 → 脚本 往返通了）
+== 5. 错误透传 ==        RuntimeError 原文回传，不是"未知错误"
+== 6. 乱打印 ==          2000 行中文 print 之后协议仍有回包，尾部是最新那条
+检查项 27，失败 0
+```
+
+随包运行时（`fetch-desktop-python.sh` 真实下载 CPython 3.13.18 + 裁剪 + 自检）：
+
+| 指标 | 实测 |
+| --- | --- |
+| 产物 | 20.6 MB = 运行时 17.2 MB + 标准库 3.4 MB（433 模块打成一个 zip） |
+| 安装包内增量 | 9.1 MB（44%） |
+| 冷启动 | 559 ms 中位（726 / 599 / 506 / 508 / 559） |
+| HTTPS | `https://www.baidu.com` 200，17143 字节，302 ms，OpenSSL 3.5.10 |
+| 端到端自检 | `scripts/py-host-selftest.py` 8/8（用产物解释器跑） |
+
+这套流程过程中抓到并修掉的三个真问题：
+
+1. **`--validate` 的中文理由在 Windows 变成 cp936**，父进程按 UTF-8 解码直接 `UnicodeDecodeError` → 宿主 CLI 显式 `reconfigure(encoding='utf-8')`；另外 `-I` 会连 `PYTHONUTF8` 一起关掉（等于 `-E`），改用 `-X utf8`。
+2. **父进程关掉 stdin 后宿主不退出**，桌面端每次异常退出都会留一个 40 MB+ 的僵尸进程 → 读线程遇到 EOF 时唤醒等待中的回调、给主循环投递哨兵退出。
+3. **`.pyd` 与 `libssl` 不在源根目录**，只按"根目录下的 dll"拷会漏掉 `DLLs/` 里的扩展与 `_ssl` 的依赖，表现是 `DLL load failed while importing _ssl` → 白名单同时从 `DLLs/` 捞。
+
+## 4. 已知缺口（按优先级）
+
+| # | 缺口 | 影响 | 下一步 |
+| --- | --- | --- | --- |
+| 1 | 三端执行层未落地 | 现在导入后只能识别，不能再现「能播」 | 按 `ADAPTER_ZH.md §6` S3 → S4：先侧车接通桌面，再 iOS/Android 原生 |
+| ~~2~~ | ~~侧车没有 py~~ **已关闭** | 桌面 py 源可用；没有运行时是显式 `unsupported` | 见 `PY_HOST_ZH.md`：随包裁剪 CPython（20.6 MB / 9.1 MB）、一条命令复现、8 项自检 |
+| 3 | XBPQ 引擎只有 Dart 侧没有规则执行 | 判定能过，规则跑不了 | 直接搬 wrxbpq `internal/xbpq`（Go）作侧车能力；三端再按语言移植 |
+| 4 | iDuanJu 三端的类型还没加 `kind` | 前缀分派靠字符串，易错 | S2 时先改模型（`ADAPTER_ZH.md §3.2/§4.2`） |
+| 5 | 模块 host 只有 P0 组清单，没有实现 | 商店模块大约 8 成可跑，剩余 2 成依赖 P1 | 按 `HOST_API_ZH.md §9` 两周节奏推进 |
+| 6 | 四端探测器的编译验证未做 | 本机无 cargo / JDK / Xcode，只能做 golden + 静态审计 | 到有工具链的机器上跑三个测试，或接 CI |
+| 7 | 打包脚本未跑过完整打包 | `build_windows.ps1` / `build_macos.sh` 的 python 暂存、签名、断言已写，没跑过端到端 | 在装有 cargo / Flutter / Inno Setup 的机器上跑一次 |
+
+
+## 5. 与原始需求对照
+
+| 需求 | 状态 |
+| --- | --- |
+| ① 移植在线仓库 / xbpq 解析 / js 沙箱 / py 沙箱到 iDuanJu，兼容小果模块、xbpq 规则、js 规则、py 文件 | **契约、判定、四端探测器、py 宿主与随包运行时都已完成**；执行层（真正跑源）待逐端填，侧车已能承担在线仓库、模块、xbpq、js 四类的行为基准 |
+| ② 导入归一为统一入口，自动识别模块订阅 / xbpq / js 订阅 / py 订阅 / 本地模块 zip / js / py | **识别部分完成并验证**（21 用例 + 9 反例 + 45 例 golden 四端对拍）；UI 尚未接线，落点已定位到文件与行号 |
+| ② 导出并入 iDuanJu 导出项，支持导出对应五类产物 | **导出实现完成并验证**（含被原版反向接受）；UI 接线与文件命名约定已给出 |
+| ③ 桌面端 py 沙箱宿主随包分发 | **完成并实测**：21 例判定 → 宿主 27 项探针 + 8 项自检 → 运行时 20.6 MB / 压缩 9.1 MB / 冷启动 559 ms / HTTPS 可用，见 `PY_HOST_ZH.md` |

@@ -1,0 +1,14 @@
+[
+  {
+    "bookSourceName": "演示书源",
+    "bookSourceUrl": "https://legado.example.com",
+    "bookSourceType": 0,
+    "ruleSearch": {
+      "bookList": "class.list@li",
+      "name": "a@text",
+      "author": "span@text"
+    },
+    "ruleToc": { "chapterList": "id.list@li" },
+    "ruleContent": { "content": "id.content@html" }
+  }
+]

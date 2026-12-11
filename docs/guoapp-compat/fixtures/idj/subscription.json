@@ -1,0 +1,15 @@
+{
+  "plugins": [
+    {
+      "id": "idj-demo",
+      "name": "既有插件订阅条目",
+      "url": "https://idj.example.com/idj-demo.idjplugin",
+      "type": "video",
+      "version": "1.0.0",
+      "adult": false
+    }
+  ],
+  "cms": [
+    { "name": "既有 CMS 采集站", "api": "https://cms.example.com/api.php/provide/vod/", "adult": false }
+  ]
+}

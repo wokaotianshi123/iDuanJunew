@@ -1,0 +1,14 @@
+{
+  "manifest": {
+    "schema": "idj1",
+    "id": "idj-demo",
+    "name": "既有插件",
+    "version": "1.0.0",
+    "entry": "main.js",
+    "hosts": ["idj.example.com"],
+    "capabilities": ["video"]
+  },
+  "files": {
+    "main.js": "module.exports = { home() { return []; } };"
+  }
+}

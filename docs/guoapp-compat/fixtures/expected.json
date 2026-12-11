@@ -1,0 +1,25 @@
+{
+  "cases": [
+    { "path": "modules/hello/manifest.json", "carrier": "manifestOnly", "note": "单独清单不算可导入载体" },
+    { "path": "modules/hello/main.js", "carrier": "moduleScript", "note": "模块入口脚本，不是 js 源" },
+    { "path": "module-index/index.json", "carrier": "moduleIndex", "kind": "guoappModule" },
+    { "path": "module-repos.json", "carrier": "moduleRepositories", "kind": "guoappModule" },
+    { "path": "xbpq/single.json", "carrier": "xbpqRule", "kind": "xbpq" },
+    { "path": "xbpq/batch.json", "carrier": "xbpqBatch", "kind": "xbpq" },
+    { "path": "xbpq/list.txt", "carrier": "xbpqList", "kind": "xbpq" },
+    { "path": "js/source.js", "carrier": "jsScript", "kind": "js" },
+    { "path": "js/subscription.json", "carrier": "jsSubscription", "kind": "js" },
+    { "path": "py/source.py", "carrier": "pyScript", "kind": "py" },
+    { "path": "py/subscription.json", "carrier": "pySubscription", "kind": "py" },
+    { "path": "idj/subscription.json", "carrier": "idjSubscription", "note": "反例：不能被小果订阅抢走" },
+    { "path": "idj/plugin.idjplugin", "carrier": "idjPlugin", "note": "iDuanJu 插件包真实形态：JSON bundle（不是 zip）" },
+    { "path": "tvbox/config.json", "carrier": "tvbox", "note": "反例：TVBox 配置不能被订阅吞掉" },
+    { "path": "legado/booksource.json", "carrier": "idjLegadoSource", "note": "反例：书源数组不能被判成 js 订阅" },
+    { "path": "build:module-single.zip", "carrier": "moduleZip", "kind": "guoappModule" },
+    { "path": "build:module-bundle.zip", "carrier": "moduleBundle", "kind": "guoappModule" },
+    { "path": "build:module-bundle-folder.zip", "carrier": "moduleBundle", "kind": "guoappModule" },
+    { "path": "build:js-sub.zip", "carrier": "jsSubscriptionZip", "kind": "js" },
+    { "path": "build:py-sub.zip", "carrier": "pySubscriptionZip", "kind": "py" },
+    { "path": "build:idj-plugin.idjplugin", "carrier": "idjPlugin", "note": "防守用例：zip 里带 idj 字段的清单" }
+  ]
+}

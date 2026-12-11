@@ -1,0 +1,19 @@
+{
+  "id": "hello2",
+  "name": "示例站二",
+  "version": "1.0.2",
+  "description": "合集布局回归用第二个模块",
+  "runtime": "js",
+  "api": 2,
+  "hosts": ["example.org"],
+  "dynamicHosts": {
+    "mode": "discovered",
+    "sources": ["https://example.org/"],
+    "max": 2,
+    "httpsOnly": true,
+    "includeSubdomains": false,
+    "active": []
+  },
+  "capabilities": ["search"],
+  "adult": false
+}

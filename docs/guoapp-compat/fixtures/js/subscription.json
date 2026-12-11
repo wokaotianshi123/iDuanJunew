@@ -1,0 +1,6 @@
+{
+  "sources": [
+    { "name": "演示 JS 源", "url": ".\\source.js" },
+    { "name": "远程 JS 源", "url": "https://js.example.com/remote.js" }
+  ]
+}

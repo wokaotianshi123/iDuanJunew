@@ -1,0 +1,46 @@
+{
+  "format": "duanju-custom-sources",
+  "version": 1,
+  "count": 3,
+  "sites": [
+    {
+      "name": "示例网页站",
+      "url": "https://demo.example.com/",
+      "type": "web",
+      "rule": {
+        "主页url": "https://demo.example.com/",
+        "分类url": "https://demo.example.com/list/{cateId}-{catePg}.html",
+        "分类": "电影$1#剧集$2",
+        "数组": "<div class=\"module-item\"&&</div>",
+        "标题": "title=\"&&\"",
+        "链接": "href=\"&&\"",
+        "列表图片": "data-src=\"&&\"",
+        "播放数组": "<ul class=\"stui-content__playlist&&</ul>",
+        "播放列表": "<a",
+        "播放标题": ">&&</a>",
+        "播放链接": "href=\"&&\""
+      }
+    },
+    {
+      "name": "示例接口站",
+      "url": "https://api.example.com/",
+      "type": "json",
+      "rule": {
+        "主页url": "https://api.example.com/",
+        "分类url": "https://api.example.com/api.php/provide/vod/?ac=list&t={cateId}&pg={catePg}",
+        "分类": "电影$1#剧集$2",
+        "二次截取": "j:list",
+        "数组": "j:list",
+        "标题": "j:vod_name",
+        "链接": "/detail/{id}.html",
+        "列表图片": "j:vod_pic"
+      }
+    },
+    {
+      "name": "示例字符串规则站",
+      "url": "https://text.example.com/",
+      "type": "",
+      "rule": "{\"主页url\":\"https://text.example.com/\",\"分类url\":\"https://text.example.com/type/{cateId}/{catePg}.html\",\"分类\":\"全部$0\",\"数组\":\"<li class=\\\"col\\\"&&</li>\",\"标题\":\"title=\\\"&&\\\"\",\"链接\":\"href=\\\"&&\\\"\"}"
+    }
+  ]
+}

@@ -1,0 +1,846 @@
+{
+  "note": "由 prototypes/guoapp-compat/dart 生成，勿手改；改判定请改 compat_detect.dart 后重跑本脚本",
+  "version": 1,
+  "inputRule": "file: 头四字节是 PK\\x03\\x04 走 detectBytes，否则按 UTF-8 文本走 detectText；text: 直接 detectText",
+  "fields": [
+    "carrier",
+    "kind",
+    "name",
+    "ids",
+    "entries",
+    "score",
+    "reason"
+  ],
+  "count": 45,
+  "cases": [
+    {
+      "id": "file:modules/hello/manifest.json",
+      "input": {
+        "kind": "file",
+        "path": "modules/hello/manifest.json",
+        "fileName": "manifest.json"
+      },
+      "note": "单独清单不算可导入载体",
+      "expect": {
+        "carrier": "manifestOnly",
+        "kind": "guoappModule",
+        "name": "示例站",
+        "ids": [],
+        "entries": 0,
+        "score": 30,
+        "reason": "模块清单：需要与 main.js 一起打包成 zip 才能导入"
+      }
+    },
+    {
+      "id": "file:modules/hello/main.js",
+      "input": {
+        "kind": "file",
+        "path": "modules/hello/main.js",
+        "fileName": "main.js"
+      },
+      "note": "模块入口脚本，不是 js 源",
+      "expect": {
+        "carrier": "moduleScript",
+        "kind": "guoappModule",
+        "name": "main.js",
+        "ids": [],
+        "entries": 0,
+        "score": 0,
+        "reason": "含 module.exports（模块入口脚本，需与 manifest.json 一起打包）"
+      }
+    },
+    {
+      "id": "file:module-index/index.json",
+      "input": {
+        "kind": "file",
+        "path": "module-index/index.json",
+        "fileName": "index.json"
+      },
+      "note": "",
+      "expect": {
+        "carrier": "moduleIndex",
+        "kind": "guoappModule",
+        "name": "在线仓库清单",
+        "ids": [
+          "hello",
+          "hello2"
+        ],
+        "entries": 2,
+        "score": 90,
+        "reason": "format 为数字且含 modules 数组"
+      }
+    },
+    {
+      "id": "file:module-repos.json",
+      "input": {
+        "kind": "file",
+        "path": "module-repos.json",
+        "fileName": "module-repos.json"
+      },
+      "note": "",
+      "expect": {
+        "carrier": "moduleRepositories",
+        "kind": "guoappModule",
+        "name": "在线仓库配置",
+        "ids": [],
+        "entries": 2,
+        "score": 60,
+        "reason": "items 每项含 name + url（在线仓库配置）"
+      }
+    },
+    {
+      "id": "file:xbpq/single.json",
+      "input": {
+        "kind": "file",
+        "path": "xbpq/single.json",
+        "fileName": "single.json"
+      },
+      "note": "",
+      "expect": {
+        "carrier": "xbpqRule",
+        "kind": "xbpq",
+        "name": "示例规则站",
+        "ids": [
+          "xbpq:24f8b77abe158a37"
+        ],
+        "entries": 0,
+        "score": 95,
+        "reason": "含 rule 对象且命中 XBPQ 特征键"
+      }
+    },
+    {
+      "id": "file:xbpq/batch.json",
+      "input": {
+        "kind": "file",
+        "path": "xbpq/batch.json",
+        "fileName": "batch.json"
+      },
+      "note": "",
+      "expect": {
+        "carrier": "xbpqBatch",
+        "kind": "xbpq",
+        "name": "batch.json",
+        "ids": [
+          "xbpq:24f8b77abe158a37",
+          "xbpq:137b9e5e4e13211c",
+          "xbpq:4cfee43580f8bbe8"
+        ],
+        "entries": 3,
+        "score": 100,
+        "reason": "format=duanju-custom-sources 且含 sites"
+      }
+    },
+    {
+      "id": "file:xbpq/list.txt",
+      "input": {
+        "kind": "file",
+        "path": "xbpq/list.txt",
+        "fileName": "list.txt"
+      },
+      "note": "",
+      "expect": {
+        "carrier": "xbpqList",
+        "kind": "xbpq",
+        "name": "",
+        "ids": [],
+        "entries": 3,
+        "score": 50,
+        "reason": "文本清单：2 行「名称,网址」"
+      }
+    },
+    {
+      "id": "file:js/source.js",
+      "input": {
+        "kind": "file",
+        "path": "js/source.js",
+        "fileName": "source.js"
+      },
+      "note": "",
+      "expect": {
+        "carrier": "jsScript",
+        "kind": "js",
+        "name": "演示 JS 源",
+        "ids": [],
+        "entries": 0,
+        "score": 88,
+        "reason": "含 spider 定义与 meta 字面量"
+      }
+    },
+    {
+      "id": "file:js/subscription.json",
+      "input": {
+        "kind": "file",
+        "path": "js/subscription.json",
+        "fileName": "subscription.json"
+      },
+      "note": "",
+      "expect": {
+        "carrier": "jsSubscription",
+        "kind": "js",
+        "name": "演示 JS 源",
+        "ids": [],
+        "entries": 2,
+        "score": 85,
+        "reason": "订阅容器形态，条目指向 .js"
+      }
+    },
+    {
+      "id": "file:py/source.py",
+      "input": {
+        "kind": "file",
+        "path": "py/source.py",
+        "fileName": "source.py"
+      },
+      "note": "",
+      "expect": {
+        "carrier": "pyScript",
+        "kind": "py",
+        "name": "source.py",
+        "ids": [],
+        "entries": 0,
+        "score": 88,
+        "reason": "含 class Spider / categoryContent + detailContent"
+      }
+    },
+    {
+      "id": "file:py/subscription.json",
+      "input": {
+        "kind": "file",
+        "path": "py/subscription.json",
+        "fileName": "subscription.json"
+      },
+      "note": "",
+      "expect": {
+        "carrier": "pySubscription",
+        "kind": "py",
+        "name": "演示 PY 源",
+        "ids": [],
+        "entries": 1,
+        "score": 85,
+        "reason": "订阅容器形态，条目指向 .py"
+      }
+    },
+    {
+      "id": "file:idj/subscription.json",
+      "input": {
+        "kind": "file",
+        "path": "idj/subscription.json",
+        "fileName": "subscription.json"
+      },
+      "note": "反例：不能被小果订阅抢走",
+      "expect": {
+        "carrier": "idjSubscription",
+        "kind": "none",
+        "name": "subscription.json",
+        "ids": [],
+        "entries": 0,
+        "score": 100,
+        "reason": "顶层含 plugins / cms（iDuanJu 既有订阅）"
+      }
+    },
+    {
+      "id": "file:idj/plugin.idjplugin",
+      "input": {
+        "kind": "file",
+        "path": "idj/plugin.idjplugin",
+        "fileName": "plugin.idjplugin"
+      },
+      "note": "iDuanJu 插件包真实形态：JSON bundle（不是 zip）",
+      "expect": {
+        "carrier": "idjPlugin",
+        "kind": "none",
+        "name": "既有插件",
+        "ids": [
+          "idj-demo"
+        ],
+        "entries": 1,
+        "score": 95,
+        "reason": "JSON 插件包：manifest+files / schema 以 idj 开头"
+      }
+    },
+    {
+      "id": "file:tvbox/config.json",
+      "input": {
+        "kind": "file",
+        "path": "tvbox/config.json",
+        "fileName": "config.json"
+      },
+      "note": "反例：TVBox 配置不能被订阅吞掉",
+      "expect": {
+        "carrier": "tvbox",
+        "kind": "none",
+        "name": "演示 TVBox 配置",
+        "ids": [],
+        "entries": 1,
+        "score": 90,
+        "reason": "TVBox 配置：sites/lives/spider/parses/pingtai"
+      }
+    },
+    {
+      "id": "file:legado/booksource.json",
+      "input": {
+        "kind": "file",
+        "path": "legado/booksource.json",
+        "fileName": "booksource.json"
+      },
+      "note": "反例：书源数组不能被判成 js 订阅",
+      "expect": {
+        "carrier": "idjLegadoSource",
+        "kind": "none",
+        "name": "booksource.json",
+        "ids": [],
+        "entries": 1,
+        "score": 95,
+        "reason": "Legado 书源（bookSourceUrl/ruleSearch）"
+      }
+    },
+    {
+      "id": "file:_built/module-single.zip",
+      "input": {
+        "kind": "file",
+        "path": "_built/module-single.zip",
+        "fileName": "module-single.zip"
+      },
+      "note": "",
+      "expect": {
+        "carrier": "moduleZip",
+        "kind": "guoappModule",
+        "name": "示例站",
+        "ids": [
+          "hello"
+        ],
+        "entries": 2,
+        "score": 100,
+        "reason": "根目录 manifest.json + main.js，清单有 id"
+      }
+    },
+    {
+      "id": "file:_built/module-bundle.zip",
+      "input": {
+        "kind": "file",
+        "path": "_built/module-bundle.zip",
+        "fileName": "module-bundle.zip"
+      },
+      "note": "",
+      "expect": {
+        "carrier": "moduleBundle",
+        "kind": "guoappModule",
+        "name": "module-bundle.zip",
+        "ids": [],
+        "entries": 2,
+        "score": 0,
+        "reason": "成员全部是子 zip"
+      }
+    },
+    {
+      "id": "file:_built/module-bundle-folder.zip",
+      "input": {
+        "kind": "file",
+        "path": "_built/module-bundle-folder.zip",
+        "fileName": "module-bundle-folder.zip"
+      },
+      "note": "",
+      "expect": {
+        "carrier": "moduleBundle",
+        "kind": "guoappModule",
+        "name": "module-bundle-folder.zip",
+        "ids": [],
+        "entries": 4,
+        "score": 0,
+        "reason": "一级子目录里含 manifest.json + main.js（2 个）"
+      }
+    },
+    {
+      "id": "file:_built/js-sub.zip",
+      "input": {
+        "kind": "file",
+        "path": "_built/js-sub.zip",
+        "fileName": "js-sub.zip"
+      },
+      "note": "",
+      "expect": {
+        "carrier": "jsSubscriptionZip",
+        "kind": "js",
+        "name": "xiaoguo.json",
+        "ids": [],
+        "entries": 2,
+        "score": 0,
+        "reason": "含 xiaoguo.json 与 .js 脚本"
+      }
+    },
+    {
+      "id": "file:_built/py-sub.zip",
+      "input": {
+        "kind": "file",
+        "path": "_built/py-sub.zip",
+        "fileName": "py-sub.zip"
+      },
+      "note": "",
+      "expect": {
+        "carrier": "pySubscriptionZip",
+        "kind": "py",
+        "name": "xiaoguo.json",
+        "ids": [],
+        "entries": 2,
+        "score": 0,
+        "reason": "含 xiaoguo.json 与 .py 脚本"
+      }
+    },
+    {
+      "id": "file:_built/idj-plugin.idjplugin",
+      "input": {
+        "kind": "file",
+        "path": "_built/idj-plugin.idjplugin",
+        "fileName": "idj-plugin.idjplugin"
+      },
+      "note": "防守用例：zip 里带 idj 字段的清单",
+      "expect": {
+        "carrier": "idjPlugin",
+        "kind": "none",
+        "name": "既有插件",
+        "ids": [
+          "idj-demo"
+        ],
+        "entries": 2,
+        "score": 95,
+        "reason": "manifest 含 idj/engine/script 字段"
+      }
+    },
+    {
+      "id": "text:empty",
+      "input": {
+        "kind": "text",
+        "fileName": "",
+        "text": "   "
+      },
+      "note": "空内容",
+      "expect": {
+        "carrier": "unknown",
+        "kind": "none",
+        "name": "",
+        "ids": [],
+        "entries": 0,
+        "score": 0,
+        "reason": "内容为空"
+      }
+    },
+    {
+      "id": "text:m3u",
+      "input": {
+        "kind": "text",
+        "fileName": "",
+        "text": "#EXTM3U\n#EXTINF:-1,频道一\nhttps://a.example.com/1.m3u8"
+      },
+      "note": "既有 M3U",
+      "expect": {
+        "carrier": "m3u",
+        "kind": "none",
+        "name": "",
+        "ids": [],
+        "entries": 0,
+        "score": 0,
+        "reason": "以 #EXTM3U 开头"
+      }
+    },
+    {
+      "id": "text:homepage-only",
+      "input": {
+        "kind": "text",
+        "fileName": "",
+        "text": "{\"主页url\":\"https://a.example.com/\"}"
+      },
+      "note": "残缺 XBPQ：特征不足",
+      "expect": {
+        "carrier": "unknown",
+        "kind": "none",
+        "name": "",
+        "ids": [],
+        "entries": 0,
+        "score": 0,
+        "reason": "JSON 结构不属于任何已知格式"
+      }
+    },
+    {
+      "id": "text:idj-subs",
+      "input": {
+        "kind": "text",
+        "fileName": "",
+        "text": "{\"plugins\":[{\"id\":\"x\",\"url\":\"https://a/x.idjplugin\"}]}"
+      },
+      "note": "iDuanJu 订阅不被抢",
+      "expect": {
+        "carrier": "idjSubscription",
+        "kind": "none",
+        "name": "",
+        "ids": [],
+        "entries": 0,
+        "score": 100,
+        "reason": "顶层含 plugins / cms（iDuanJu 既有订阅）"
+      }
+    },
+    {
+      "id": "text:module-script",
+      "input": {
+        "kind": "text",
+        "fileName": "",
+        "text": "module.exports = { catalogPage: function(){return {items:[]}} };"
+      },
+      "note": "模块脚本不判 js 源",
+      "expect": {
+        "carrier": "moduleScript",
+        "kind": "guoappModule",
+        "name": "",
+        "ids": [],
+        "entries": 0,
+        "score": 0,
+        "reason": "含 module.exports（模块入口脚本，需与 manifest.json 一起打包）"
+      }
+    },
+    {
+      "id": "text:manifest-no-entry",
+      "input": {
+        "kind": "text",
+        "fileName": "",
+        "text": "{\"id\":\"x\",\"name\":\"缺入口的模块\"}"
+      },
+      "note": "只有清单",
+      "expect": {
+        "carrier": "unknown",
+        "kind": "none",
+        "name": "",
+        "ids": [],
+        "entries": 0,
+        "score": 0,
+        "reason": "JSON 结构不属于任何已知格式"
+      }
+    },
+    {
+      "id": "text:legado-single",
+      "input": {
+        "kind": "text",
+        "fileName": "",
+        "text": "{\"bookSourceName\":\"n\",\"bookSourceUrl\":\"https://b.example.com\",\"ruleSearch\":{}}"
+      },
+      "note": "Legado 单条",
+      "expect": {
+        "carrier": "idjLegadoSource",
+        "kind": "none",
+        "name": "",
+        "ids": [],
+        "entries": 1,
+        "score": 95,
+        "reason": "Legado 书源（bookSourceUrl/ruleSearch）"
+      }
+    },
+    {
+      "id": "text:idj-bare-manifest",
+      "input": {
+        "kind": "text",
+        "fileName": "",
+        "text": "{\"schema\":\"idj1\",\"id\":\"p\",\"name\":\"插件\",\"entry\":\"main.js\"}"
+      },
+      "note": "裸 idj 清单",
+      "expect": {
+        "carrier": "idjPlugin",
+        "kind": "none",
+        "name": "插件",
+        "ids": [
+          "p"
+        ],
+        "entries": 1,
+        "score": 95,
+        "reason": "JSON 插件包：manifest+files / schema 以 idj 开头"
+      }
+    },
+    {
+      "id": "text:subs-no-url",
+      "input": {
+        "kind": "text",
+        "fileName": "",
+        "text": "{\"sources\":[{\"name\":\"空条目\"}]}"
+      },
+      "note": "订阅无地址",
+      "expect": {
+        "carrier": "unknown",
+        "kind": "none",
+        "name": "",
+        "ids": [],
+        "entries": 0,
+        "score": 0,
+        "reason": "JSON 结构不属于任何已知格式"
+      }
+    },
+    {
+      "id": "text:xbpq-broken-json",
+      "input": {
+        "kind": "text",
+        "fileName": "",
+        "text": "{\"主页url\":\"https://a.example.com/\",\"搜索url\":\"https:\\a.example.com\\search\\?wd=\"}"
+      },
+      "note": "反斜杠路径容错：\\a \\s \\? 不是合法转义，修复后应判 xbpqRule",
+      "expect": {
+        "carrier": "xbpqRule",
+        "kind": "xbpq",
+        "name": "",
+        "ids": [],
+        "entries": 0,
+        "score": 80,
+        "reason": "根对象直接命中 XBPQ 特征键（score=2）"
+      }
+    },
+    {
+      "id": "text:js-spider-no-meta",
+      "input": {
+        "kind": "text",
+        "fileName": "nometa.js",
+        "text": "var spider = { init: function(){}, home: function(){} };"
+      },
+      "note": "js 缺 meta",
+      "expect": {
+        "carrier": "jsScript",
+        "kind": "js",
+        "name": "nometa.js",
+        "ids": [],
+        "entries": 0,
+        "score": 0,
+        "reason": "含 spider 定义（缺 meta，导入时补文件名兜底）"
+      }
+    },
+    {
+      "id": "text:py-script",
+      "input": {
+        "kind": "text",
+        "fileName": "",
+        "text": "class Spider:\n    def categoryContent(self, tid, pg, filter, extend):\n        pass\n    def detailContent(self, ids):\n        pass\n"
+      },
+      "note": "py 类",
+      "expect": {
+        "carrier": "pyScript",
+        "kind": "py",
+        "name": "",
+        "ids": [],
+        "entries": 0,
+        "score": 88,
+        "reason": "含 class Spider / categoryContent + detailContent"
+      }
+    },
+    {
+      "id": "text:bare-urls",
+      "input": {
+        "kind": "text",
+        "fileName": "",
+        "text": "https://a.example.com/\nhttps://b.example.com/"
+      },
+      "note": "纯地址行",
+      "expect": {
+        "carrier": "xbpqList",
+        "kind": "xbpq",
+        "name": "",
+        "ids": [],
+        "entries": 2,
+        "score": 40,
+        "reason": "文本清单：2 行地址"
+      }
+    },
+    {
+      "id": "text:script-urls",
+      "input": {
+        "kind": "text",
+        "fileName": "",
+        "text": "https://a.example.com/x.js"
+      },
+      "note": "地址行指向脚本",
+      "expect": {
+        "carrier": "urlList",
+        "kind": "none",
+        "name": "",
+        "ids": [],
+        "entries": 1,
+        "score": 40,
+        "reason": "文本清单：1 行地址"
+      }
+    },
+    {
+      "id": "text:not-json-not-code",
+      "input": {
+        "kind": "text",
+        "fileName": "",
+        "text": "hello world\n这不是源"
+      },
+      "note": "完全无关文本",
+      "expect": {
+        "carrier": "unknown",
+        "kind": "none",
+        "name": "",
+        "ids": [],
+        "entries": 0,
+        "score": 0,
+        "reason": "文本里没有可识别的地址"
+      }
+    },
+    {
+      "id": "text:json-unknown",
+      "input": {
+        "kind": "text",
+        "fileName": "",
+        "text": "{\"foo\":1,\"bar\":2}"
+      },
+      "note": "无关 JSON",
+      "expect": {
+        "carrier": "unknown",
+        "kind": "none",
+        "name": "",
+        "ids": [],
+        "entries": 0,
+        "score": 0,
+        "reason": "JSON 结构不属于任何已知格式"
+      }
+    },
+    {
+      "id": "text:tvbox-inline",
+      "input": {
+        "kind": "text",
+        "fileName": "",
+        "text": "{\"sites\":[{\"key\":\"a\",\"name\":\"A\",\"type\":1,\"api\":\"https://a.example.com/api\"}],\"lives\":[]}"
+      },
+      "note": "TVBox 无 name 字段",
+      "expect": {
+        "carrier": "tvbox",
+        "kind": "none",
+        "name": "TVBox 配置",
+        "ids": [],
+        "entries": 1,
+        "score": 90,
+        "reason": "TVBox 配置：sites/lives/spider/parses/pingtai"
+      }
+    },
+    {
+      "id": "text:batch-no-sites",
+      "input": {
+        "kind": "text",
+        "fileName": "",
+        "text": "{\"format\":\"duanju-custom-sources\"}"
+      },
+      "note": "format 对但缺 sites",
+      "expect": {
+        "carrier": "unknown",
+        "kind": "none",
+        "name": "",
+        "ids": [],
+        "entries": 0,
+        "score": 0,
+        "reason": "format 对但缺 sites"
+      }
+    },
+    {
+      "id": "text:rule-string",
+      "input": {
+        "kind": "text",
+        "fileName": "",
+        "text": "{\"name\":\"单条\",\"url\":\"https://s.example.com/\",\"rule\":\"{\\\"分类url\\\":\\\"https://s.example.com/list\\\"}\"}"
+      },
+      "note": "rule 为字符串",
+      "expect": {
+        "carrier": "xbpqRule",
+        "kind": "xbpq",
+        "name": "单条",
+        "ids": [],
+        "entries": 0,
+        "score": 95,
+        "reason": "含 rule 字符串且解析出 XBPQ 特征键"
+      }
+    },
+    {
+      "id": "text:index-no-format",
+      "input": {
+        "kind": "text",
+        "fileName": "",
+        "text": "{\"modules\":[{\"id\":\"a\"}]}"
+      },
+      "note": "modules 但 format 不是数字",
+      "expect": {
+        "carrier": "unknown",
+        "kind": "none",
+        "name": "",
+        "ids": [],
+        "entries": 0,
+        "score": 0,
+        "reason": "JSON 结构不属于任何已知格式"
+      }
+    },
+    {
+      "id": "file:_built/module-deflate.zip",
+      "input": {
+        "kind": "file",
+        "path": "_built/module-deflate.zip",
+        "fileName": "module-deflate.zip"
+      },
+      "note": "deflate 成员（method=8）",
+      "expect": {
+        "carrier": "moduleZip",
+        "kind": "guoappModule",
+        "name": "示例站",
+        "ids": [
+          "hello"
+        ],
+        "entries": 2,
+        "score": 100,
+        "reason": "根目录 manifest.json + main.js，清单有 id"
+      }
+    },
+    {
+      "id": "file:_built/empty.zip",
+      "input": {
+        "kind": "file",
+        "path": "_built/empty.zip",
+        "fileName": "empty.zip"
+      },
+      "note": "空包",
+      "expect": {
+        "carrier": "unknown",
+        "kind": "none",
+        "name": "",
+        "ids": [],
+        "entries": 0,
+        "score": 0,
+        "reason": "空压缩包"
+      }
+    },
+    {
+      "id": "file:_built/exported-modules.zip",
+      "input": {
+        "kind": "file",
+        "path": "_built/exported-modules.zip",
+        "fileName": "xiaoguo-modules.zip"
+      },
+      "note": "导出器产物",
+      "expect": {
+        "carrier": "moduleBundle",
+        "kind": "guoappModule",
+        "name": "xiaoguo-modules.zip",
+        "ids": [],
+        "entries": 2,
+        "score": 0,
+        "reason": "成员全部是子 zip"
+      }
+    },
+    {
+      "id": "file:_built/exported-js.zip",
+      "input": {
+        "kind": "file",
+        "path": "_built/exported-js.zip",
+        "fileName": "xiaoguo-js.zip"
+      },
+      "note": "导出器产物",
+      "expect": {
+        "carrier": "jsSubscriptionZip",
+        "kind": "js",
+        "name": "xiaoguo.json",
+        "ids": [],
+        "entries": 2,
+        "score": 0,
+        "reason": "含 xiaoguo.json 与 .js 脚本"
+      }
+    }
+  ]
+}
