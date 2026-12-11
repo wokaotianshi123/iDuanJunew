@@ -1,3 +1,4 @@
+use crate::compat::py::PyHostClient;
 use crate::crypto_host::{
     aes_crypt_aad, decode_bytes, encode_bytes, gunzip_bytes, hash_bytes, hmac_bytes, parse_m3u8, random_hex,
     rsa_encrypt, rsa_verify, unpack_packer,
@@ -478,6 +479,87 @@ const IDJ1_PRELUDE: &str = r#"
     selectFirst: (q) => { const r = call('html.select', { id, q: String(q), first: true }); return r.length ? node(r[0]) : null; }
   });
   const opt = (o, extra) => Object.assign({}, o || {}, extra);
+  const __compatMeta = call('compat.meta') || {};
+  // 小果模块 host 用 Uint8Array，idj1 host 用字符串；这几对函数只在边界转换。
+  const __b64chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  function __b64Bytes(s) {
+    const text = String(s || '').replace(/[\r\n\s=-]/g, '');
+    const out = [];
+    let acc = 0, bits = 0;
+    for (let i = 0; i < text.length; i++) {
+      const idx = __b64chars.indexOf(text.charAt(i));
+      if (idx < 0) continue;
+      acc = (acc << 6) | idx;
+      bits += 6;
+      if (bits >= 8) { bits -= 8; out.push((acc >> bits) & 255); }
+    }
+    return new Uint8Array(out);
+  }
+  function __bytesB64(bytes) {
+    const arr = bytes || [];
+    let out = '';
+    for (let i = 0; i < arr.length; i += 3) {
+      const b0 = arr[i] || 0, b1 = arr[i + 1], b2 = arr[i + 2];
+      out += __b64chars.charAt(b0 >> 2);
+      out += __b64chars.charAt(((b0 & 3) << 4) | ((b1 === undefined ? 0 : b1) >> 4));
+      out += b1 === undefined ? '=' : __b64chars.charAt(((b1 & 15) << 2) | ((b2 === undefined ? 0 : b2) >> 6));
+      out += b2 === undefined ? '=' : __b64chars.charAt(b2 & 63);
+    }
+    return out;
+  }
+  function __bytesArg(v) {
+    if (v === undefined || v === null) return new Uint8Array(0);
+    if (typeof v === 'string') {
+      const out = [];
+      for (let i = 0; i < v.length; i++) {
+        let c = v.charCodeAt(i);
+        if (c < 0x80) out.push(c);
+        else if (c < 0x800) out.push(0xc0 | (c >> 6), 0x80 | (c & 63));
+        else out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+      }
+      return new Uint8Array(out);
+    }
+    if (typeof v.length === 'number') {
+      const out = new Uint8Array(v.length);
+      for (let i = 0; i < v.length; i++) out[i] = v[i] & 255;
+      return out;
+    }
+    return new Uint8Array(0);
+  }
+  function __hexBytes(s) {
+    const text = String(s || '').replace(/[^0-9a-fA-F]/g, '');
+    const out = new Uint8Array(Math.floor(text.length / 2));
+    for (let i = 0; i < out.length; i++) out[i] = parseInt(text.substr(i * 2, 2), 16);
+    return out;
+  }
+  function __bytesHex(bytes) {
+    const arr = __bytesArg(bytes);
+    let out = '';
+    for (let i = 0; i < arr.length; i++) out += ('0' + arr[i].toString(16)).slice(-2);
+    return out;
+  }
+  function __bytesUtf8(bytes) {
+    const arr = __bytesArg(bytes);
+    const parts = [];
+    let i = 0;
+    while (i < arr.length) {
+      const b = arr[i++];
+      if (b < 0x80) { parts.push(String.fromCharCode(b)); continue; }
+      let c, n;
+      if ((b & 0xe0) === 0xc0) { c = b & 31; n = 1; }
+      else if ((b & 0xf0) === 0xe0) { c = b & 15; n = 2; }
+      else if ((b & 0xf8) === 0xf0) { c = b & 7; n = 3; }
+      else { parts.push('\ufffd'); continue; }
+      for (let j = 0; j < n && i < arr.length; j++) c = (c << 6) | (arr[i++] & 63);
+      parts.push(String.fromCodePoint ? String.fromCodePoint(c) : String.fromCharCode(c));
+    }
+    return parts.join('');
+  }
+  function __hashBytes(alg, key, data) {
+    const args = { alg: alg, data: __bytesB64(data), in: 'base64', out: 'base64' };
+    if (key !== null) { args.key = __bytesB64(key); args.keyEncoding = 'base64'; }
+    return __b64Bytes(call(key !== null ? 'crypto.hmac' : 'crypto.hash', args));
+  }
   const host = {
     version: call('host.version'),
     has: (cap) => call('host.has', { cap: String(cap) }),
@@ -522,6 +604,48 @@ const IDJ1_PRELUDE: &str = r#"
       remove: (k) => { call('storage.remove', { k: String(k) }); }
     },
     settings: call('settings.all') || {},
+    // ---- guoapp 兼容源模块用到的最小 host 面 ----
+    source: (__compatMeta && __compatMeta.source) ? String(__compatMeta.source) : '',
+    dramaId: (id) => call('compat.id', { kind: 'drama', id: String(id) }),
+    chapterId: (id, key) => call('compat.id', { kind: 'chapter', id: String(id), key: String(key == null ? '' : key) }),
+    manifest: () => call('compat.meta', { key: 'manifest' }),
+    baseUrl: () => call('compat.meta', { key: 'baseUrl' }),
+    preferredSite: () => call('compat.meta', { key: 'preferredSite' }),
+    cookieGet: (address, name) => call('cookie.get', { url: String(address), name: String(name) }),
+    cookieSet: (address, name, value) => { call('cookie.set', { url: String(address), name: String(name), value: String(value) }); return true; },
+    loadState: (name) => call('storage.get', { k: 'compat:' + String(name) }),
+    saveState: (name, value) => { call('storage.set', { k: 'compat:' + String(name), v: value === undefined ? null : value }); },
+    fetch: async (o) => {
+      const r = await call('compat.fetch', o || {});
+      if (o && o.binary && typeof r.body === 'string') r.body = __b64Bytes(r.body);
+      return r;
+    },
+    fetchText: async (o) => call('compat.fetch', o || {}),
+    utf8Encode: (s) => __bytesArg(String(s)),
+    utf8Decode: (b) => __bytesUtf8(b),
+    hexEncode: (b) => __bytesHex(b),
+    hexDecode: (s) => __hexBytes(String(s)),
+    base64Encode: (b) => __bytesB64(__bytesArg(b)),
+    base64Decode: (s) => __b64Bytes(String(s)),
+    md5: (b) => __hashBytes('md5', null, __bytesArg(b)),
+    sha1: (b) => __hashBytes('sha1', null, __bytesArg(b)),
+    sha256: (b) => __hashBytes('sha256', null, __bytesArg(b)),
+    sha512: (b) => __hashBytes('sha512', null, __bytesArg(b)),
+    hmacSha256: (key, data) => __hashBytes('sha256', __bytesArg(key), __bytesArg(data)),
+    randomBytes: (n) => __hexBytes(call('crypto.random', { n: Number(n) || 16 })),
+    gunzip: (b) => __b64Bytes(call('codec.gunzip', { data: __bytesB64(__bytesArg(b)) })),
+    resolveUrl: (base, rel) => call('url.resolve', { base: String(base), rel: String(rel) }),
+    parseUrl: (u) => {
+      const m = /^([a-z][a-z0-9+.-]*):\/\/([^\/?#]*)([^?#]*)(\?[^#]*)?(#.*)?$/i.exec(String(u || ''));
+      if (!m) return { href: String(u || ''), scheme: '', host: '', path: '', query: '', fragment: '' };
+      return { href: String(u), scheme: m[1].toLowerCase(), host: m[2], path: m[3] || '/',
+               query: (m[4] || '').replace(/^\?/, ''), fragment: (m[5] || '').replace(/^#/, '') };
+    },
+    compat: {
+      meta: (key) => call('compat.meta', { key: key == null ? '' : String(key) }),
+      pyCall: async (o) => call('compat.pyCall', o || {}),
+      xbpq: async (o) => call('compat.xbpq', o || {})
+    },
     error: (code, message) => { const e = new Error(String(message == null ? code : message)); e.code = String(code); return e; },
     log: (...a) => { call('log', { m: a.map(x => typeof x === 'string' ? x : JSON.stringify(x)).join(' ') }); }
   };
@@ -550,6 +674,8 @@ struct HostBridgeState {
     direct_client: reqwest::Client,
     rt_handle: tokio::runtime::Handle,
     log_sink: LogSink,
+    /// py: 源的长驻 Python 宿主，首次调用时惰性创建。
+    py: Option<PyHostClient>,
 }
 
 impl HostBridgeState {
@@ -585,6 +711,9 @@ impl HostBridgeState {
                         | "url"
                         | "image.stripes"
                         | "image.aes"
+                        | "compat"
+                        | "compat.py"
+                        | "compat.xbpq"
                 );
                 Ok(json!(supported))
             }
@@ -770,6 +899,11 @@ impl HostBridgeState {
                 (self.log_sink)(&self.plugin.id, "INFO", &msg);
                 Ok(Value::Null)
             }
+            "compat.meta" => Ok(self.compat_meta(&s("key"))),
+            "compat.id" => Ok(self.compat_id(&s("kind"), &s("id"), &s("key"))),
+            "compat.fetch" => self.compat_fetch(&a),
+            "compat.pyCall" => self.compat_py_call(&a),
+            "compat.xbpq" => self.compat_xbpq(&a),
             other => Err(("E_UNSUPPORTED".into(), format!("未知宿主能力 {}", other))),
         }
     }
@@ -1187,13 +1321,196 @@ impl HostBridgeState {
         }
         res
     }
+
+    // ==================== guoapp 兼容源宿主能力 ====================
+
+    fn compat_context(&self) -> Value {
+        let Some(desc) = self.plugin.manifest.description.as_deref() else {
+            return json!({});
+        };
+        let Some(raw) = desc.strip_prefix("idj-compat-context:") else {
+            return json!({});
+        };
+        serde_json::from_str(raw).unwrap_or(json!({}))
+    }
+
+    fn compat_meta(&self, key: &str) -> Value {
+        let ctx = self.compat_context();
+        if key.is_empty() {
+            return ctx;
+        }
+        if let Some(v) = ctx.get(key) {
+            if !v.is_null() {
+                return v.clone();
+            }
+        }
+        match key {
+            "source" => json!(self.plugin.manifest.name),
+            "preferredSite" => ctx
+                .get("manifest")
+                .and_then(|m| m.get("baseUrl"))
+                .cloned()
+                .unwrap_or(Value::Null),
+            _ => Value::Null,
+        }
+    }
+
+    fn compat_id(&self, kind: &str, id: &str, key: &str) -> Value {
+        let source = self
+            .compat_meta("source")
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| self.plugin.manifest.name.clone());
+        let id = match kind {
+            "chapter" => format!("{}:{}:{}", source, id, key),
+            _ => format!("{}:{}", source, id),
+        };
+        json!(id)
+    }
+
+    /// 模块 host.fetch/fetchText → idj1 http.request，回包补成模块期望的形态。
+    fn compat_fetch(&mut self, a: &Value) -> Result<Value, (String, String)> {
+        let mut req = a.clone();
+        if let Some(obj) = req.as_object_mut() {
+            if let Some(timeout_ms) = obj.get("timeoutMs").cloned() {
+                obj.insert("timeout".into(), timeout_ms);
+            }
+            if obj.get("noRedirect").and_then(|v| v.as_bool()).unwrap_or(false) {
+                obj.insert("redirect".into(), json!("manual"));
+            }
+            if let Some(headers) = obj.get_mut("headers").and_then(|v| v.as_object_mut()) {
+                for value in headers.values_mut() {
+                    if let Some(first) = value.as_array().and_then(|arr| arr.first()).cloned() {
+                        *value = first;
+                    }
+                }
+            }
+            let binary = obj.get("binary").and_then(|v| v.as_bool()).unwrap_or(false);
+            obj.insert(
+                "responseType".into(),
+                json!(if binary { "base64" } else { "text" }),
+            );
+        }
+        let resp = self.http_request(&req)?;
+        let mut headers = serde_json::Map::new();
+        if let Some(src) = resp.get("headers").and_then(|v| v.as_object()) {
+            for (k, v) in src {
+                headers.insert(k.clone(), json!(vec![v.clone()]));
+            }
+        }
+        Ok(json!({
+            "status": resp.get("status").cloned().unwrap_or(json!(0)),
+            "url": resp.get("url").cloned().unwrap_or(Value::Null),
+            "headers": headers,
+            "body": resp.get("body").cloned().unwrap_or(Value::Null),
+            "blocked": false,
+            "oversized": false
+        }))
+    }
+
+    fn compat_py_call(&mut self, a: &Value) -> Result<Value, (String, String)> {
+        let path = a.get("path").and_then(|v| v.as_str()).unwrap_or("");
+        let request = a.get("request").cloned().unwrap_or_else(|| json!({}));
+        if path.is_empty() {
+            return Err(("E_PY_PATH".into(), "py 源脚本路径为空".into()));
+        }
+        let exe_dir = current_exe_dir();
+        let python = crate::compat::py::resolve_python(&exe_dir).ok_or_else(|| {
+            (
+                "E_PY_UNSUPPORTED".into(),
+                "本版本未包含 Python 运行时。请设置 IDJ_PYTHON 指向 python 可执行文件，或使用带 py 宿主的构建。".into(),
+            )
+        })?;
+        let host_script = crate::compat::py::resolve_host_script(&exe_dir).ok_or_else(|| {
+            (
+                "E_PY_UNSUPPORTED".into(),
+                "找不到 idj_py_host.py。请设置 IDJ_PY_HOST 指向宿主脚本。".into(),
+            )
+        })?;
+        let tvbox = crate::compat::py::resolve_tvbox_py(&exe_dir);
+        if self.py.is_none() {
+            self.py = Some(PyHostClient::start(&python, &host_script, tvbox.as_deref())?);
+        }
+        let client = self.py.as_mut().expect("py client just initialized");
+        match client.call(path, request) {
+            Ok(v) => Ok(v),
+            Err(err) => {
+                // 进程级错误（崩溃/超时）丢掉旧进程，下次重新拉起。
+                if err.0.starts_with("E_PY_") {
+                    self.py = None;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn compat_xbpq(&mut self, a: &Value) -> Result<Value, (String, String)> {
+        let rule = a.get("rule").and_then(|v| v.as_str()).unwrap_or("");
+        if rule.trim().is_empty() {
+            return Err(("E_XBPQ".into(), "XBPQ 规则为空".into()));
+        }
+        let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("兼容源");
+        let key = crate::compat::ids::short_hash(rule);
+        let exe_dir = current_exe_dir();
+        let ctx = self.compat_context();
+        let data_dir = ctx
+            .get("dataDir")
+            .and_then(|v| v.as_str())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.storage_dir.clone());
+        let source = crate::compat::sidecar::ensure_source(
+            self.rt_handle.clone(),
+            &exe_dir,
+            &data_dir,
+            &key,
+            name,
+            rule,
+        )?;
+        let action = a.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        let mut payload = serde_json::Map::new();
+        payload.insert("action".into(), json!(action));
+        payload.insert("source".into(), json!(source));
+        payload.insert("force".into(), json!(true));
+        match action {
+            "categories" => {}
+            "catalog" => {
+                if let Some(v) = a.get("page") { payload.insert("page".into(), v.clone()); }
+                if let Some(v) = a.get("category") { payload.insert("category".into(), v.clone()); }
+                if let Some(v) = a.get("query") { payload.insert("query".into(), v.clone()); }
+            }
+            "detail" => {
+                if let Some(v) = a.get("drama") { payload.insert("drama".into(), v.clone()); }
+            }
+            "resolve" | "fallback" | "selectRoute" => {
+                for field in ["drama", "chapter", "index", "quality", "session", "route"] {
+                    if let Some(v) = a.get(field) {
+                        payload.insert(field.into(), v.clone());
+                    }
+                }
+            }
+            _ => return Err(("E_XBPQ".into(), format!("不支持的侧车动作 {}", action))),
+        }
+        crate::compat::sidecar::call_action(
+            self.rt_handle.clone(),
+            &exe_dir,
+            &data_dir,
+            Value::Object(payload),
+        )
+    }
+}
+
+fn current_exe_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// Converts `export default { ... }` single-file idj1 script into an evaluable expression returning the default object.
 fn wrap_idj1_script(script: &str) -> String {
     let rewritten = script.replace("export default", "const __idj_export =");
     format!(
-        "(function(){{\n'use strict';\n{}\nreturn typeof __idj_export !== 'undefined' ? __idj_export : (typeof module !== 'undefined' && module.exports ? module.exports : {{}});\n}})()",
+        "(function(){{\n'use strict';\nconst module = {{ exports: {{}} }}; const exports = module.exports;\n{}\nreturn typeof __idj_export !== 'undefined' ? __idj_export : module.exports;\n}})()",
         rewritten
     )
 }
@@ -1245,6 +1562,7 @@ pub async fn invoke_idj1(
             direct_client,
             rt_handle,
             log_sink,
+            py: None,
         }));
 
         let runtime = Runtime::new().map_err(|e| ("E_INTERNAL".into(), e.to_string()))?;

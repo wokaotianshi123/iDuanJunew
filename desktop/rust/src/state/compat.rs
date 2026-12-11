@@ -1,6 +1,7 @@
 //! 兼容源落库与导入分派（有副作用，所以放 state 层，不塞进 `compat` 纯函数区）。
 //!
-//! 只做 S2 该做的事：**识别 + 落盘 + 可列出/可删除**，不接执行层。
+//! 在 S2 的「识别 + 落盘 + 可列出/可删除」之上，落库成功后还会把四类源
+//! 注册成 idj1 虚拟插件（执行层）；注册失败只记日志，不影响落库。
 //! 磁盘布局（与 `state.json` 完全分开，免得动持久化 schema）：
 //!
 //! ```text
@@ -11,6 +12,10 @@
 
 use super::CoreEngine;
 use crate::compat::ids::{sanitize_rel, short_hash, slug};
+use crate::compat::runtime::{
+    js_source_to_idj1, module_source_to_idj1, py_source_to_idj1, virtual_plugin_archive_with,
+    virtual_plugin_id, xbpq_source_to_idj1,
+};
 use crate::compat::{detect, unpack, zip, CompatKind};
 use crate::security::is_blocked_private_host;
 use serde_json::{json, Value};
@@ -79,6 +84,26 @@ impl CompatStore {
         self.save(&items)
     }
 
+    /// 只更新元数据，不动已落盘的文件（与 put 的"整目录重写"语义区分开）。
+    pub fn update_meta(&self, meta: Value) -> Result<(), String> {
+        let id = meta.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        let dir_name = meta.get("dir").and_then(|v| v.as_str()).unwrap_or("");
+        if id.is_empty() || dir_name.is_empty() {
+            return Err("源缺少 id/dir，无法更新元数据".into());
+        }
+        let body = serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?;
+        let dir = self.dir.join(dir_name);
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("创建源目录失败：{}", e))?;
+        std::fs::write(dir.join("meta.json"), body)
+            .map_err(|e| format!("写入元数据失败：{}", e))?;
+        let mut items = self.list();
+        if let Some(existing) = items.iter_mut().find(|it| it.get("id").and_then(|v| v.as_str()) == Some(id)) {
+            *existing = meta;
+        }
+        self.save(&items)
+    }
+
     pub fn remove(&self, id: &str) -> Result<(), String> {
         let mut items = self.list();
         let mut removed = None;
@@ -136,6 +161,163 @@ impl CoreEngine {
     pub(super) fn compat_store(&self) -> Option<CompatStore> {
         let dir = self.store.read().data_dir.join("compat");
         CompatStore::open(dir).ok()
+    }
+
+    /// 把转译后的 idj1 脚本注册成虚拟插件，并把它写回兼容源元数据（runnable=true）。
+    /// 重复导入同一个源会覆盖同 id 插件，等价于更新。
+    fn install_virtual_plugin(
+        &self,
+        meta: &Value,
+        script: &str,
+        context: &Value,
+    ) -> Result<(), (String, String)> {
+        let compat_id = meta.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        let name = meta.get("name").and_then(|v| v.as_str()).unwrap_or("兼容源");
+        let hosts: Vec<String> = meta
+            .get("hosts")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        let archive = virtual_plugin_archive_with(compat_id, name, script, &hosts, context);
+        let vpid = virtual_plugin_id(compat_id);
+        self.install_plugin_archive_text(&archive, None)
+            .map_err(|e| ("E_PLUGIN".into(), format!("注册虚拟插件 {} 失败：{}", vpid, e.1)))?;
+        let store = self.compat_store().ok_or_else(|| {
+            ("E_IO".into(), "无法写回兼容源元数据".to_string())
+        })?;
+        let mut updated = meta.clone();
+        if let Some(obj) = updated.as_object_mut() {
+            obj.insert("runnable".into(), json!(true));
+            obj.insert("note".into(), json!("已接入执行层，可在源列表中播放"));
+            obj.insert("pluginId".into(), json!(vpid));
+        }
+        if let Err(e) = store.update_meta(updated) {
+            self.push_log(compat_id, "WARN", &format!("更新兼容源元数据失败：{}", e));
+        }
+        self.push_log(
+            compat_id,
+            "OK",
+            &format!("已注册可播放的虚拟插件 {}（{}）", vpid, name),
+        );
+        Ok(())
+    }
+
+    fn compat_source_file(&self, meta: &Value) -> Result<(PathBuf, String), (String, String)> {
+        let dir_name = meta.get("dir").and_then(|v| v.as_str()).unwrap_or("");
+        let entry = meta.get("entryFile").and_then(|v| v.as_str()).unwrap_or("");
+        if dir_name.is_empty() || entry.is_empty() {
+            return Err(("E_IO".into(), "兼容源缺少目录或入口文件".into()));
+        }
+        let data_dir = self.store.read().data_dir.clone();
+        let path = data_dir.join("compat").join(dir_name).join("files").join(entry);
+        if !path.is_file() {
+            return Err(("E_IO".into(), format!("兼容源入口不存在：{}", path.display())));
+        }
+        let source = std::fs::read_to_string(&path)
+            .map_err(|e| ("E_IO".into(), format!("读取兼容源失败：{}", e)))?;
+        Ok((path, source))
+    }
+
+    /// 按载体分派执行层注册。失败只记日志，绝不影响源已落库。
+    fn register_compat_runtime(&self, id: &str, carrier: &str, meta: &Value) {
+        let result = match carrier {
+            "jsScript" => self.register_js_virtual_plugin(meta),
+            "moduleZip" | "moduleBundle" => self.register_module_virtual_plugin(meta),
+            "pyScript" => self.register_py_virtual_plugin(meta),
+            "xbpqRule" | "xbpqBatch" | "xbpqList" => self.register_xbpq_virtual_plugin(meta),
+            _ => Ok(()),
+        };
+        if let Err((code, msg)) = result {
+            self.push_log(id, "WARN", &format!("虚拟插件注册失败（{}）：{}", code, msg));
+        }
+    }
+
+    /// JS 源 → CatPawOpen 适配器 → idj1 虚拟插件。
+    pub(super) fn register_js_virtual_plugin(&self, meta: &Value) -> Result<(), (String, String)> {
+        if meta.get("carrier").and_then(|v| v.as_str()).unwrap_or("") != "jsScript" {
+            return Ok(());
+        }
+        let (_, source) = self.compat_source_file(meta)?;
+        let script = js_source_to_idj1(&source);
+        let compat_id = meta.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        let context = json!({
+            "source": compat_id,
+            "kind": "js",
+            "dataDir": self.store.read().data_dir.to_string_lossy().to_string()
+        });
+        self.install_virtual_plugin(meta, &script, &context)
+    }
+
+    /// 小果模块 zip → CommonJS 模块适配器 → idj1 虚拟插件。
+    pub(super) fn register_module_virtual_plugin(&self, meta: &Value) -> Result<(), (String, String)> {
+        let (path, source) = self.compat_source_file(meta)?;
+        if !path.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("js")).unwrap_or(false) {
+            self.push_log(
+                meta.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                "WARN",
+                "模块包没有 main.js，无法注册为可播放插件",
+            );
+            return Ok(());
+        }
+        let data_dir = self.store.read().data_dir.clone();
+        let module_dir = path.parent().unwrap_or(&data_dir);
+        let manifest = module_dir
+            .join("manifest.json")
+            .canonicalize()
+            .ok()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .unwrap_or_else(|| "{}".into());
+        let value: Value = serde_json::from_str(&manifest).unwrap_or_else(|_| json!({}));
+        let source_id = value
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| meta.get("id").and_then(|v| v.as_str()).unwrap_or("guoapp"))
+            .to_string();
+        let base_url = value
+            .get("baseUrl")
+            .or_else(|| value.get("base"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let script = module_source_to_idj1(&source, &source_id, &manifest, &base_url);
+        let context = json!({
+            "source": source_id,
+            "kind": "guoapp",
+            "manifest": value,
+            "baseUrl": base_url,
+            "dataDir": data_dir.to_string_lossy().to_string()
+        });
+        self.install_virtual_plugin(meta, &script, &context)
+    }
+
+    /// py 源 → Python 宿主适配器 → idj1 虚拟插件。
+    pub(super) fn register_py_virtual_plugin(&self, meta: &Value) -> Result<(), (String, String)> {
+        let (path, _) = self.compat_source_file(meta)?;
+        let compat_id = meta.get("id").and_then(|v| v.as_str()).unwrap_or("py");
+        let name = meta.get("name").and_then(|v| v.as_str()).unwrap_or("py 源");
+        let script = py_source_to_idj1(&path.to_string_lossy(), name);
+        let context = json!({
+            "source": compat_id,
+            "kind": "py",
+            "path": path.to_string_lossy().to_string(),
+            "dataDir": self.store.read().data_dir.to_string_lossy().to_string()
+        });
+        self.install_virtual_plugin(meta, &script, &context)
+    }
+
+    /// XBPQ 规则 → 侧车适配器 → idj1 虚拟插件。
+    pub(super) fn register_xbpq_virtual_plugin(&self, meta: &Value) -> Result<(), (String, String)> {
+        let (path, rule) = self.compat_source_file(meta)?;
+        let compat_id = meta.get("id").and_then(|v| v.as_str()).unwrap_or("xbpq");
+        let name = meta.get("name").and_then(|v| v.as_str()).unwrap_or("XBPQ 源");
+        let script = xbpq_source_to_idj1(&path.to_string_lossy(), name, &rule);
+        let context = json!({
+            "source": compat_id,
+            "kind": "xbpq",
+            "path": path.to_string_lossy().to_string(),
+            "dataDir": self.store.read().data_dir.to_string_lossy().to_string()
+        });
+        self.install_virtual_plugin(meta, &script, &context)
     }
 
     /// 探测磁盘上的一个文件或一段文本，只回报判定结果，不落盘。
@@ -250,8 +432,10 @@ impl CoreEngine {
                 None,
             );
             store
-                .put(meta, &[(rel, bytes.clone())])
+                .put(meta.clone(), &[(rel, bytes.clone())])
                 .map_err(|e| ("E_IO".into(), e))?;
+            // 转译成 idj1 虚拟插件，直接进入播放链路；失败不影响落库。
+            self.register_compat_runtime(&id, code, &meta);
             return Ok(json!({
                 "carrier": code,
                 "kind": kind.code(),
@@ -294,6 +478,7 @@ impl CoreEngine {
                 if let Err(e) = store.put(meta.clone(), &files) {
                     return Err(("E_IO".into(), e));
                 }
+                self.register_compat_runtime(&id, "moduleZip", &meta);
                 imported.push(meta);
                 continue;
             }
@@ -344,6 +529,7 @@ impl CoreEngine {
                 if let Err(e) = store.put(meta.clone(), &files) {
                     return Err(("E_IO".into(), e));
                 }
+                self.register_compat_runtime(&id, meta.get("carrier").and_then(|v| v.as_str()).unwrap_or(""), &meta);
                 imported.push(meta);
             }
         }
@@ -430,6 +616,7 @@ impl CoreEngine {
             if let Err(e) = store.put(meta.clone(), &[(rel, payload)]) {
                 return Err(("E_IO".into(), e));
             }
+            self.register_compat_runtime(&id, meta.get("carrier").and_then(|v| v.as_str()).unwrap_or(""), &meta);
             imported.push(meta);
         }
 

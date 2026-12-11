@@ -1,7 +1,7 @@
 # 状态与本轮验证记录
 
 > 时间：2026-12-11 · 基线提交：iDuanJu `main`（解压自 `iDuanJu-main (1).zip`）+ guoappxp 工作副本。
-> 结论先说：**规范、判定器、四端探测器、py 宿主与随包运行时都已完成并跑通验证；统一导入/导出的 UI 接线尚未动。**
+> 结论先说：**规范、判定器、四端探测器、py 宿主与随包运行时已完成并跑通验证；桌面端四类兼容源的执行层已接入，导入后能注册成虚拟插件走播放链路；导出 UI、iOS/Android 原生执行层仍未做。**
 
 ## 1. 本轮做了什么
 
@@ -19,11 +19,14 @@
 | **py 宿主**（RPC 主循环 + 宿主回调 + 方言适配） | `shared/py-host/idj_py_host.py` | ✅ 27 项探针 + 8 项自检 |
 | **py 宿主随包运行时**（下载 → 裁剪 → 自检一条命令） | `scripts/fetch-desktop-python.sh`、`scripts/build-desktop-python.py` | ✅ 真下载 3.13.18 后自检 8/8 |
 | 侧车端到端验证 | 本文 §3 | ✅ |
+| **桌面执行层**：四类源 → idj1 虚拟插件 | `desktop/rust/src/compat/runtime.rs`、`py.rs`、`sidecar.rs`、`plugin_runtime.rs`、`state/compat.rs` | ✅ 6 项适配器测试 + 全部 134 项 lib 测试通过 |
 
-本轮**没有**做（按约定「先架构与规范、逐端填」押后）：
+桌面执行层的边界要说清：
 
-- 统一导入/导出的 UI 接线（改动点已在 `ADAPTER_ZH.md §2–§5` 标到文件与行号）。
-- 三端的**执行层**（探测器只是纯函数；真正跑源仍是侧车的活，见 `ADAPTER_ZH.md §6` S3/S4）。
+- JS / 小果模块：在 rquickjs 沙箱内直接跑，已做端到端测试（home/category/detail/play）。
+- py：Rust 侧长驻 CPython 子进程跑 `idj_py_host.py`；宿主协议自检 8/8，Rust 客户端在缺运行时/缺宿主脚本时显式报 `unsupported`。
+- XBPQ：走 guoappxp Go 侧车；**侧车可执行文件尚未随包分发**，缺失时报 `E_SIDECAR_MISSING`，不会静默当作已接好。
+- 统一**导出** UI 接线、iOS/Android 原生执行层仍未做（改动点见 `ADAPTER_ZH.md §2–§5`）。
 
 ## 2. 怎么自己复跑
 
@@ -156,7 +159,7 @@ curl -s http://127.0.0.1:18080/api/info
 
 | # | 缺口 | 影响 | 下一步 |
 | --- | --- | --- | --- |
-| 1 | 三端执行层未落地 | 现在导入后只能识别，不能再现「能播」 | 按 `ADAPTER_ZH.md §6` S3 → S4：先侧车接通桌面，再 iOS/Android 原生 |
+| 1 | ~~桌面执行层未落地~~ **已关闭** | 四类源落库后会注册 idj1 虚拟插件，JS/模块走沙箱，py 走子进程，XBPQ 走侧车 | iOS/Android 原生执行层仍未做；XBPQ 侧车二进制还未随包分发 |
 | ~~2~~ | ~~侧车没有 py~~ **已关闭** | 桌面 py 源可用；没有运行时是显式 `unsupported` | 见 `PY_HOST_ZH.md`：随包裁剪 CPython（20.6 MB / 9.1 MB）、一条命令复现、8 项自检 |
 | 3 | XBPQ 引擎只有 Dart 侧没有规则执行 | 判定能过，规则跑不了 | 直接搬 wrxbpq `internal/xbpq`（Go）作侧车能力；三端再按语言移植 |
 | 4 | iDuanJu 三端的类型还没加 `kind` | 前缀分派靠字符串，易错 | S2 时先改模型（`ADAPTER_ZH.md §3.2/§4.2`） |
@@ -169,7 +172,7 @@ curl -s http://127.0.0.1:18080/api/info
 
 | 需求 | 状态 |
 | --- | --- |
-| ① 移植在线仓库 / xbpq 解析 / js 沙箱 / py 沙箱到 iDuanJu，兼容小果模块、xbpq 规则、js 规则、py 文件 | **契约、判定、四端探测器、py 宿主与随包运行时都已完成**；执行层（真正跑源）待逐端填，侧车已能承担在线仓库、模块、xbpq、js 四类的行为基准 |
+| ① 移植在线仓库 / xbpq 解析 / js 沙箱 / py 沙箱到 iDuanJu，兼容小果模块、xbpq 规则、js 规则、py 文件 | **契约、判定、四端探测器、py 宿主与随包运行时都已完成**；桌面执行层已接：JS/模块原生沙箱、py 子进程、XBPQ 侧车；iOS/Android 原生执行层待填 |
 | ② 导入归一为统一入口，自动识别模块订阅 / xbpq / js 订阅 / py 订阅 / 本地模块 zip / js / py | **桌面端已接线**：拖入 / 直链 / 粘贴三条入口都先跑 `compat.detect`，兼容域的落库到「兼容源」面板（`compat.list` / `compat.remove`），原生格式仍走既有安装分支；判定侧 51 例 golden 四端对拍 |
 | ② 导出并入 iDuanJu 导出项，支持导出对应五类产物 | **导出实现完成并验证**（含被原版反向接受）；UI 接线与文件命名约定已给出 |
 | ③ 桌面端 py 沙箱宿主随包分发 | **完成并实测**：21 例判定 → 宿主 27 项探针 + 8 项自检 → 运行时 20.6 MB / 压缩 9.1 MB / 冷启动 559 ms / HTTPS 可用，见 `PY_HOST_ZH.md` |
@@ -186,7 +189,7 @@ curl -s http://127.0.0.1:18080/api/info
 | 直链导入 | `.zip`/`.py`/`.json`/`.txt` 直链先试 `compat.import(url)`，返回 `E_NATIVE` 或数量为 0 时再走 `plugin.install_url` |
 | 粘贴安装 | 先 `compat.detect(text)`，兼容域直接落库（HGhubX 口令就是这条路），否则走原来的 TVBox/M3U/插件分支 |
 
-落库位置 `<data>/compat/`：`index.json` + 每个源一个目录（`meta.json` + `files/`）。刻意与 `state.json` 分开，不动持久化 schema；`library.snapshot` 顺带返回 `compatSources`，前端一次刷新就能拿到。UI 在插件页新增第 4 个页签「兼容源」，逐条显示类型/载体/入口文件，并如实标注「执行层未接」。
+落库位置 `<data>/compat/`：`index.json` + 每个源一个目录（`meta.json` + `files/`）。刻意与 `state.json` 分开，不动持久化 schema；`library.snapshot` 顺带返回 `compatSources`，前端一次刷新就能拿到。UI 在插件页新增第 4 个页签「兼容源」，逐条显示类型/载体/入口文件；执行层接通后 `meta.runnable=true`，UI 标注改为「已接入执行层，可在源列表中播放」。
 
 ### 6.2 对齐 guoappxp 支持的格式
 

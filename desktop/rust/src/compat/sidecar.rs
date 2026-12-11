@@ -1,0 +1,252 @@
+//! guoappxp Go 侧车的极简客户端（XBPQ 源用）。
+//!
+//! 侧车是 `ADAPTER_ZH.md §1` 的已验证基线：只监听 127.0.0.1，统一走
+//! `POST /api/request`。这里不实现 XBPQ 规则引擎——那是对照实现，端上
+//! 原生引擎没落地前，侧车就是 XBPQ 源的执行层。找不到侧车时显式报
+//! `E_SIDECAR_MISSING`，不静默把源标成可播。
+
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+static SIDECAR: OnceLock<Mutex<Option<SidecarClient>>> = OnceLock::new();
+static SOURCES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+/// 找侧车可执行文件。发布包约定放在 `<exe目录>/guoapp-compat/`；
+/// 开发时可用 `IDJ_COMPAT_SIDECAR` 指向本地编译产物。
+pub fn resolve_sidecar(exe_dir: &Path) -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var("IDJ_COMPAT_SIDECAR") {
+        let p = PathBuf::from(raw.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let candidates = [
+        exe_dir.join("guoapp-compat/idj-guoa-compat.exe"),
+        exe_dir.join("guoapp-compat/idj-guoa-compat"),
+        exe_dir.join("idj-guoa-compat.exe"),
+        exe_dir.join("idj-guoa-compat"),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// 从 XBPQ 规则文本里抓站点根。常见字段都试一遍，取第一个像 URL 的。
+pub fn rule_base(rule: &str) -> String {
+    let value: Value = match serde_json::from_str(rule.trim()) {
+        Ok(v) => v,
+        Err(_) => return String::new(),
+    };
+    let mut objects = Vec::new();
+    match &value {
+        Value::Object(_) => objects.push(value.clone()),
+        Value::Array(items) => objects.extend(items.iter().filter(|v| v.is_object()).cloned()),
+        _ => {}
+    }
+    for key in ["主页url", "首页url", "请求", "分类url", "分类Url", "搜索url", "base", "baseUrl"] {
+        for obj in &objects {
+            if let Some(raw) = obj.get(key).and_then(|v| v.as_str()) {
+                let trimmed = raw.trim();
+                if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                    let clean = trimmed.split('{').next().unwrap_or(trimmed);
+                    let clean = clean.trim_end_matches('/');
+                    if !clean.is_empty() {
+                        return clean.to_string();
+                    }
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+/// 确保规则已经注册到侧车，返回侧车分配的 source id。
+pub fn ensure_source(
+    rt: tokio::runtime::Handle,
+    exe_dir: &Path,
+    data_dir: &Path,
+    key: &str,
+    name: &str,
+    rule: &str,
+) -> Result<String, (String, String)> {
+    let sources = SOURCES.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(id) = sources.lock().ok().and_then(|m| m.get(key).cloned()) {
+        return Ok(id);
+    }
+    let mut sidecar = with_sidecar(rt, exe_dir, data_dir)?;
+    let client = sidecar
+        .as_mut()
+        .ok_or_else(|| ("E_SIDECAR".into(), "侧车未启动".into()))?;
+    let base = rule_base(rule);
+    let reply = client.request(json!({
+        "action": "addCustomSource",
+        "name": name,
+        "base": base,
+        "rule": rule,
+        "kind": "maccms"
+    }))?;
+    let id = reply
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            (
+                "E_SIDECAR".into(),
+                format!("侧车没有返回自定义源 id：{}", reply),
+            )
+        })?;
+    if let Ok(mut m) = sources.lock() {
+        m.insert(key.to_string(), id.clone());
+    }
+    Ok(id)
+}
+
+/// 直接调侧车动作（categories / catalog / detail / resolve…）。
+pub fn call_action(
+    rt: tokio::runtime::Handle,
+    exe_dir: &Path,
+    data_dir: &Path,
+    payload: Value,
+) -> Result<Value, (String, String)> {
+    let mut sidecar = with_sidecar(rt, exe_dir, data_dir)?;
+    let client = sidecar
+        .as_mut()
+        .ok_or_else(|| ("E_SIDECAR".into(), "侧车未启动".into()))?;
+    client.request(payload)
+}
+
+fn with_sidecar<'a>(
+    rt: tokio::runtime::Handle,
+    exe_dir: &Path,
+    data_dir: &Path,
+) -> Result<std::sync::MutexGuard<'a, Option<SidecarClient>>, (String, String)> {
+    let slot = SIDECAR.get_or_init(|| Mutex::new(None));
+    let mut guard = slot
+        .lock()
+        .map_err(|_| ("E_SIDECAR".into(), "侧车状态被污染".into()))?;
+    if guard.is_none() {
+        *guard = Some(SidecarClient::start(rt.clone(), exe_dir, data_dir)?);
+    }
+    // 进程被用户杀掉时重建一次。
+    let dead = guard
+        .as_mut()
+        .and_then(|c| c.child.try_wait().ok().flatten())
+        .is_some();
+    if dead {
+        *guard = Some(SidecarClient::start(rt.clone(), exe_dir, data_dir)?);
+    }
+    Ok(guard)
+}
+
+struct SidecarClient {
+    child: Child,
+    base: String,
+    http: reqwest::Client,
+    rt: tokio::runtime::Handle,
+}
+
+impl SidecarClient {
+    fn start(rt: tokio::runtime::Handle, exe_dir: &Path, data_dir: &Path) -> Result<Self, (String, String)> {
+        let exe = resolve_sidecar(exe_dir).ok_or_else(|| {
+            (
+                "E_SIDECAR_MISSING".into(),
+                "没有找到 guoappxp 侧车。请用 IDJ_COMPAT_SIDECAR 指向 idj-guoa-compat，或把可执行文件放到 guoapp-compat/ 目录。".into(),
+            )
+        })?;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| ("E_SIDECAR".into(), format!("找空闲端口失败：{}", e)))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| ("E_SIDECAR".into(), e.to_string()))?
+            .port();
+        drop(listener);
+
+        let data = data_dir.join("guoapp-compat");
+        std::fs::create_dir_all(&data)
+            .map_err(|e| ("E_SIDECAR".into(), format!("创建侧车数据目录失败：{}", e)))?;
+        let child = Command::new(&exe)
+            .arg("-host")
+            .arg("127.0.0.1")
+            .arg("-port")
+            .arg(port.to_string())
+            .arg("-data")
+            .arg(&data)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| ("E_SIDECAR".into(), format!("启动侧车失败：{}", e)))?;
+        let base = format!("http://127.0.0.1:{}", port);
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(45))
+            .build()
+            .map_err(|e| ("E_SIDECAR".into(), e.to_string()))?;
+        let client = Self { child, base, http, rt: rt.clone() };
+        client.wait_ready()?;
+        Ok(client)
+    }
+
+    fn wait_ready(&self) -> Result<(), (String, String)> {
+        let url = format!("{}/api/info", self.base);
+        let http = self.http.clone();
+        self.rt.block_on(async move {
+            for _ in 0..40 {
+                if let Ok(resp) = http.get(&url).send().await {
+                    if resp.status().is_success() {
+                        return Ok(());
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            Err((
+                "E_SIDECAR".into(),
+                "侧车启动后 6 秒内健康检查未通过（/api/info）".into(),
+            ))
+        })
+    }
+
+    fn request(&mut self, payload: Value) -> Result<Value, (String, String)> {
+        let url = format!("{}/api/request", self.base);
+        let http = self.http.clone();
+        self.rt.block_on(async move {
+            let resp = http
+                .post(&url)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| ("E_SIDECAR".into(), format!("请求侧车失败：{}", e)))?;
+            let status = resp.status();
+            let text = resp
+                .text()
+                .await
+                .map_err(|e| ("E_SIDECAR".into(), format!("读侧车回包失败：{}", e)))?;
+            if !status.is_success() {
+                return Err(("E_SIDECAR".into(), format!("侧车 HTTP {}: {}", status.as_u16(), trim(&text))));
+            }
+            let value: Value = serde_json::from_str(&text)
+                .map_err(|e| ("E_SIDECAR".into(), format!("侧车回包不是 JSON：{}", e)))?;
+            if value.get("ok") == Some(&json!(false)) {
+                let msg = value
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("侧车执行失败");
+                return Err(("E_SIDECAR".into(), msg.to_string()));
+            }
+            Ok(value)
+        })
+    }
+}
+
+impl Drop for SidecarClient {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn trim(text: &str) -> String {
+    text.chars().take(200).collect()
+}

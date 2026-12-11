@@ -270,17 +270,17 @@ codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP"
 
 ## 9. 降级路径（没有运行时怎么办）
 
-客户端这半边已经就绪（`desktop/lib/core/py_host.dart`），约定：
+桌面 Rust 引擎这半边已经接线（`desktop/rust/src/compat/py.rs` + `plugin_runtime.rs` 的
+`compat.pyCall`）。Dart 的 `desktop/lib/core/py_host.dart` 仍是独立参考实现，目前没有调用方：
 
 ```
-resolvePython() == null
-  → PyHost.start() 抛 PyHostException(code: 'py_spawn')
-  → 【S3 待接】引擎层把该源的能力标成 unsupported，不 throw 到 UI 线程
-  → 【S3 待接】列表里 py 源显示"本版本不含 Python 运行时"，点开给出安装建议
+compat::py::resolve_python() == null
+  → compat.pyCall 返回 E_PY_UNSUPPORTED
+  → 虚拟插件已注册，但分类/目录/详情/取流调用显式失败，错误文案指向 IDJ_PYTHON
+  → 不影响 JS / 模块 / XBPQ 源
 ```
 
-引擎层的映射还没接线（`PyHost` 目前没有调用方，属于 `ADAPTER_ZH.md §6` 的 S3/S4），
-所以下面三条是**契约**而不是已完成的行为：
+下面三条是已经生效的行为约束：
 
 三条硬要求：
 
