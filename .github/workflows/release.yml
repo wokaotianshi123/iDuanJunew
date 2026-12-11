@@ -45,6 +45,13 @@ on:
 permissions:
   contents: write
 
+# Windows runner 的 Python 默认按本地代码页（cp1252）写 stdout，日志里带中文就会
+# UnicodeEncodeError 把构建打断。脚本自身已 reconfigure，这里再加一层保险，
+# 让任何新加的 python 步骤（含子进程）默认就是 UTF-8。
+env:
+  PYTHONUTF8: '1'
+  PYTHONIOENCODING: utf-8
+
 # 两次发布同时跑会各自算出同一个版本号，串行化后不会撞车。
 concurrency:
   group: release

@@ -24,6 +24,13 @@ import sys
 import tempfile
 import threading
 
+# Windows 的 stdout 是本地代码页，中文检查项会 UnicodeEncodeError。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError, ValueError):
+        pass
+
 TIMEOUT = 60
 
 SAMPLE = '''# -*- coding: utf-8 -*-

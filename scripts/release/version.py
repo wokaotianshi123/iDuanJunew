@@ -33,6 +33,15 @@ import re
 import subprocess
 import sys
 
+# Windows 的 stdout 默认用本地代码页（cp1252 / cp936），日志里带中文就会
+# UnicodeEncodeError 直接中断构建。统一改成 UTF-8；万一编不出来就退化成替换符
+# ——少一个字比整个构建挂掉强。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError, ValueError):
+        pass
+
 TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 
 # 补丁位满 9 就进次版本，和「1.0.0-1.0.9 → 1.1.0」的口径一致。

@@ -32,6 +32,12 @@ on:
 permissions:
   contents: read
 
+# Windows runner 的 Python 默认按本地代码页写 stdout，中文日志会 UnicodeEncodeError，
+# 和 release.yml 保持一致统一成 UTF-8。
+env:
+  PYTHONUTF8: '1'
+  PYTHONIOENCODING: utf-8
+
 jobs:
   ios:
     if: ${{ inputs.build_ios }}

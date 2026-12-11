@@ -460,19 +460,20 @@ def _rpc_main():
 
 
 if __name__ == "__main__":
+    # Windows 中文系统的 stdout/stderr 默认 cp936，父进程按 UTF-8 读会在中文上炸掉。
+    # 统一改成 UTF-8；编不出来的字符退化成替换符，别因为日志字符中断协议。
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError, ValueError):
+            pass
+
     if "--rpc" in sys.argv:
         _rpc_main()
     elif "--validate" in sys.argv:
         target = sys.argv[sys.argv.index("--validate") + 1]
         with open(target, encoding="utf-8") as handle_in:
-            report = json.dumps(validate_source(handle_in.read()), ensure_ascii=False)
-        # 这里必须显式 UTF-8：Windows 中文系统的 stdout 默认 cp936，
-        # 父进程（Dart/构建脚本）按 UTF-8 读就会在中文理由上炸掉。
-        try:
-            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:  # noqa: BLE001 python < 3.7 或已换过流
-            pass
-        print(report)
+            print(json.dumps(validate_source(handle_in.read()), ensure_ascii=False))
     else:
         print("用法：python idj_py_host.py --rpc（父进程通过 stdio 驱动）", file=sys.stderr)
         sys.exit(2)

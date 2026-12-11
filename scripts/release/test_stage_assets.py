@@ -18,8 +18,22 @@ import sys
 import tempfile
 import zipfile
 
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError, ValueError):
+        pass
+
 HERE = pathlib.Path(__file__).resolve().parent
 SCRIPT = pathlib.Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else HERE / "stage_assets.py"
+
+
+def first_line(text: str) -> str:
+    """取第一行非空输出。子进程可能一个字都没写（自己先崩了），不能直接下标 [0]。"""
+    for line in (text or "").splitlines():
+        if line.strip():
+            return line.strip()[:140]
+    return "（无输出）"
 
 VERSION = "1.0.0"
 BUILD = "1000000"
@@ -100,7 +114,10 @@ def run(root: pathlib.Path, *, tag: str = TAG, version: str = VERSION) -> tuple:
             "--notes", "release-notes.md", "--badging", "apk-manifest.txt",
             "--github-env", str(env_file), "--build-sha", "deadbeef",
             "--run-url", "https://example/run"]
-    proc = subprocess.run(argv, cwd=str(root), capture_output=True, text=True)
+    # 子进程被检脚本已强制 UTF-8 输出，这里必须显式按 UTF-8 解码：
+    # text=True 会用本地代码页（Windows 上 cp936 / cp1252），中文提示会变乱码。
+    proc = subprocess.run(argv, cwd=str(root), capture_output=True, text=True,
+                          encoding="utf-8", errors="replace")
     notes_path = root / "release-notes.md"
     release_dir = root / "dist" / "release"
     staged = sorted(item.name for item in release_dir.iterdir()) if release_dir.is_dir() else []
@@ -125,9 +142,9 @@ for label, platforms, expected_exit in CASES:
         print("== %s ==" % label)
         check("退出码 %d（期望 %d）" % (proc.returncode, expected_exit),
               proc.returncode == expected_exit,
-              (proc.stderr or proc.stdout).strip().splitlines()[-1][:120] if proc.returncode else "")
+              first_line(proc.stderr or proc.stdout) if proc.returncode else "")
         if expected_exit != 0:
-            print("    原因：%s" % (proc.stderr or proc.stdout).strip().splitlines()[0][:120])
+            print("    原因：%s" % first_line(proc.stderr or proc.stdout))
             continue
         check("SHA256SUMS.txt 已生成", "SHA256SUMS.txt" in staged)
         check("发布说明非空且带版本", "i短剧" in notes and notes.startswith("i短剧"))
@@ -164,7 +181,7 @@ for label, platforms, options in NEGATIVE:
                                             if k in ("drop_member", "artifact_version")})
         proc, _, _, _ = run(root, **{k: v for k, v in options.items() if k == "tag"})
         check("%s → 退出码 1" % label, proc.returncode == 1,
-              (proc.stderr or "").strip().splitlines()[0][:140] if proc.returncode else "居然成功了")
+              first_line(proc.stderr or proc.stdout) if proc.returncode else "居然成功了")
     finally:
         shutil.rmtree(root, ignore_errors=True)
 

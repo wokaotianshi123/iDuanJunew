@@ -43,6 +43,13 @@ import sys
 import tempfile
 import zipfile
 
+# Windows 的 stdout 是本地代码页（cp936 / cp1252），打中文进度会 UnicodeEncodeError。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError, ValueError):
+        pass
+
 # 裁掉的东西：测试、GUI、安装器、打包工具、时区库，以及桌面端用不到的重模块。
 # 判断依据是"宿主 + shared/tvbox/py + 常见 py 源"的导入闭包，多留一点不心疼，
 # 但下面这些是确定不用的。

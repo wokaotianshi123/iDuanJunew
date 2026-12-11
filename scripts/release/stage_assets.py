@@ -22,6 +22,13 @@ import re
 import sys
 import zipfile
 
+# Windows runner 的 stdout 是本地代码页，中文提示会直接抛 UnicodeEncodeError。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError, ValueError):
+        pass
+
 # 平台键 → 产物目录（相对 --dist）
 PLATFORM_DIRS = {
     "ios": "ios",
