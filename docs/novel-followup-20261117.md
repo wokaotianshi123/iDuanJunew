@@ -54,8 +54,8 @@ Android：先将合集保存到本地，不提交文件。
 ```powershell
 .\android\gradlew.bat -p android :core:test :core:novelProbeClasspath -I "$PWD/scripts/novel-validation/kotlin.init.gradle" -PnovelClasspathFile="$PWD/work/novel-classpath.txt"
 $cp = Get-Content work/novel-classpath.txt -Raw
-java -Xmx256m -cp $cp app.iduanju.core.NovelCollectionProbe work/1335.json 8 live
-java -Xmx256m -cp $cp app.iduanju.core.NovelCollectionProbe work/1335.json 9 live
+java -Xmx256m -cp $cp com.iduanjunew.app.core.NovelCollectionProbe work/1335.json 8 live
+java -Xmx256m -cp $cp com.iduanjunew.app.core.NovelCollectionProbe work/1335.json 9 live
 ```
 
 索引 8/9 仅适用于记录的合集快照。Swift/macOS 和双端原生主题操作使用 `novel source validation` Actions；Android 模拟器测试用 `:app:connectedDebugAndroidTest`。

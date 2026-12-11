@@ -50,7 +50,7 @@ dart prototypes/guoapp-compat/dart/bin/compat_golden.dart
 dart prototypes/guoapp-compat/dart/bin/compat_audit.dart
 #    各端测试框架跑同一份 detect_golden.json（Rust/Kotlin/Swift 见 ADAPTER_ZH §6）
 #    Rust:   cd desktop/rust && cargo test
-#    Kotlin: cd android && ./gradlew :core:test --tests "app.iduanju.core.compat.CompatDetectTest"
+#    Kotlin: cd android && ./gradlew :core:test --tests "com.iduanjunew.app.core.compat.CompatDetectTest"
 #    无 Gradle 时也可以只用 kotlinc 编译探测器源码直接跑对拍（本机就是这么验的）
 
 # 5) py 宿主：本机解释器跑一遍协议自检

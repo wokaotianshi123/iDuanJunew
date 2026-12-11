@@ -2,7 +2,7 @@
 """Native half of HOST_ABI.md for Python spiders on Android (Chaquopy)."""
 from java import jclass
 
-_Host = jclass('app.iduanju.tvbox.runtime.PyHost')
+_Host = jclass('com.iduanjunew.app.tvbox.runtime.PyHost')
 
 
 def call(name, args_json):

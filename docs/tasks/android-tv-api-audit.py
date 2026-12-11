@@ -116,7 +116,7 @@ def has_member(classes, cls, member, kind):
     return False
 
 
-def dex_refs(dex_dir, dexdump, owner_prefix="Lapp/iduanju/"):
+def dex_refs(dex_dir, dexdump, owner_prefix="Lcom/iduanjunew/app/"):
     """只统计 owner_prefix 开头的类里的指令（即我们自己的代码），androidx 等库内部的版本判断不在范围内。"""
     methods, fields, types = defaultdict(set), defaultdict(set), defaultdict(set)
     import glob

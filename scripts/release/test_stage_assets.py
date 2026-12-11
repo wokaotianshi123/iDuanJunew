@@ -75,7 +75,7 @@ def make_windows(path: pathlib.Path, drop: str = "") -> None:
 
 def make_apk_badging(path: pathlib.Path, version: str) -> None:
     path.write_text(
-        "package: name='app.iduanju' versionCode='%s' versionName='%s-android'\n"
+        "package: name='com.iduanjunew.app' versionCode='%s' versionName='%s-android'\n"
         "sdkVersion:'26'\ntargetSdkVersion:'34'\n" % (BUILD, version),
         encoding="utf-8",
     )

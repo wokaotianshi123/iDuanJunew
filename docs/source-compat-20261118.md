@@ -84,8 +84,8 @@ JAVA_HOME=/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home \
 SIMULATOR_ID=<own-uuid> STV_COMPAT_AI=1 SOURCE_PACKAGES=/tmp/stv-dd/SourcePackages \
  bash scripts/source-compat/run_native_ios.sh
 # Android 先 assembleDebug + assembleDebugAndroidTest，并安装这两个 apk 到空闲/专属模拟器
-adb -s <own-device> shell am instrument -w -r -e sourceCompatLive 1 -e class app.iduanju.SourceCompatibilityTest \
- app.iduanju.test/androidx.test.runner.AndroidJUnitRunner
+adb -s <own-device> shell am instrument -w -r -e sourceCompatLive 1 -e class com.iduanjunew.app.SourceCompatibilityTest \
+ com.iduanjunew.app.test/androidx.test.runner.AndroidJUnitRunner
 ```
 
 - 可导入配置：`examples/source-compat/`（经典文本 + 合法 M3U + idjplugin + 导入说明）。

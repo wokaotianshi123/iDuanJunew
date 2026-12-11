@@ -25,7 +25,7 @@
         errorLine1="                it.type == AudioDeviceInfo.TYPE_USB_DEVICE || it.type == AudioDeviceInfo.TYPE_USB_HEADSET"
         errorLine2="                                                                         ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
         <location
-            file="src/main/java/app/iduanju/music/MusicEffects.kt"
+            file="src/main/java/com/iduanjunew/app/music/MusicEffects.kt"
             line="107"
             column="74"/>
     </issue>
@@ -36,7 +36,7 @@
         errorLine1="        if(w!=null){WindowCompat.setDecorFitsSystemWindows(w,false);if(hasCutoutField)w.attributes=w.attributes.apply{layoutInDisplayCutoutMode=android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES}}"
         errorLine2="                                                                                                                                                ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
         <location
-            file="src/main/java/app/iduanju/novel/NovelReaderScreen.kt"
+            file="src/main/java/com/iduanjunew/app/novel/NovelReaderScreen.kt"
             line="147"
             column="145"/>
     </issue>

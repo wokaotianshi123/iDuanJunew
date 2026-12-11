@@ -4,7 +4,7 @@
 
 ## 1. 范围与原则
 
-- 同一个 APK：新增 `TvActivity`（`app.iduanju`），代码全部放在 `app.iduanju.ui.tv`，手机端 `MainActivity`、`RootScreen` 不动。
+- 同一个 APK：新增 `TvActivity`（`com.iduanjunew.app`），代码全部放在 `com.iduanjunew.app.ui.tv`，手机端 `MainActivity`、`RootScreen` 不动。
 - 界面用 Compose + `androidx.tv:tv-material:1.0.0`（与 Compose BOM `2024.12.01` / Compose 1.7.6 兼容）；列表用 foundation `LazyRow` / `LazyColumn`，不用已废弃的 `TvLazy*`。
 - 数据层全部复用：`IdjApp.instance.{settings,library,plugins,cms,webdav}`、`PluginVideo`、`Catalog`、`LibraryStore`、`PlayerSession`、`WebDAVSync`。唯一重构是首页数据层抽成 `HomeFeedState`（§7）。
 - 原型是交互与视觉标准：testTag 一律沿用原型的焦点 key；`TvMainPathTest` / `TvSyncFlowTest` 与原型的两份键盘测试逐步对应。
@@ -18,7 +18,7 @@ android/app/src/main/res/drawable-xhdpi/tv_banner.png  320×180 电视横幅
 android/app/src/main/res/values/themes.xml             新增 Theme.Idj.Tv（Leanback 深色、无标题栏）
 android/app/build.gradle.kts                           + androidx.tv:tv-material、androidTestImplementation mockwebserver
 
-app/src/main/java/app/iduanju/ui/tv/
+app/src/main/java/com/iduanjunew/app/ui/tv/
   TvActivity.kt            Activity 入口：横屏、全屏、keepScreenOn；setContent { TvApp() }
   TvApp.kt                 根组合：TvTheme(dark) + TvRoot
   TvRoot.kt                Row(侧栏 + NavHost) + 弹层宿主 + Toast；BackHandler 分发
@@ -73,16 +73,16 @@ app/src/main/java/app/iduanju/ui/tv/
   sync/TvTextEntry.kt            屏幕键盘弹层（text:key / text:shift / backspace / clear / done）
   sync/TvSyncPresets.kt          快捷填充、字段定义
 
-app/src/main/java/app/iduanju/ui/home/HomeFeedState.kt   首页数据层 ViewModel（§7）
-app/src/main/java/app/iduanju/ui/home/HomeFeedModel.kt   HomeFeedState 的模型（HomeFeedPage / HomeFeedTab）
+app/src/main/java/com/iduanjunew/app/ui/home/HomeFeedState.kt   首页数据层 ViewModel（§7）
+app/src/main/java/com/iduanjunew/app/ui/home/HomeFeedModel.kt   HomeFeedState 的模型（HomeFeedPage / HomeFeedTab）
 
-app/src/debug/java/app/iduanju/debug/TvFixture.kt       Debug 夹具片源「本地样例」：固定榜单、详情、播放全部走本地彩条
+app/src/debug/java/com/iduanjunew/app/debug/TvFixture.kt       Debug 夹具片源「本地样例」：固定榜单、详情、播放全部走本地彩条
 
-app/src/androidTest/java/app/iduanju/tv/TvMainPathTest.kt     对应 keyboard-flow.test.mjs
-app/src/androidTest/java/app/iduanju/tv/TvSyncFlowTest.kt     对应 sync-flow.test.mjs
-app/src/androidTest/java/app/iduanju/tv/support/TvKeys.kt     performKeyInput 封装：pressUntil / assertSingleFocus
-app/src/androidTest/java/app/iduanju/tv/support/MockWebDav.kt MockWebServer Dispatcher：PROPFIND / MKCOL / GET / PUT + Basic 认证
-app/src/androidTest/java/app/iduanju/tv/support/TvLaunch.kt   createAndroidComposeRule<TvActivity> 启动与夹具准备
+app/src/androidTest/java/com/iduanjunew/app/tv/TvMainPathTest.kt     对应 keyboard-flow.test.mjs
+app/src/androidTest/java/com/iduanjunew/app/tv/TvSyncFlowTest.kt     对应 sync-flow.test.mjs
+app/src/androidTest/java/com/iduanjunew/app/tv/support/TvKeys.kt     performKeyInput 封装：pressUntil / assertSingleFocus
+app/src/androidTest/java/com/iduanjunew/app/tv/support/MockWebDav.kt MockWebServer Dispatcher：PROPFIND / MKCOL / GET / PUT + Basic 认证
+app/src/androidTest/java/com/iduanjunew/app/tv/support/TvLaunch.kt   createAndroidComposeRule<TvActivity> 启动与夹具准备
 ```
 
 ## 3. 焦点基础设施（M1 核心）
@@ -235,7 +235,7 @@ class HomeFeedState : ViewModel() {
 
 - AGP 8.7.3 的 lint 全量会崩（Compose 的 `FrequentlyChangingValueDetector` / `RememberInCompositionDetector` 与 Kotlin Analysis API 不兼容，工程里已有同类 `disable`），要用 `checkOnly += setOf("NewApi", "InlinedApi")` 只跑这两项。开 desugaring 之前 lint 把 Kotlin 内联的 `forEach {}` 误报 118 条（API 24 的 `Iterable#forEach`；字节码核对 `app` + `core` 的 3578 个 class 中没有任何 `java/util/function/Consumer` 引用）；开启 core library desugaring 后 lint 不再报，只剩 2 条 `InlinedApi` 警告（编译期常量内联，均在版本判断之后），NewApi 0 错误。
 - `lintVitalRelease`：minSdk 26 时通过，minSdk 21 起对工程自带的 `org.json` 报 `DuplicatePlatformClasses`（APK 内的类优先于平台，运行时无影响；AGP 8.6.1 连 minSdk 26 都报）。连同两条 `InlinedApi` 警告一起记入 `app/lint-baseline.xml`，`lint { baseline = file("lint-baseline.xml") }`；新增问题仍会报出。
-- lint 不等于安全：`getSystemService(Class)` 4 处 lint 没报，Android 5 上进播放页即 `NoSuchMethodError`。补了一个 dex 审计脚本 `docs/tasks/android-tv-api-audit.py`（对照 `platforms/android-21/android.jar` 检查 `app.iduanju.*` 类里的 `android.*` 方法 / 字段 / 类型引用，androidx 等库内部的版本判断不在范围内），最终只剩上表中已受保护的引用。
+- lint 不等于安全：`getSystemService(Class)` 4 处 lint 没报，Android 5 上进播放页即 `NoSuchMethodError`。补了一个 dex 审计脚本 `docs/tasks/android-tv-api-audit.py`（对照 `platforms/android-21/android.jar` 检查 `com.iduanjunew.app.*` 类里的 `android.*` 方法 / 字段 / 类型引用，androidx 等库内部的版本判断不在范围内），最终只剩上表中已受保护的引用。
 
 ### 12.4 验证（API 21 ARM64 模拟器 `tv21`，Android 5.0.2）
 

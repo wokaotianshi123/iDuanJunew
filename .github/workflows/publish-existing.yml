@@ -78,7 +78,7 @@ jobs:
           python3 - <<'PY'
           import hashlib, os, pathlib, plistlib, re, zipfile
           badging = pathlib.Path('apk-manifest.txt').read_text()
-          m = re.search(r"package: name='app.iduanju' versionCode='(\d+)' versionName='([\d.]+)-android'", badging)
+          m = re.search(r"package: name='com.iduanjunew.app' versionCode='(\d+)' versionName='([\d.]+)-android'", badging)
           assert m, 'Unexpected APK package/version'
           code, android_version = m.groups()
           ipa_files = list(pathlib.Path('dist/ios').glob('*.ipa'))

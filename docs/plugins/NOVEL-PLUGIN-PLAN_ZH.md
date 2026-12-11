@@ -74,7 +74,7 @@
 | Rust | `cd desktop/rust && cargo build --release && cargo test` | release 构建通过；**16 tests passed**（含 `test_idj1_novel_plugin_end_to_end`：安装→发现→搜索→详情→目录→正文缓存→清理→书评→段评→听书→云端书架→进度；缺 `chapters` 的 manifest 被拒） |
 | 桌面壳 | `flutter analyze --no-pub && flutter test --no-pub` | **0 issue / 5 tests passed**（FFI RPC + 小说载荷/书评解析） |
 | iOS | `xcodebuild test -only-testing:STVTests/PluginNovelTests -only-testing:STVTests/PluginTests` | **TEST SUCCEEDED（44 个用例通过）**，其中 `PluginNovelTests` 8 项 |
-| Android | `./gradlew :core:test --tests 'app.iduanju.core.plugin.*' :app:compileDebugKotlin` | 小说测试 **9 项全过**，`:app:compileDebugKotlin` 通过；`PluginHostTest.loginUrlCookieShareAndSessionPersistence` 为既有失败（纯净 HEAD 同样失败，见 §3） |
+| Android | `./gradlew :core:test --tests 'com.iduanjunew.app.core.plugin.*' :app:compileDebugKotlin` | 小说测试 **9 项全过**，`:app:compileDebugKotlin` 通过；`PluginHostTest.loginUrlCookieShareAndSessionPersistence` 为既有失败（纯净 HEAD 同样失败，见 §3） |
 
 参考插件共两个：`examples/plugins/novel-wikisource/`（维基文库，公有领域古籍）与
 `examples/plugins/novel-fanqie/`（番茄小说：书城/榜单/详情/目录/正文走 SSR，正文的字体混淆在插件内解码；
@@ -99,5 +99,5 @@ IDJ_PYTHON=0 xcodebuild test -project STV.xcodeproj -scheme STV \
   -only-testing:STVTests/PluginNovelTests -only-testing:STVTests/PluginTests
 
 # Android（需 JDK 21）
-cd android && ./gradlew :core:test --tests 'app.iduanju.core.plugin.*'
+cd android && ./gradlew :core:test --tests 'com.iduanjunew.app.core.plugin.*'
 ```

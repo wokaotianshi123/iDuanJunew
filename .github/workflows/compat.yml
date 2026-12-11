@@ -74,4 +74,4 @@ jobs:
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew :core:test --tests "app.iduanju.core.compat.CompatDetectTest"
+          ./gradlew :core:test --tests "com.iduanjunew.app.core.compat.CompatDetectTest"

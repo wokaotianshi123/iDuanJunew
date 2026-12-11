@@ -113,7 +113,7 @@ Rust 侧注意：
 
 | 文件 | 内容 |
 | --- | --- |
-| `android/core/src/main/kotlin/app/iduanju/core/compat/CompatDetect.kt` | 探测器（纯函数，与 Dart 版等价；zip 用 `java.util.zip.ZipFile` 只读中央目录） |
+| `android/core/src/main/kotlin/com/iduanjunew/app/core/compat/CompatDetect.kt` | 探测器（纯函数，与 Dart 版等价；zip 用 `java.util.zip.ZipFile` 只读中央目录） |
 | `.../compat/CompatExport.kt` | 导出器（`ZipOutputStream`） |
 | `.../compat/GuoappModule.kt` | 模块清单模型 + `moduleId → "guoapp:<id>"` |
 | `.../compat/GuoappModuleHost.kt` | host 对象（P0 组），接到现有 `ScriptHost.kt` 的 JS 桥 |

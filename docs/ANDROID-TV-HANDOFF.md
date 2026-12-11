@@ -44,7 +44,7 @@
 这些决策不要自行改动。有异议的写进最终报告，实现时仍按这里执行。
 
 1. **同一个 APK。**
-   - 在 `:app` 新增 `TvActivity`，代码放在 `app.iduanju.ui.tv` 包下。手机端的 `MainActivity` 不动。
+   - 在 `:app` 新增 `TvActivity`，代码放在 `com.iduanjunew.app.ui.tv` 包下。手机端的 `MainActivity` 不动。
    - `AndroidManifest.xml` 要加三处：
      - `android.software.leanback` 与 `android.hardware.touchscreen` 两个 `uses-feature`，都设 `required="false"`；
      - `TvActivity` 声明 `LEANBACK_LAUNCHER` 入口；
@@ -55,7 +55,7 @@
    - 焦点处理用 `Modifier.focusRestorer`、`focusGroup`、`FocusRequester`、`onPreviewKeyEvent`；返回键用 `BackHandler`。
 3. **数据层全部复用，不另起炉灶。**
    - 全局 Store：`IdjApp.instance.settings`、`.library`、`.plugins`、`.cms`、`.webdav`。
-   - 插件内容：`PluginVideo` 的 `listBoard`、`filterPanel`、`filteredList`、`search`、`suggestions`、`detail`、`resolve`，位于 `android/core/src/main/kotlin/app/iduanju/core/plugin/PluginVideo.kt`。
+   - 插件内容：`PluginVideo` 的 `listBoard`、`filterPanel`、`filteredList`、`search`、`suggestions`、`detail`、`resolve`，位于 `android/core/src/main/kotlin/com/iduanjunew/app/core/plugin/PluginVideo.kt`。
    - 详情：`data/Catalog.kt` 的 `load` / `detail`。
    - 进度与收藏：`data/LibraryStore.kt` 的 `record`、`progress`、`toggleFavorite`、`removeProgress`、`clearHistory`。
    - 播放器沿用 `ui/player/PlayerSession.kt`，电视端只重写控件层。续播规则已经在 `resumeFor` 里实现：同一集、超过 3 秒、未到 95% 时续播。
@@ -166,7 +166,7 @@ adb shell input keyevent KEYCODE_DPAD_DOWN   # 手动走查：DPAD_* / DPAD_CENT
     - 用 Dispatcher 处理 `PROPFIND` / `MKCOL` / `GET` / `PUT`，`sync.idjbackup` 存在内存里，并校验 Basic 认证；
     - 云端初始文件用 `AppBackup` 生成：内容是一份带有「另一台设备」进度的快照，用来复刻原型里 iPhone 那条进度；
     - 测试结束时关闭服务器。
-- 测试数据必须固定：用仓库自带的示例插件或 debug 夹具（参考 `android/app/src/debug/java/app/iduanju/debug/`），不要依赖线上片源。
+- 测试数据必须固定：用仓库自带的示例插件或 debug 夹具（参考 `android/app/src/debug/java/com/iduanjunew/app/debug/`），不要依赖线上片源。
 - 每个里程碑都要附上模拟器截图，至少包括首页、详情选集、播放控件、同步页，与原型对应页面并排对比。
 
 ## 7. 里程碑

@@ -5,7 +5,7 @@ src=json.load(open(bundle))
 idx=[i for i,s in enumerate(src) if (s.get('bookSourceType') or 0)==0 and (s.get('exploreUrl') or '').strip()]
 def run(i):
     try:
-        p=subprocess.run(['java','-Xmx256m','-cp',cpv,'app.iduanju.core.NovelRankProbe',bundle,str(i),lim],capture_output=True,text=True,timeout=150)
+        p=subprocess.run(['java','-Xmx256m','-cp',cpv,'com.iduanjunew.app.core.NovelRankProbe',bundle,str(i),lim],capture_output=True,text=True,timeout=150)
         line=[l for l in p.stdout.splitlines() if l.startswith('{')]
         return json.loads(line[-1]) if line else {'index':i,'name':src[i]['bookSourceName'],'crash':p.returncode,'stderr':p.stderr[-300:]}
     except subprocess.TimeoutExpired: return {'index':i,'name':src[i]['bookSourceName'],'timeout':True}

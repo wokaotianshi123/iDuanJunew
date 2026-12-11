@@ -31,7 +31,7 @@
 
 ## 视觉来源
 
-- 配色、圆角、字号层级取自原版 Android 端，见 `android/app/src/main/java/app/iduanju/ui/theme/Theme.kt`、`ui/components/DesignKit.kt`，统一写在 `css/tokens.css`。
+- 配色、圆角、字号层级取自原版 Android 端，见 `android/app/src/main/java/com/iduanjunew/app/ui/theme/Theme.kt`、`ui/components/DesignKit.kt`，统一写在 `css/tokens.css`。
 - 字号按 1080p、约 3 米观看距离放大。
 - 焦点样式是电视端新增的：聚焦时变为白底深字并放大，海报以 accent 色描焦点环。
 

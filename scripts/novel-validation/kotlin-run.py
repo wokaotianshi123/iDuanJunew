@@ -16,7 +16,7 @@ def check(pair):
         return {'index': i, 'status': 'skipped-non-target'}
     mode = 'live' if source.get('bookSourceName') in names else 'categories'
     try:
-        p = subprocess.run(['java', '-Xmx192m', '-cp', classpath.read_text(), 'app.iduanju.core.NovelCollectionProbe', str(bundle.resolve()), str(i), mode], capture_output=True, text=True, encoding='utf8', errors='replace', timeout=90 if mode == 'live' else 28)
+        p = subprocess.run(['java', '-Xmx192m', '-cp', classpath.read_text(), 'com.iduanjunew.app.core.NovelCollectionProbe', str(bundle.resolve()), str(i), mode], capture_output=True, text=True, encoding='utf8', errors='replace', timeout=90 if mode == 'live' else 28)
         if p.returncode:
             return {'index': i, 'name': source.get('bookSourceName'), 'status': 'engine-failed', 'exitCode': p.returncode}
         return json.loads(p.stdout.strip().splitlines()[-1])

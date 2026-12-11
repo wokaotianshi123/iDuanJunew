@@ -42,7 +42,7 @@ Primary production files: `STV/Novel/Legado/{LegadoClient,LegadoCore,LegadoRule,
 - Opt-in live Android: same command with `STV_RANK_LIVE=/absolute/path/1335.json` and `--rerun-tasks`.
 - iOS: `xcodebuild -project STV.xcodeproj -scheme STV -destination 'platform=iOS Simulator,id=<isolated-UDID>' -derivedDataPath <own-DD> test -only-testing:STVTests/LegadoTests -only-testing:STVTests/NovelSourceBundleTests -only-testing:STVTests/RealRankRegressionTests CODE_SIGNING_ALLOWED=NO`.
 - Live iOS uses `TEST_RUNNER_STV_RANK_LIVE=<canonical absolute path>`; UI test is `STVUITests/NovelUITests/testLiveRealRankToDetailAndTOC`, screenshots via `TEST_RUNNER_STV_SHOT_DIR=<directory>`. Case of the host path matters inside Simulator.
-- `RankProbe.swift` can be compiled with the engine using existing `prepare.py`; `rank-drive.py <executable> <collection> <output>` scans the collection. Android equivalent: `rank-android-drive.py <classpath-file> <collection> <output>`, class `app.iduanju.core.NovelRankProbe`. `RECORD_DETAIL=1` checks TOC as well.
+- `RankProbe.swift` can be compiled with the engine using existing `prepare.py`; `rank-drive.py <executable> <collection> <output>` scans the collection. Android equivalent: `rank-android-drive.py <classpath-file> <collection> <output>`, class `com.iduanjunew.app.core.NovelRankProbe`. `RECORD_DETAIL=1` checks TOC as well.
 
 ## Remaining failures / limits
 

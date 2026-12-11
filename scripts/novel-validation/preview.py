@@ -48,7 +48,7 @@ targets:
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
     settings:
-      PRODUCT_BUNDLE_IDENTIFIER: app.iduanju.novelpreview
+      PRODUCT_BUNDLE_IDENTIFIER: com.iduanjunew.app.novelpreview
       GENERATE_INFOPLIST_FILE: YES
   STVTests:
     type: bundle.unit-test

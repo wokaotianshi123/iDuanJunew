@@ -19,7 +19,7 @@ import 'dart:io';
 const _sources = <String, String>{
   'dart': 'prototypes/guoapp-compat/dart/lib/compat_detect.dart',
   'rust': 'desktop/rust/src/compat/detect.rs',
-  'kotlin': 'android/core/src/main/kotlin/app/iduanju/core/compat/CompatDetect.kt',
+  'kotlin': 'android/core/src/main/kotlin/com/iduanjunew/app/core/compat/CompatDetect.kt',
   'swift': 'STV/Compat/CompatDetect.swift',
 };
 

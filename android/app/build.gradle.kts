@@ -18,10 +18,10 @@ android {
     sourceSets.getByName("androidTest").assets.srcDir(layout.buildDirectory.dir("generated/novel-qa-assets"))
     sourceSets.getByName("androidTest").assets.srcDir("../../STVTests/Fixtures")
 
-    namespace = "app.iduanju"
+    namespace = "com.iduanjunew.app"
     compileSdk = 35
     defaultConfig {
-        applicationId = "app.iduanju"
+        applicationId = "com.iduanjunew.app"
         minSdk = MIN_SDK_VERSION
         targetSdk = 35
         versionCode = 1000000
@@ -169,7 +169,7 @@ dependencies {
     }
     // Host API of TVBox jars (com.github.catvod.utils.Json and jars compiled against the host's gson)
     implementation("com.google.code.gson:gson:2.11.0")
-    // Android TV 正式端（app.iduanju.ui.tv）：tv-material 1.0.x 与 Compose BOM 2024.12.01（Compose 1.7.6）兼容
+    // Android TV 正式端（com.iduanjunew.app.ui.tv）：tv-material 1.0.x 与 Compose BOM 2024.12.01（Compose 1.7.6）兼容
     implementation("androidx.tv:tv-material:1.0.0")
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")

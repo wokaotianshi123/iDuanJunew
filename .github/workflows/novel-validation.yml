@@ -29,8 +29,8 @@ jobs:
           for STYLE in light dark; do
             xcrun simctl ui "$SIM" appearance "$STYLE"
             for ROUTE in rank detail download sources search; do
-              xcrun simctl terminate "$SIM" app.iduanju.novelpreview || true
-              SIMCTL_CHILD_NOVEL_PREVIEW=1 SIMCTL_CHILD_NOVEL_ROUTE="$ROUTE" xcrun simctl launch "$SIM" app.iduanju.novelpreview
+              xcrun simctl terminate "$SIM" com.iduanjunew.app.novelpreview || true
+              SIMCTL_CHILD_NOVEL_PREVIEW=1 SIMCTL_CHILD_NOVEL_ROUTE="$ROUTE" xcrun simctl launch "$SIM" com.iduanjunew.app.novelpreview
               sleep 3
               xcrun simctl io "$SIM" screenshot "$RUNNER_TEMP/novel-$STYLE-$ROUTE-preview.png"
             done

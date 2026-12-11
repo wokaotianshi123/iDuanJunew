@@ -13,6 +13,6 @@ regexes = ['''^\s*"key": "[A-Za-z0-9+/]{22}==",\s*$''']
 [[rules.allowlists]]
 description = "Public Kugou protocol AES framing constant (fixedKey); not a service credential."
 condition = "AND"
-paths = ['''^(STV/Music/MusicProvider.*\.swift|android/app/src/main/java/app/iduanju/music/MusicProvider.*\.kt)$''']
+paths = ['''^(STV/Music/MusicProvider.*\.swift|android/app/src/main/java/com/iduanjunew/app/music/MusicProvider.*\.kt)$''']
 regexTarget = "line"
 regexes = ['''fixedKey\s*[:=]\s*"[0-9a-f]{32}"''']
