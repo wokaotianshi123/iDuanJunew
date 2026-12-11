@@ -17,7 +17,7 @@ struct AppReleaseInfo: Identifiable, Equatable {
     var id: String { tag }
     var versionName: String { version.map(String.init).joined(separator: ".") }
 
-    static let repo = "my-name-is-alan/iDuanJu"
+    static let repo = "wokaotianshi123/iDuanJunew"
     static let apiURL = "https://api.github.com/repos/\(repo)/releases?per_page=30"
     static let mirrorPresets = ["https://gh-proxy.com/", "https://ghfast.top/"]
 

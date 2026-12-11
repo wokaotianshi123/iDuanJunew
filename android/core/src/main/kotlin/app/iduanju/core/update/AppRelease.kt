@@ -21,7 +21,7 @@ data class AppRelease(
     val versionName get() = version.joinToString(".")
 
     companion object {
-        const val REPO = "my-name-is-alan/iDuanJu"
+        const val REPO = "wokaotianshi123/iDuanJunew"
         const val API = "https://api.github.com/repos/$REPO/releases?per_page=30"
         val MIRROR_PRESETS = listOf("https://gh-proxy.com/", "https://ghfast.top/")
         private val GITHUB_HOSTS = setOf(

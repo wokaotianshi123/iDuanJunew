@@ -8,9 +8,9 @@ use std::cmp::Ordering;
 use std::net::IpAddr;
 use url::Url;
 
-pub const GITHUB_REPO: &str = "my-name-is-alan/iDuanJu";
+pub const GITHUB_REPO: &str = "wokaotianshi123/iDuanJunew";
 pub const GITHUB_RELEASES_API: &str =
-    "https://api.github.com/repos/my-name-is-alan/iDuanJu/releases?per_page=30";
+    "https://api.github.com/repos/wokaotianshi123/iDuanJunew/releases?per_page=30";
 pub const AUTO_CHECK_INTERVAL_MS: i64 = 6 * 60 * 60 * 1000;
 
 const GITHUB_HOSTS: &[&str] = &[
