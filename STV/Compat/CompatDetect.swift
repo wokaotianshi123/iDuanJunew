@@ -1,4 +1,5 @@
 import Compression
+import CoreFoundation
 import CryptoKit
 import Foundation
 
@@ -278,11 +279,17 @@ enum CompatDetect {
             return DetectResult(carrier: .moduleBundle, reason: "成员全部是子 zip", name: fileName, entries: names.count)
         }
 
-        var folderModules = 0
+        // 必须按**去重后的子目录**计数：一个目录的 manifest.json 与 main.js 两个成员
+        // 都会走到这里，逐条计数会把 2 个目录数成 4（与 Dart 参考实现不一致）。
+        var folders: Set<String> = []
         for name in names {
             guard let cut = name.firstIndex(of: "/"), cut != name.startIndex else { continue }
-            let folder = String(name[..<cut]).lowercased()
-            if lower.contains("\(folder)/manifest.json") && lower.contains("\(folder)/main.js") {
+            folders.insert(String(name[..<cut]))
+        }
+        var folderModules = 0
+        for folder in folders {
+            let lowered = folder.lowercased()
+            if lower.contains("\(lowered)/manifest.json") && lower.contains("\(lowered)/main.js") {
                 folderModules += 1
             }
         }

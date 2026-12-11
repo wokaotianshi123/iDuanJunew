@@ -92,7 +92,9 @@ pub fn central_directory(bytes: &[u8]) -> Result<Vec<ZipEntry>, ZipError> {
         let name_len = u16le(bytes, offset + 28) as usize;
         let extra_len = u16le(bytes, offset + 30) as usize;
         let comment_len = u16le(bytes, offset + 32) as usize;
-        let local_offset = u32le(bytes, offset + 42) as usize;
+        // 中央目录里存的就是 u32，照原宽保存；当索引用的时候再转 usize，
+        // 免得 32 位平台上 `as usize` 静默截断还能编译通过。
+        let local_offset = u32le(bytes, offset + 42);
         let name_end = offset + 46 + name_len;
         if name_end > bytes.len() {
             return Err(ZipError(format!("中央目录第 {index} 条名字越界")));
@@ -116,7 +118,7 @@ pub fn central_directory(bytes: &[u8]) -> Result<Vec<ZipEntry>, ZipError> {
 
 /// 取一个文件的原始字节（按需解压，不全包解）。
 pub fn read_entry(bytes: &[u8], entry: &ZipEntry) -> Result<Vec<u8>, ZipError> {
-    let offset = entry.local_header_offset;
+    let offset = entry.local_header_offset as usize;
     if offset + 30 > bytes.len() || u32le(bytes, offset) != SIG_LOCAL {
         return Err(ZipError(format!("本地文件头损坏：{}", entry.name)));
     }

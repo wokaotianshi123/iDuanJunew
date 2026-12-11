@@ -235,12 +235,18 @@ object CompatDetect {
             return DetectResult(Carrier.ModuleBundle, "成员全部是子 zip", name = fileName, entries = names.size)
         }
 
-        var folderModules = 0
+        // 必须按**去重后的子目录**计数：一个目录的 manifest.json 与 main.js 两个成员
+        // 都会走到这里，逐条计数会把 2 个目录数成 4（与 Dart 参考实现不一致）。
+        val folders = LinkedHashSet<String>()
         for (name in names) {
             val cut = name.indexOf('/')
             if (cut <= 0) continue
-            val folder = name.substring(0, cut).lowercase()
-            if ("$folder/manifest.json" in lower && "$folder/main.js" in lower) folderModules++
+            folders.add(name.substring(0, cut))
+        }
+        var folderModules = 0
+        for (folder in folders) {
+            val lowered = folder.lowercase()
+            if ("$lowered/manifest.json" in lower && "$lowered/main.js" in lower) folderModules++
         }
         if (folderModules > 0) {
             // @Z08

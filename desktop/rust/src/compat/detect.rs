@@ -377,11 +377,14 @@ pub fn detect_bytes(bytes: &[u8], file_name: &str) -> DetectResult {
             .entries(names.len());
     }
 
-    let mut folders: Vec<String> = Vec::new();
+    // 必须是**去重后的子目录集合**：同一个目录下 manifest.json + main.js 两个成员
+    // 都会进来，用 Vec 直接 push 会把这个目录数成 2（golden 里 module-bundle-folder
+    // 就是 2 个目录 4 个文件，数成 4 会与 Dart 参考实现不一致）。
+    let mut folders: BTreeSet<String> = BTreeSet::new();
     for name in &names {
         if let Some(cut) = name.find('/') {
             if cut > 0 {
-                folders.push(name[..cut].to_string());
+                folders.insert(name[..cut].to_string());
             }
         }
     }
