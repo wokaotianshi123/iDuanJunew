@@ -59,7 +59,11 @@ class _AddPluginOrCmsDialogState extends State<AddPluginOrCmsDialog> {
   Future<void> _pickFile() async {
     final res = await FilePicker.platform.pickFiles(
       type: Platform.isMacOS ? FileType.any : FileType.custom,
-      allowedExtensions: Platform.isMacOS ? null : ['idjplugin', 'idjbackup', 'json', 'js', 'm3u', 'm3u8'],
+      allowedExtensions: Platform.isMacOS
+          ? null
+          : [
+              'idjplugin', 'idjbackup', 'json', 'js', 'py', 'zip', 'txt', 'm3u', 'm3u8',
+            ],
     );
     final path = res?.files.single.path;
     if (path == null) return;

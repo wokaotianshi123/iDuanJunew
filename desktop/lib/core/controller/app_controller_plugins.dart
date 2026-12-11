@@ -134,19 +134,21 @@ extension AppControllerPluginsExt on AppController {
           notifyListeners();
           await core!.invoke('tvbox.import_m3u', {'url': url, 'name': '订阅直播源'});
           showToast('已导入 M3U 直播列表');
-        } else if (url.toLowerCase().endsWith('.js') ||
-            url.contains('plugins.json')) {
+        } else if (url.toLowerCase().contains('plugins.json')) {
+          // 音乐插件订阅是固定清单，仍走既有音乐导入。
           importingStatusText = '正在下载并校验音乐音源脚本…';
           notifyListeners();
           await core!.invoke('music.import_url', {'url': url});
           showToast('已导入音乐插件源');
         } else {
-          // 直链也要先让兼容层认一次：小果模块 zip / js / py 订阅包都从这条进来。
-          // 认出来是 iDuanJu 既有格式时它明确报 E_NATIVE，再回落插件订阅安装。
+          // 直链先让兼容层认一次：js 脚本 / js 订阅 / py 脚本 / py 订阅 /
+          // 小果模块 zip / xbpq 规则都从这条进来。识别为 iDuanJu 既有格式时
+          // 兼容层报 E_NATIVE，再按扩展名回落到音乐脚本或插件订阅安装。
           var compatHandled = false;
           final lowPath = Uri.tryParse(url)?.path.toLowerCase() ?? url.toLowerCase();
           if (lowPath.endsWith('.zip') ||
               lowPath.endsWith('.py') ||
+              lowPath.endsWith('.js') ||
               lowPath.endsWith('.json') ||
               lowPath.endsWith('.txt')) {
             importingStatusText = '正在识别直链内容…';
@@ -167,13 +169,21 @@ extension AppControllerPluginsExt on AppController {
             }
           }
           if (!compatHandled) {
-            importingStatusText = '正在拉取插件订阅与脚本包…';
-            notifyListeners();
-            final res = await core!.invoke('plugin.install_url', {
-              'url': url,
-            }) as Map<String, dynamic>;
-            final cnt = (res['installed'] as List?)?.length ?? 0;
-            showToast('已安装 $cnt 个插件');
+            if (lowPath.endsWith('.js')) {
+              // 兼容层没认出来的 .js，回落到既有音乐音源脚本导入。
+              importingStatusText = '正在下载并校验音乐音源脚本…';
+              notifyListeners();
+              await core!.invoke('music.import_url', {'url': url});
+              showToast('已导入音乐插件源');
+            } else {
+              importingStatusText = '正在拉取插件订阅与脚本包…';
+              notifyListeners();
+              final res = await core!.invoke('plugin.install_url', {
+                'url': url,
+              }) as Map<String, dynamic>;
+              final cnt = (res['installed'] as List?)?.length ?? 0;
+              showToast('已安装 $cnt 个插件');
+            }
           }
         }
         importingStatusText = '正在刷新片库快照…';
