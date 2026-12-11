@@ -1,25 +1,18 @@
-name: release on tag
+name: release
 
-# 两条入口：
-#   1. 推一个发布标签（v1.0.22 之类）→ 全平台构建 + 发布，行为与以前一致；
-#   2. 手动运行（workflow_dispatch）→ 五个构建各自可勾选，可只出一两个平台的包。
+# 版本号全自动，不再手写标签：
+#   还没有 vX.Y.Z 标签 → v1.0.0
+#   v1.0.0 … v1.0.9   → 补丁位 +1
+#   v1.0.9            → v1.1.0（补丁满 9 进次版本）
+#   v1.1.0 … v1.1.9   → v1.2.0 …
 #
-# 手动运行的两个关键约定：
-#   - tag 留空 = 用当前分支构建，只出产物不发布（版本标签记为 dev-<分支>）；
-#   - tag 填了就必须是远端已存在的标签，否则前置检查会直接失败并说明怎么补推，
-#     而不是像以前那样在 checkout 阶段报 `git failed with exit code 1`。
+# 版本号唯一来源是 git 标签；标签由本工作流在发布成功时自动创建（等于版本的计数器）。
+# 递增规则与落盘都实现在 scripts/release/version.py，自检见 scripts/release/test_version.py。
+#
+# 五个构建各自可勾选：只勾一个平台也能发布，Release 里只包含本次真正构建的平台。
 on:
-  push:
-    tags:
-      - 'v*'
-      - '!v*-android'
-      - '!v*-ios'
   workflow_dispatch:
     inputs:
-      tag:
-        description: '发布标签（须已推到远端，例如 v1.0.22）。留空则用当前分支构建且不发布'
-        required: false
-        default: ''
       build_ios:
         description: '构建 iOS 未签名 IPA'
         type: boolean
@@ -41,7 +34,7 @@ on:
         type: boolean
         default: true
       publish:
-        description: '构建完成后发布 GitHub Release（需填 tag；只发布本次勾选构建的平台）'
+        description: '发布 GitHub Release 并自动创建版本标签（会占用一个版本号）；取消则只出构建产物'
         type: boolean
         default: true
       with_python:
@@ -52,17 +45,20 @@ on:
 permissions:
   contents: write
 
+# 两次发布同时跑会各自算出同一个版本号，串行化后不会撞车。
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
-  # 前置检查：把「ref 不存在」「发布缺标签」这类错误挪到最前面，并给出可执行的中文提示。
-  # 没有这一步时，用户看到的只是 checkout 的 exit code 1 加三次 14 秒重试，很难判断原因。
   preflight:
-    name: validate inputs
+    name: resolve next version
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      ref: ${{ steps.resolve.outputs.ref }}
-      tag: ${{ steps.resolve.outputs.tag }}
       version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      build: ${{ steps.resolve.outputs.build }}
       publish: ${{ steps.resolve.outputs.publish }}
       ios: ${{ steps.resolve.outputs.ios }}
       android: ${{ steps.resolve.outputs.android }}
@@ -71,14 +67,24 @@ jobs:
       windows: ${{ steps.resolve.outputs.windows }}
       python: ${{ steps.resolve.outputs.python }}
     steps:
-      - name: Resolve ref, tag and selected targets
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Fetch tags
+        shell: bash
+        run: git fetch --tags --force --quiet --prune origin
+      # 版本号算术与发布脚本的自检（几秒钟）。这两个脚本一旦出错，后面所有构建的版本号都会错，
+      # 所以在真正算版本之前先证明它们是对的。
+      - name: Verify release tooling
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/release/test_version.py
+          python3 scripts/release/test_stage_assets.py
+      - name: Resolve next version and selected targets
         id: resolve
         shell: bash
         env:
-          EVENT: ${{ github.event_name }}
-          EVENT_REF: ${{ github.ref }}
-          REF_NAME: ${{ github.ref_name }}
-          INPUT_TAG: ${{ inputs.tag }}
           INPUT_PUBLISH: ${{ inputs.publish }}
           INPUT_IOS: ${{ inputs.build_ios }}
           INPUT_ANDROID: ${{ inputs.build_android }}
@@ -91,49 +97,16 @@ jobs:
         run: |
           set -euo pipefail
 
-          # 复选框在 shell 里是字符串；push 事件下这些输入为空，走下面全选分支。
+          # 复选框在 shell 里是字符串；未勾选是空串。
           flag() { case "${1:-}" in true|True|TRUE|1) echo true ;; *) echo false ;; esac; }
 
-          tag="${INPUT_TAG:-}"
-          tag="$(printf '%s' "$tag" | tr -d '[:space:]')"
-
-          if [ "$EVENT" = "push" ]; then
-            # 标签推送：全平台构建 + 发布，等于改造前的行为。
-            ref="$EVENT_REF"
-            tag="$REF_NAME"
-            version="${tag#v}"
-            publish=true; ios=true; android=true; macos_arm64=true; macos_intel=true; windows=true
-            python=false
-          else
-            publish="$(flag "${INPUT_PUBLISH:-}")"
-            ios="$(flag "${INPUT_IOS:-}")"
-            android="$(flag "${INPUT_ANDROID:-}")"
-            macos_arm64="$(flag "${INPUT_MACOS_ARM64:-}")"
-            macos_intel="$(flag "${INPUT_MACOS_INTEL:-}")"
-            windows="$(flag "${INPUT_WINDOWS:-}")"
-            python="$(flag "${INPUT_PYTHON:-}")"
-            if [ -n "$tag" ]; then
-              ref="refs/tags/$tag"
-              version="${tag#v}"
-            else
-              ref="$EVENT_REF"
-              version="dev-${REF_NAME}"
-            fi
-          fi
-
-          if [ "$publish" = "true" ] && [ -z "$tag" ]; then
-            echo "::error::发布需要标签：请在 tag 里填一个已推到远端的标签（例如 v1.0.22）；若只想拿构建产物，请取消勾选 publish。"
-            exit 1
-          fi
-
-          if [ -n "$tag" ] && [ "$EVENT" != "push" ]; then
-            # 用 token 走 HTTPS，私有仓库同样可用；--exit-code 让"标签不存在"变成非零退出。
-            if ! git ls-remote --exit-code --tags \
-                 "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" "refs/tags/${tag}" >/dev/null 2>&1; then
-              echo "::error::标签 '$tag' 在远端不存在。补推：git tag $tag && git push origin $tag（或把 tag 留空，只构建产物不发布）。"
-              exit 1
-            fi
-          fi
+          publish="$(flag "${INPUT_PUBLISH:-}")"
+          ios="$(flag "${INPUT_IOS:-}")"
+          android="$(flag "${INPUT_ANDROID:-}")"
+          macos_arm64="$(flag "${INPUT_MACOS_ARM64:-}")"
+          macos_intel="$(flag "${INPUT_MACOS_INTEL:-}")"
+          windows="$(flag "${INPUT_WINDOWS:-}")"
+          python="$(flag "${INPUT_PYTHON:-}")"
 
           targets=()
           [ "$ios" = "true" ] && targets+=("iOS")
@@ -142,13 +115,25 @@ jobs:
           [ "$macos_intel" = "true" ] && targets+=("macOS-intel")
           [ "$windows" = "true" ] && targets+=("Windows")
           if [ "${#targets[@]}" -eq 0 ]; then
-            echo "::error::一个构建目标都没选，请在 workflow_dispatch 里至少勾选一个平台。"
+            echo "::error::一个构建目标都没选，请至少勾选一个平台。"
             exit 1
           fi
 
-          echo "ref=$ref"                   >> "$GITHUB_OUTPUT"
-          echo "tag=$tag"                   >> "$GITHUB_OUTPUT"
+          version="$(python3 scripts/release/version.py next)"
+          build="$(python3 scripts/release/version.py build-number --version "$version")"
+          tag="v${version}"
+
+          # 并发兜底：串行化之后基本不会发生，但真撞上要立刻说清楚，
+          # 而不是等到 gh release create 抛一句 already exists。
+          if [ "$publish" = "true" ] && git ls-remote --exit-code --tags \
+               "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" "refs/tags/${tag}" >/dev/null 2>&1; then
+            echo "::error::自动算出的标签 ${tag} 已存在（可能是上一次发布刚创建）。稍等重跑即可，下一次会自动取下一个版本号。"
+            exit 1
+          fi
+
           echo "version=$version"           >> "$GITHUB_OUTPUT"
+          echo "tag=$tag"                   >> "$GITHUB_OUTPUT"
+          echo "build=$build"               >> "$GITHUB_OUTPUT"
           echo "publish=$publish"           >> "$GITHUB_OUTPUT"
           echo "ios=$ios"                   >> "$GITHUB_OUTPUT"
           echo "android=$android"           >> "$GITHUB_OUTPUT"
@@ -157,15 +142,19 @@ jobs:
           echo "windows=$windows"           >> "$GITHUB_OUTPUT"
           echo "python=$python"             >> "$GITHUB_OUTPUT"
 
+          if [ "$publish" = "true" ]; then
+            tag_note="\`${tag}\`（发布成功时自动创建）"
+          else
+            tag_note="不创建，只出构建产物"
+          fi
+
           {
-            echo "### 本次构建"
+            echo "### 本次发布"
             echo ""
             echo "| 项 | 值 |"
             echo "| --- | --- |"
-            echo "| 触发 | $EVENT |"
-            echo "| 检出 ref | \`$ref\` |"
-            echo "| 发布标签 | ${tag:-\`（不发布）\`} |"
-            echo "| 版本标签 | \`$version\` |"
+            echo "| 版本 | \`${version}\`（构建号 ${build}） |"
+            echo "| 标签 | ${tag_note} |"
             echo "| 目标 | ${targets[*]} |"
             echo "| 发布 | $publish |"
             echo "| 随包 Python | $python |"
@@ -179,8 +168,6 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.preflight.outputs.ref }}
       - uses: maxim-lobanov/setup-xcode@v1
         with:
           xcode-version: latest-stable
@@ -193,6 +180,9 @@ jobs:
             DerivedDataRelease/SourcePackages
           key: ${{ runner.os }}-swift-packages-${{ hashFiles('project.yml', 'Packages/**/Package.swift') }}
           restore-keys: ${{ runner.os }}-swift-packages-
+      - name: Stamp version ${{ needs.preflight.outputs.version }}
+        shell: bash
+        run: python3 scripts/release/version.py stamp --version "${{ needs.preflight.outputs.version }}"
       - name: Build unsigned IPA
         env:
           STV_RUN_TESTS: '0'
@@ -228,8 +218,6 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.preflight.outputs.ref }}
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -239,6 +227,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - name: Stamp version ${{ needs.preflight.outputs.version }}
+        shell: bash
+        run: python scripts/release/version.py stamp --version "${{ needs.preflight.outputs.version }}"
       - name: Restore distribution signing key
         env:
           KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -274,8 +265,6 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.preflight.outputs.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -284,6 +273,9 @@ jobs:
         with:
           channel: stable
           cache: true
+      - name: Stamp version ${{ needs.preflight.outputs.version }}
+        shell: bash
+        run: python3 scripts/release/version.py stamp --version "${{ needs.preflight.outputs.version }}"
       - name: Run Rust & Flutter desktop checks
         shell: bash
         run: |
@@ -313,8 +305,6 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.preflight.outputs.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -330,6 +320,9 @@ jobs:
           arch="$(uname -m)"
           echo "Runner architecture: ${arch}"
           test "${arch}" = "x86_64"
+      - name: Stamp version ${{ needs.preflight.outputs.version }}
+        shell: bash
+        run: python3 scripts/release/version.py stamp --version "${{ needs.preflight.outputs.version }}"
       - name: Run Rust & Flutter desktop checks
         shell: bash
         run: |
@@ -371,8 +364,6 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.preflight.outputs.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -410,6 +401,9 @@ jobs:
         with:
           channel: stable
           cache: true
+      - name: Stamp version ${{ needs.preflight.outputs.version }}
+        shell: bash
+        run: python scripts/release/version.py stamp --version "${{ needs.preflight.outputs.version }}"
       - name: Build Windows release installer EXE and portable ZIP
         env:
           VERSION: ${{ needs.preflight.outputs.version }}
@@ -445,7 +439,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.preflight.outputs.ref }}
           fetch-depth: 0
       - uses: actions/download-artifact@v4
         if: ${{ needs.preflight.outputs.ios == 'true' }}
@@ -491,6 +484,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # 包内版本必须等于本次自动算出的版本，否则说明某个构建没吃到 stamp 的结果。
           python3 scripts/release/stage_assets.py \
             --dist dist \
             --tag "$PUSHED_TAG" \
@@ -511,6 +505,7 @@ jobs:
             exit 1
           fi
 
+          # --target 会让 gh 在这个提交上自动创建标签：标签即版本计数器，只在发布成功时才产生。
           gh release create "$RELEASE_TAG" dist/release/* --target "$BUILD_SHA" \
             --title "$RELEASE_TITLE" --notes-file release-notes.md --draft
           gh release view "$RELEASE_TAG" --json assets > release-assets.json
@@ -526,3 +521,16 @@ jobs:
           PY
 
           gh release edit "$RELEASE_TAG" --draft=false --prerelease=false
+      - name: Summarize
+        shell: bash
+        run: |
+          {
+            echo "### 发布完成"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "| --- | --- |"
+            echo "| 版本 | \`${{ needs.preflight.outputs.version }}\` |"
+            echo "| 构建号 | ${{ needs.preflight.outputs.build }} |"
+            echo "| 标签 | \`$RELEASE_TAG\` |"
+            echo "| 下一个版本 | 见 Actions 下一次运行（自动递增） |"
+          } >> "$GITHUB_STEP_SUMMARY"

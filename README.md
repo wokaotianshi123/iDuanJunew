@@ -53,6 +53,13 @@
 
 安装后请在「我的 → 插件 / TVBox 配置 / 小说 / Telegram 频道」中导入你自己的内容。**本仓库与 Releases 均不提供任何插件或源。**
 
+## 版本号
+
+版本号由发布流水线自动递增，不需要手写标签：首个版本 `1.0.0`，之后 `1.0.1` … `1.0.9` → `1.1.0` … `1.1.9` → `1.2.0` …
+`vX.Y.Z` 标签在发布成功时才自动创建，是版本号的唯一来源；包内版本（iOS `CFBundleShortVersionString`、Android `versionName`）在构建时由 [`scripts/release/version.py`](scripts/release/version.py) 按它写入。
+
+发版只需到 Actions → `release` → Run workflow，勾选要构建的平台：勾上「发布」会占用下一个版本号并创建 Release，取消勾选则只出构建产物、不占号。
+
 ## 交流群
 
 使用问题、反馈与新版本通知：[Telegram 交流群](https://t.me/iduanjuapp)

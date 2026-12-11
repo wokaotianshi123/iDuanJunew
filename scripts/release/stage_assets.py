@@ -76,7 +76,7 @@ def only_one(matches: list[pathlib.Path], what: str) -> pathlib.Path:
     return matches[0]
 
 
-def verify_ios(directory: pathlib.Path) -> dict:
+def verify_ios(directory: pathlib.Path, expect_version: str = "") -> dict:
     ipa = only_one(sorted(directory.glob("*.ipa")), "iOS IPA")
     with zipfile.ZipFile(ipa) as archive:
         if archive.testzip() is not None:
@@ -93,11 +93,14 @@ def verify_ios(directory: pathlib.Path) -> dict:
         fail(f"iOS 版本号格式异常：{version}")
     if not re.fullmatch(r"\d+", build):
         fail(f"iOS build 号格式异常：{build}")
+    if expect_version and version != expect_version:
+        fail(f"包内版本 {version} 与本次发布版本 {expect_version} 不一致：构建时没有写入版本号")
     print(f"iOS: {ipa.name} → {version} build {build}")
     return {"version": version, "build": build, "files": [ipa]}
 
 
-def verify_android(directory: pathlib.Path, badging_path: pathlib.Path) -> dict:
+def verify_android(directory: pathlib.Path, badging_path: pathlib.Path,
+                   expect_version: str = "") -> dict:
     if not badging_path.is_file():
         fail(f"缺少 aapt badging 输出：{badging_path}（发布环节的 APK 校验步骤必须先跑）")
     badging = badging_path.read_text(encoding="utf-8", errors="replace")
@@ -108,6 +111,8 @@ def verify_android(directory: pathlib.Path, badging_path: pathlib.Path) -> dict:
     if not match:
         fail(f"APK 包名/版本不符合预期：{badging[:300]}")
     code, version = match.groups()
+    if expect_version and version != expect_version:
+        fail(f"包内版本 {version} 与本次发布版本 {expect_version} 不一致：构建时没有写入版本号")
     apk = only_one(sorted(directory.glob("*.apk")), "APK")
     print(f"Android: {apk.name} → {version}-android (versionCode {code})")
     return {"version": version, "code": code, "files": [apk]}
@@ -213,9 +218,10 @@ def main() -> int:
 
     built: dict = {}
     if (dist / PLATFORM_DIRS["ios"]).is_dir():
-        built["ios"] = verify_ios(dist / PLATFORM_DIRS["ios"])
+        built["ios"] = verify_ios(dist / PLATFORM_DIRS["ios"], version_label)
     if (dist / PLATFORM_DIRS["android"]).is_dir():
-        built["android"] = verify_android(dist / PLATFORM_DIRS["android"], pathlib.Path(args.badging))
+        built["android"] = verify_android(dist / PLATFORM_DIRS["android"],
+                                       pathlib.Path(args.badging), version_label)
     if (dist / PLATFORM_DIRS["macos_arm64"]).is_dir():
         built["macos_arm64"] = verify_macos(dist / PLATFORM_DIRS["macos_arm64"], "arm64")
     if (dist / PLATFORM_DIRS["macos_intel"]).is_dir():
