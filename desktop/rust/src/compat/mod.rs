@@ -9,6 +9,8 @@
 //! Swift / Kotlin 两份，然后用 `detect_golden.json` 对拍。
 
 pub mod detect;
+pub mod ids;
+pub mod unpack;
 pub mod zip;
 
 pub use detect::{detect, detect_bytes, detect_text, Carrier, CompatKind, DetectResult};

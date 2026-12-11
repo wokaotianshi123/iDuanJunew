@@ -14,7 +14,7 @@
 | **桌面 py 宿主随包分发方案** | `docs/guoapp-compat/PY_HOST_ZH.md` | ✅ |
 | 回归 fixtures（11 个文件 + 6 个合成包用例 + 21 例 expected） | `docs/guoapp-compat/fixtures/` | ✅ |
 | 零依赖 Dart 参考实现（zip 读写 + 探测 + 导出） | `prototypes/guoapp-compat/dart/` | ✅ 65 项检查全绿 |
-| golden 语料（45 例 × 7 字段）+ 跨端静态审计（176 项） | `prototypes/guoapp-compat/dart/bin/` | ✅ 0 不一致 |
+| golden 语料（51 例 × 7 字段）+ 跨端静态审计（184 项） | `prototypes/guoapp-compat/dart/bin/` | ✅ 0 不一致 |
 | **四端探测器**：Rust / Kotlin / Swift 各一份（与 Dart 逐条对拍） | `desktop/rust/src/compat/`、`android/core/.../compat/`、`STV/Compat/` | ✅ 代码已落，用同一份 `detect_golden.json` 断言 |
 | **py 宿主**（RPC 主循环 + 宿主回调 + 方言适配） | `shared/py-host/idj_py_host.py` | ✅ 27 项探针 + 8 项自检 |
 | **py 宿主随包运行时**（下载 → 裁剪 → 自检一条命令） | `scripts/fetch-desktop-python.sh`、`scripts/build-desktop-python.py` | ✅ 真下载 3.13.18 后自检 8/8 |
@@ -105,14 +105,14 @@ curl -s http://127.0.0.1:18080/api/info
 
 ### 3.3 四端探测器对拍（Dart / Rust / Kotlin / Swift）
 
-最初本机没有 cargo / JDK / Xcode，所以先把判定逻辑压缩成可跨语言比对的三个维度；后来本机补上了 Rust 与 JDK 工具链（Swift 仍无），现在 Dart / Rust / Kotlin 三端都是**真跑**出来的 315 项，Swift 只能是编译级 + 静态审计。
+最初本机没有 cargo / JDK / Xcode，所以先把判定逻辑压缩成可跨语言比对的三个维度；后来本机补上了 Rust 与 JDK 工具链（Swift 仍无），现在 Dart / Rust / Kotlin 三端都是**真跑**出来的 357 项，Swift 只能是编译级 + 静态审计。
 
 | 手段 | 内容 | 结果 |
 | --- | --- | --- |
-| golden 语料 | `compat_golden.dart` 生成 `fixtures/detect_golden.json`：45 例 × 7 字段（carrier/kind/name/ids/entries/score/reason），其中 25 例读磁盘上的真实 fixture、20 例是内联文本（带 `fileName`，用于没有落盘文件的场景） | 45 条落盘 |
+| golden 语料 | `compat_golden.dart` 生成 `fixtures/detect_golden.json`：51 例 × 7 字段（carrier/kind/name/ids/entries/score/reason），其中 26 例读磁盘上的真实 fixture、25 例是内联文本（带 `fileName`，用于没有落盘文件的场景） | 51 条落盘 |
 | 各端断言 | Rust `golden_cases_match_dart_reference`（`desktop/rust/src/compat/detect.rs`）、Kotlin `CompatDetectTest`（`android/core/src/test/...`）、Swift `CompatDetectTests`（`STVTests/`）都读**同一份** JSON，逐条比 7 个字段 | 测试已就位 |
-| 静态审计 | `compat_audit.dart` 从四端源码里抽三样东西比对：每个前缀下的规则锚点顺序（`@T..@P`）、六张 `@set begin/end` 判定表的行集合、理由文案的分段 | **176 项，0 不一致** |
-| 本机实跑 | Rust：`cargo test`（`rustc 1.100.1`）；Kotlin：JDK 21.0.2 + kotlinc 2.1.0 直接编译探测器源码跑 `main()`；Dart：`compat_check.dart` | **Dart 65 项 / Rust 315 项 / Kotlin 315 项，全绿** |
+| 静态审计 | `compat_audit.dart` 从四端源码里抽三样东西比对：每个前缀下的规则锚点顺序（`@T..@P`）、六张 `@set begin/end` 判定表的行集合、理由文案的分段 | **184 项，0 不一致** |
+| 本机实跑 | Rust：`cargo test`（`rustc 1.100.1`）；Kotlin：JDK 21.0.2 + kotlinc 2.1.0 直接编译探测器源码跑 `main()`；Dart：`compat_check.dart` | **Dart 65 项 / Rust 357 项 / Kotlin 357 项，全绿** |
 | CI 兜底 | `release.yml` 的 preflight 跑静态审计 + Dart 回归；新增 `compat.yml` 在 push/PR 跑 dart 两条 + `cargo test` + `:core:test --tests CompatDetectTest` | 已接入 |
 
 这轮实跑抓到的**语义漂移**（三端都有，已修）：module-bundle 分支按成员逐条统计子目录，同一个目录的 `manifest.json` 与 `main.js` 各走一次，把 2 个目录数成 4 个模块。Dart 参考实现是 2，golden 里 `module-bundle-folder` 正好是这个形态，三端改动统一成「先去重子目录再判定」。同一轮还修掉 `zip.rs` 中央目录偏移量被存成 `usize` 的问题（字段本来是 `u32`，32 位平台上 `as usize` 会静默截断，CI 上是 13 个类型错误）。
@@ -161,7 +161,7 @@ curl -s http://127.0.0.1:18080/api/info
 | 3 | XBPQ 引擎只有 Dart 侧没有规则执行 | 判定能过，规则跑不了 | 直接搬 wrxbpq `internal/xbpq`（Go）作侧车能力；三端再按语言移植 |
 | 4 | iDuanJu 三端的类型还没加 `kind` | 前缀分派靠字符串，易错 | S2 时先改模型（`ADAPTER_ZH.md §3.2/§4.2`） |
 | 5 | 模块 host 只有 P0 组清单，没有实现 | 商店模块大约 8 成可跑，剩余 2 成依赖 P1 | 按 `HOST_API_ZH.md §9` 两周节奏推进 |
-| ~~6~~ | ~~四端探测器的编译验证未做~~ **已关闭（Swift 除外）** | Rust / Kotlin 已本机实跑 315 项，CI 也接上了；Swift 仍只有 `STVTests` 里那份测试和 ios 任务的编译 | Swift 侧找台 Mac 跑一次 `xcodebuild test` 即可彻底闭合 |
+| ~~6~~ | ~~四端探测器的编译验证未做~~ **已关闭（Swift 除外）** | Rust / Kotlin 已本机实跑 357 项，CI 也接上了；Swift 仍只有 `STVTests` 里那份测试和 ios 任务的编译 | Swift 侧找台 Mac 跑一次 `xcodebuild test` 即可彻底闭合 |
 | 7 | 打包脚本未跑过完整打包 | `build_windows.ps1` / `build_macos.sh` 的 python 暂存、签名、断言已写，没跑过端到端 | 在装有 cargo / Flutter / Inno Setup 的机器上跑一次 |
 
 
@@ -170,6 +170,50 @@ curl -s http://127.0.0.1:18080/api/info
 | 需求 | 状态 |
 | --- | --- |
 | ① 移植在线仓库 / xbpq 解析 / js 沙箱 / py 沙箱到 iDuanJu，兼容小果模块、xbpq 规则、js 规则、py 文件 | **契约、判定、四端探测器、py 宿主与随包运行时都已完成**；执行层（真正跑源）待逐端填，侧车已能承担在线仓库、模块、xbpq、js 四类的行为基准 |
-| ② 导入归一为统一入口，自动识别模块订阅 / xbpq / js 订阅 / py 订阅 / 本地模块 zip / js / py | **识别部分完成并验证**（21 用例 + 9 反例 + 45 例 golden 四端对拍）；UI 尚未接线，落点已定位到文件与行号 |
+| ② 导入归一为统一入口，自动识别模块订阅 / xbpq / js 订阅 / py 订阅 / 本地模块 zip / js / py | **桌面端已接线**：拖入 / 直链 / 粘贴三条入口都先跑 `compat.detect`，兼容域的落库到「兼容源」面板（`compat.list` / `compat.remove`），原生格式仍走既有安装分支；判定侧 51 例 golden 四端对拍 |
 | ② 导出并入 iDuanJu 导出项，支持导出对应五类产物 | **导出实现完成并验证**（含被原版反向接受）；UI 接线与文件命名约定已给出 |
 | ③ 桌面端 py 沙箱宿主随包分发 | **完成并实测**：21 例判定 → 宿主 27 项探针 + 8 项自检 → 运行时 20.6 MB / 压缩 9.1 MB / 冷启动 559 ms / HTTPS 可用，见 `PY_HOST_ZH.md` |
+
+## 6. 2026-12-11：导入接线 + 与 guoappxp 的格式对齐
+
+### 6.1 桌面端单入口接线（S2）
+
+之前兼容层只有「判定 + 导出」的纯函数，UI 完全没接：拖入 `.py` 报「不支持的文件类型」、`.js` 被当成音乐脚本、小果模块 zip 与订阅包直接落到 else 分支。现在三条入口统一：
+
+| 入口 | 改法 |
+| --- | --- |
+| 拖入文件 | `handleDroppedFile` 先 `compat.detect(path)`；`compatDomain` 为真 → `compat.import` 落库，否则回落到原有分支（视频/备份/音乐 js/M3U/TVBox/插件 JSON） |
+| 直链导入 | `.zip`/`.py`/`.json`/`.txt` 直链先试 `compat.import(url)`，返回 `E_NATIVE` 或数量为 0 时再走 `plugin.install_url` |
+| 粘贴安装 | 先 `compat.detect(text)`，兼容域直接落库（HGhubX 口令就是这条路），否则走原来的 TVBox/M3U/插件分支 |
+
+落库位置 `<data>/compat/`：`index.json` + 每个源一个目录（`meta.json` + `files/`）。刻意与 `state.json` 分开，不动持久化 schema；`library.snapshot` 顺带返回 `compatSources`，前端一次刷新就能拿到。UI 在插件页新增第 4 个页签「兼容源」，逐条显示类型/载体/入口文件，并如实标注「执行层未接」。
+
+### 6.2 对齐 guoappxp 支持的格式
+
+照 guoappxp 的真实导入面（`js_sandbox_page` / `py_sandbox_page` / `modules_page` / `custom_sources_view` 的 `allowedExtensions`）逐项核对，**唯一漏掉的是 HGhubX 源包**：
+
+| guoappxp 导入面 | 接受扩展名 | iDuanJu 对应 |
+| --- | --- | --- |
+| JS 沙箱 | `js` / `json` / `zip` | `jsScript` / `jsSubscription` / `jsSubscriptionZip` |
+| PY 沙箱 | `py` / `json` / `zip` | `pyScript` / `pySubscription` / `pySubscriptionZip` |
+| 模块页 | `zip` | `moduleZip` / `moduleBundle` |
+| 自定义源（XBPQ） | `json` / `txt` | `xbpqRule` / `xbpqBatch` / `xbpqList` |
+| **HGhubX 源包** | `json`（`hg.json`）、`hghubx-src://` 口令、裸 base64 | **本轮新增 `hgxPackage`** |
+| 备份 | `json` | `idjBackup`（既有恢复） |
+
+`hgxPackage` 的判定与四端实现：
+
+- 结构：`manifest`（对象，`id` 匹配 `^[a-z0-9][a-z0-9._-]{1,95}$`、`name` 非空）+ `code`（非空、≤256 KB）；与 iDuanJu 插件包的区别是**带 `code`、不带 `files`**，因此判定必须排在 `idjPlugin` 之前。
+- 口令：`hghubx-src://` + base64url（标准 base64 也认，带不带 `=` 都认）→ 可能 gzip → JSON；裸 base64（≥80 字符）只在**解得开**时才算，解不开必须回落，不能误吞随手粘贴的脚本。
+- 四端：Dart 参考实现 + Rust（`base64` + `flate2::GzDecoder`）+ Kotlin（`Base64` + `GZIPInputStream`）+ Swift（`CompatZip.gunzip`，复用 libcompression 的 raw inflate）。
+
+验证：golden 从 45 例扩到 **51 例（357 项断言）**，Dart / Rust / Kotlin 三端实跑全绿，静态审计 **184 项 0 失败**。本机新增两个一次性检查 crate（`compat-check` / `state-check`）用于在无 MSVC、无 C 工具链时验证判定与落库链路，见下。
+
+### 6.3 落库链路的本地验证
+
+| 检查 | 内容 | 结果 |
+| --- | --- | --- |
+| `compat-check` | 真实 `detect.rs`/`zip.rs`/`unpack.rs`/`ids.rs` 副本 | 10 项：golden 357、4 个摊平用例、3 个 id/路径用例 |
+| `state-check` | 真实 `state/compat.rs` 副本 + 最小骨架（std RwLock、联网函数打桩） | 5 项端到端：py 文件落库→列举→删除、模块 zip 取清单显示名、js 订阅 zip 拆 2 个源、本地订阅相对路径、原生格式回 `E_NATIVE` |
+
+已知仍未覆盖：桌面端 `.js` 直链仍优先按音乐脚本导入（guoappxp 会当 JS 源），guoapp js 源请用本地文件或 zip 导入；订阅里的远程条目受 8 MB 上限约束（guoappxp 的 js 订阅包上限是 16 MB）。

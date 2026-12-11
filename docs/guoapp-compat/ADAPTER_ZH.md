@@ -177,8 +177,8 @@ Rust 侧注意：
 
 | 步骤 | 内容 | 验收（可执行） | 状态 |
 | --- | --- | --- | --- |
-| S1 | 探测器 + 导出器四端落地（纯函数） | 四端各跑 `fixtures/detect_golden.json`（45 例 × 7 字段：25 例真实文件 + 20 例内联文本），与 `prototypes/guoapp-compat/dart` 输出逐条一致 | **代码已落**：Dart / Rust / Kotlin / Swift 四份探测器 + 跨端静态审计 176 项 |
-| S2 | 统一导入/导出 UI 接通（先只做「识别 + 分流到既有安装流程」，不接执行） | 导入四类文件都能被分到正确入口；导出产物能被自己再导入 | 未开始 |
+| S1 | 探测器 + 导出器四端落地（纯函数） | 四端各跑 `fixtures/detect_golden.json`（51 例 × 7 字段：26 例真实文件 + 25 例内联文本），与 `prototypes/guoapp-compat/dart` 输出逐条一致 | **代码已落**：Dart / Rust / Kotlin / Swift 四份探测器 + 跨端静态审计 184 项 |
+| S2 | 统一导入/导出 UI 接通（先只做「识别 + 分流到既有安装流程」，不接执行） | 导入四类文件都能被分到正确入口；导出产物能被自己再导入 | **桌面端已接**：拖入/直链/粘贴三条入口先 `compat.detect` 再分流，兼容域落库到「兼容源」面板；导出 UI 未接 |
 | S3 | 侧车接通（桌面） | `/api/info` 健康；模块安装→目录→详情→取流跑通；XBPQ 导入→目录跑通 | 侧车本身已跑通，未接 UI |
 | S4 | 原生执行层替换（iOS → Android → 桌面，逐类） | 同一 fixture 源在「侧车」与「原生」两边返回的目录条数、id、分集数一致（抽样 20 条） | 未开始 |
 | S5 | py 沙箱 | `fixtures/py/source.py` 能出分类/目录/详情/直链；缺 shim 时报的错要能指向具体缺失模块 | **宿主 + 随包分发已落**：`shared/py-host/` + `scripts/fetch-desktop-python.sh`，见 `PY_HOST_ZH.md` |

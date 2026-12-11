@@ -77,6 +77,8 @@ class AppController extends ChangeNotifier {
   // Snapshot data from Rust `idj_core` (zero built-in plugins on clean start)
   List<InstalledPlugin> plugins = [];
   List<PluginSubscription> subscriptions = [];
+  // 小果兼容层：已识别并落库的源（执行层未接，UI 要如实标注）
+  List<CompatSourceEntry> compatSources = [];
   List<MusicPluginConfig> musicPlugins = [];
   List<MacCmsSite> maccmsSites = [];
   List<LivePlaylistSource> liveSources = [];

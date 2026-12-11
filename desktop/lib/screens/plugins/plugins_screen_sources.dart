@@ -503,3 +503,172 @@ extension _PluginsScreenSourcesExt on _PluginsScreenState {
     );
   }
 }
+
+extension _PluginsScreenCompatExt on _PluginsScreenState {
+  IconData _compatIcon(String kind) {
+    switch (kind) {
+      case 'py':
+        return Icons.terminal_rounded;
+      case 'js':
+        return Icons.code_rounded;
+      case 'guoappModule':
+        return Icons.view_module_rounded;
+      case 'xbpq':
+        return Icons.rule_rounded;
+      default:
+        return Icons.extension_rounded;
+    }
+  }
+
+  Color _compatColor(IdjColors c, String kind) {
+    switch (kind) {
+      case 'py':
+        return c.accentWarm;
+      case 'js':
+        return c.accent;
+      case 'guoappModule':
+        return c.ok;
+      case 'xbpq':
+        return c.favorite;
+      default:
+        return c.secondary;
+    }
+  }
+
+  /// 兼容源面板：只展示「识别 + 落库」的结果，执行状态如实标注。
+  Widget _buildCompatSourcesMode(IdjColors c, AppController ctrl) {
+    final list = ctrl.compatSources;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Text(
+              '小果兼容源 · ${list.length} 个',
+              style: TextStyle(color: c.text, fontSize: 13, fontWeight: FontWeight.w800),
+            ),
+            const SizedBox(width: 8),
+            _buildMiniTag(c, '执行层未接', color: c.accentWarm),
+            const Spacer(),
+            Text(
+              '拖入 .py / .js / 模块 zip / 订阅包即可识别',
+              style: TextStyle(color: c.tertiary, fontSize: 12),
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        Expanded(
+          child: list.isEmpty
+              ? _buildEmptyCard(
+                  c,
+                  icon: Icons.extension_rounded,
+                  title: '还没有导入过小果源',
+                  subtitle:
+                      '把本地 .py / .js 文件、小果模块 zip、js·py 订阅包直接拖进窗口，'
+                      '或在导入框里粘贴直链。识别通过的源会在这里落库。',
+                  actionLabel: '粘贴安装',
+                  onAction: () => _openAddPluginModal(initialTab: 1),
+                )
+              : ListView.separated(
+                  padding: const EdgeInsets.only(bottom: 72),
+                  itemCount: list.length,
+                  separatorBuilder: (_, _) => const SizedBox(height: 8),
+                  itemBuilder: (context, index) {
+                    final src = list[index];
+                    final color = _compatColor(c, src.kind);
+                    return Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                      decoration: BoxDecoration(
+                        color: c.surface,
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(color: c.hairline),
+                      ),
+                      child: Row(
+                        children: [
+                          Container(
+                            width: 34,
+                            height: 34,
+                            decoration: BoxDecoration(
+                              color: color.withValues(alpha: 0.12),
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: Icon(_compatIcon(src.kind), color: color, size: 18),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    Flexible(
+                                      child: Text(
+                                        src.name.isEmpty ? src.id : src.name,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          color: c.text,
+                                          fontSize: 14,
+                                          fontWeight: FontWeight.w800,
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    _buildMiniTag(
+                                      c,
+                                      src.kindLabel.isEmpty ? src.kind : src.kindLabel,
+                                      color: color,
+                                    ),
+                                    const SizedBox(width: 6),
+                                    _buildMiniTag(c, src.carrier, color: c.secondary),
+                                  ],
+                                ),
+                                const SizedBox(height: 3),
+                                Text(
+                                  src.entryFile.isEmpty ? src.id : src.entryFile,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: IdjFonts.monoStyle(color: c.secondary, fontSize: 11.5),
+                                ),
+                                if (src.note.isNotEmpty) ...[
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    src.note,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(color: c.tertiary, fontSize: 11),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Text(
+                            _formatRelativeTime(src.importedAtMs),
+                            style: TextStyle(color: c.tertiary, fontSize: 11),
+                          ),
+                          const SizedBox(width: 6),
+                          YMAsyncIconButton(
+                            icon: Icons.delete_outline_rounded,
+                            tooltip: '移除这个兼容源',
+                            onPressed: () async {
+                              final ok = await _confirmDangerDialog(
+                                c: c,
+                                title: '移除兼容源「${src.name}」？',
+                                message: '只删除已落库的脚本与元数据，不影响其他插件。',
+                                confirmLabel: '确认移除',
+                              );
+                              if (ok) await ctrl.removeCompatSource(src.id);
+                            },
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+        ),
+      ],
+    );
+  }
+}

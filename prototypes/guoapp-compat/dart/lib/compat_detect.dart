@@ -5,6 +5,7 @@
 library;
 
 import 'dart:convert';
+import 'dart:io' show gzip;
 import 'dart:typed_data';
 
 import 'compat_zip.dart';
@@ -27,6 +28,8 @@ enum Carrier {
   pyScript,
   pySubscription,
   pySubscriptionZip,
+  /// HGhubX 源包（`hg.json` / `hghubx-src://` 口令）：manifest + code 装在一个 JSON 里。
+  hgxPackage,
   idjPlugin,
   idjSubscription,
   idjBackup,
@@ -56,6 +59,7 @@ extension CarrierX on Carrier {
       case Carrier.jsScript:
       case Carrier.jsSubscription:
       case Carrier.jsSubscriptionZip:
+      case Carrier.hgxPackage:
         return CompatKind.js;
       case Carrier.pyScript:
       case Carrier.pySubscription:
@@ -80,6 +84,7 @@ extension CarrierX on Carrier {
       case Carrier.xbpqRule:
       case Carrier.jsScript:
       case Carrier.pyScript:
+      case Carrier.hgxPackage:
         return true;
       default:
         return false;
@@ -224,6 +229,17 @@ DetectResult detectText(String text, {String fileName = ''}) {
   if (trimmed.startsWith('#EXTM3U')) {
     // @T02
     return DetectResult(carrier: Carrier.m3u, reason: '以 #EXTM3U 开头');
+  }
+  if (trimmed.startsWith('hghubx-src://')) {
+    // @T06
+    final pkg = _hgxFromShare(trimmed.substring('hghubx-src://'.length));
+    if (pkg != null) return pkg;
+    return DetectResult(carrier: Carrier.unknown, reason: 'HGhubX 口令解码后不是有效源包');
+  }
+  if (_looksLikeBareShare(trimmed)) {
+    final pkg = _hgxFromShare(trimmed);
+    // 裸 base64 可能只是随手粘贴的脚本/配置，解不动就走原来的判定，不能直接报错。
+    if (pkg != null) return pkg;
   }
   if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
     // @T03
@@ -390,6 +406,52 @@ DetectResult detect({String? text, Uint8List? bytes, String fileName = ''}) {
 
 // ---------------------------------------------------------------- JSON 分支
 
+
+/// HGhubX 源包的结构判定（`hg.json` 本体）。
+///
+/// 条件与 guoappxp 的 `HgxSourcePackage.tryParse` 一致：manifest 是对象且 id/name
+/// 非空、id 符合 `^[a-z0-9][a-z0-9._-]{1,95}$`、code 非空且不超过 256 KB。
+DetectResult? _hgxResultOf(Map<String, Object?> map) {
+  final manifest = map['manifest'];
+  final code = map['code'];
+  if (manifest is! Map || code is! String) return null;
+  final id = (manifest['id'] ?? '').toString().trim();
+  final name = (manifest['name'] ?? '').toString().trim();
+  if (id.isEmpty || name.isEmpty) return null;
+  if (!RegExp(r'^[a-z0-9][a-z0-9._-]{1,95}$').hasMatch(id)) return null;
+  final body = code.trim();
+  if (body.isEmpty || utf8.encode(body).length > 256 * 1024) return null;
+  return DetectResult(
+    carrier: Carrier.hgxPackage,
+    reason: 'HGhubX 源包（manifest + code）',
+    name: name,
+    entries: 1,
+    score: 100,
+  );
+}
+
+bool _looksLikeBareShare(String text) =>
+    text.length >= 80 &&
+    text.length <= 4 * 1024 * 1024 &&
+    RegExp(r'^[A-Za-z0-9+/\-_=\s]+$').hasMatch(text);
+
+/// 解分享口令：base64url（标准 base64 也认）→ 可选 gzip → JSON → 源包。
+DetectResult? _hgxFromShare(String payload) {
+  try {
+    final compact = payload.replaceAll(RegExp(r'\s'), '');
+    var bytes = base64Url.decode(base64Url.normalize(compact));
+    if (bytes.length > 8 * 1024 * 1024) return null;
+    if (bytes.length > 2 && bytes[0] == 0x1f && bytes[1] == 0x8b) {
+      bytes = Uint8List.fromList(gzip.decode(bytes));
+    }
+    final parsed = jsonDecode(utf8.decode(bytes));
+    if (parsed is! Map) return null;
+    return _hgxResultOf(Map<String, Object?>.from(parsed));
+  } catch (_) {
+    return null;
+  }
+}
+
 DetectResult _classifyJson(Object parsed, {String fileName = ''}) {
   // @A01 Legado 书源（数组或单条）：带 bookSourceUrl/ruleSearch，交给小说模块，
   // 绝不允许被订阅规则吞掉（真实踩过：书源数组会命中订阅容器）。
@@ -415,6 +477,11 @@ DetectResult _classifyJson(Object parsed, {String fileName = ''}) {
     return DetectResult(carrier: Carrier.unknown, reason: 'JSON 根不是对象/数组');
   }
   final map = Map<String, Object?>.from(parsed);
+
+  // @A03 HGhubX 源包（`hg.json`）：manifest 与 code 装在同一个 JSON 里，本身就是源。
+  // 必须先于 iDuanJu 插件包判定——两者都带 manifest，区别在于 HGX 带 `code` 而没有 `files`。
+  final hgx = _hgxResultOf(map);
+  if (hgx != null) return hgx;
 
   // @J01 小果自定义源合集。
   if (map['format'] == 'duanju-custom-sources' && map['sites'] is List) {

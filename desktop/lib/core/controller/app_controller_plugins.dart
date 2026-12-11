@@ -141,13 +141,40 @@ extension AppControllerPluginsExt on AppController {
           await core!.invoke('music.import_url', {'url': url});
           showToast('已导入音乐插件源');
         } else {
-          importingStatusText = '正在拉取插件订阅与脚本包…';
-          notifyListeners();
-          final res = await core!.invoke('plugin.install_url', {
-            'url': url,
-          }) as Map<String, dynamic>;
-          final cnt = (res['installed'] as List?)?.length ?? 0;
-          showToast('已安装 $cnt 个插件');
+          // 直链也要先让兼容层认一次：小果模块 zip / js / py 订阅包都从这条进来。
+          // 认出来是 iDuanJu 既有格式时它明确报 E_NATIVE，再回落插件订阅安装。
+          var compatHandled = false;
+          final lowPath = Uri.tryParse(url)?.path.toLowerCase() ?? url.toLowerCase();
+          if (lowPath.endsWith('.zip') ||
+              lowPath.endsWith('.py') ||
+              lowPath.endsWith('.json') ||
+              lowPath.endsWith('.txt')) {
+            importingStatusText = '正在识别直链内容…';
+            notifyListeners();
+            try {
+              final res =
+                  await core!.invoke('compat.import', {'url': url})
+                      as Map<String, dynamic>;
+              final count = (res['count'] as num?)?.toInt() ?? 0;
+              final failed = (res['failed'] as List?)?.length ?? 0;
+              showToast(
+                '已导入 ${res['kind'] ?? '兼容源'} · $count 个源'
+                '${failed > 0 ? '（$failed 条没取到脚本）' : ''}',
+              );
+              compatHandled = count > 0;
+            } catch (_) {
+              compatHandled = false;
+            }
+          }
+          if (!compatHandled) {
+            importingStatusText = '正在拉取插件订阅与脚本包…';
+            notifyListeners();
+            final res = await core!.invoke('plugin.install_url', {
+              'url': url,
+            }) as Map<String, dynamic>;
+            final cnt = (res['installed'] as List?)?.length ?? 0;
+            showToast('已安装 $cnt 个插件');
+          }
         }
         importingStatusText = '正在刷新片库快照…';
         notifyListeners();
@@ -272,77 +299,122 @@ extension AppControllerPluginsExt on AppController {
     final isBackup =
         lower.endsWith('.idjbackup') || await _looksLikeBackupFile(filePath);
     final fileName = filePath.split(Platform.pathSeparator).last;
-    await _runImportTask('正在导入本地文件 $fileName…', () async {
+    await _runImportTask('正在识别 $fileName…', () async {
       try {
-        if (isBackup) {
-          final res = await core!.invoke('backup.import_file', {
-            'path': filePath,
-          });
+        // 单入口的第一步永远是**本地识别**：兼容层认识的一律交给兼容层落库，
+        // 认不出的再回落到既有安装分支（音乐脚本、TVBox、M3U、备份…）。
+        final detected =
+            await core!.invoke('compat.detect', {'path': filePath})
+                as Map<String, dynamic>;
+        if (detected['compatDomain'] == true) {
+          importingStatusText = '正在导入 ${detected['kindLabel'] ?? '兼容源'}…';
+          notifyListeners();
+          final res =
+              await core!.invoke('compat.import', {'path': filePath})
+                  as Map<String, dynamic>;
+          final count = (res['count'] as num?)?.toInt() ?? 0;
+          final failed = (res['failed'] as List?)?.length ?? 0;
+          final label = (detected['kindLabel'] ?? '兼容源').toString();
+          showToast(
+            count == 0
+                ? '没有可导入的源：${detected['reason'] ?? ''}'
+                : '已导入 $label · $count 个源'
+                      '${failed > 0 ? '（$failed 条没取到脚本）' : ''}',
+          );
           invalidateDiscoverCaches();
-          musicHubLoaded = false;
           await refreshSnapshot();
           await refreshLogs();
-          if (activeSourceId == null && videoSources.isNotEmpty) {
-            await selectHomeSource(videoSources.first.$1);
-          }
-          showToast(_formatBackupSummary(res));
-        } else if (lower.endsWith('.idjplugin')) {
-          await core!.invoke('plugin.install_file', {'path': filePath});
-          invalidateDiscoverCaches();
-          await refreshSnapshot();
-          await refreshLogs();
-          showToast('已安装插件包');
-          if (activeSourceId == null && videoSources.isNotEmpty) {
-            await selectHomeSource(videoSources.first.$1);
-          }
-        } else if (lower.endsWith('.js')) {
-          final script = await File(filePath).readAsString();
-          final proto =
-              script.contains('globalThis.lx') || script.contains('lx.on')
-              ? 'lx'
-              : 'musicfree';
-          await core!.invoke('music.import_script', {
-            'script': script,
-            'protocol': proto,
-          });
-          await refreshSnapshot();
-          showToast('已导入音乐脚本 ($proto)');
-        } else if (lower.endsWith('.m3u') || lower.endsWith('.m3u8')) {
-          final content = await File(filePath).readAsString();
-          await core!.invoke('tvbox.import_m3u', {
-            'content': content,
-            'name': fileName,
-          });
-          await refreshSnapshot();
-          showToast('已导入本地 M3U 直播源');
-        } else if (lower.endsWith('.json') || lower.endsWith('.txt')) {
-          final content = await File(filePath).readAsString();
-          if (_looksLikeTvboxOrLive(content)) {
-            await core!.invoke('tvbox.import_json', {
-              'content': content,
-              'name': fileName,
-            });
-            await refreshSnapshot();
-            showToast('已导入 TVBox / 直播配置');
-          } else {
-            await core!.invoke('plugin.install_text', {
-              'text': content,
-              'originUrl': filePath,
-            });
-            invalidateDiscoverCaches();
-            await refreshSnapshot();
-            if (activeSourceId == null && videoSources.isNotEmpty) {
-              await selectHomeSource(videoSources.first.$1);
-            }
-            showToast('已安装插件 JSON');
-          }
-        } else {
-          showToast('不支持的文件类型：$fileName');
+          return;
         }
+        await _importLegacyFile(filePath, fileName, lower, isBackup);
       } catch (e) {
         showToast('处理文件失败：$e');
       }
     });
+  }
+
+  /// 既有导入分支（兼容层不认识时才走到这里，行为与改动前保持一致）。
+  Future<void> _importLegacyFile(
+    String filePath,
+    String fileName,
+    String lower,
+    bool isBackup,
+  ) async {
+    if (isBackup) {
+      final res = await core!.invoke('backup.import_file', {'path': filePath});
+      invalidateDiscoverCaches();
+      musicHubLoaded = false;
+      await refreshSnapshot();
+      await refreshLogs();
+      if (activeSourceId == null && videoSources.isNotEmpty) {
+        await selectHomeSource(videoSources.first.$1);
+      }
+      showToast(_formatBackupSummary(res));
+    } else if (lower.endsWith('.idjplugin')) {
+      await core!.invoke('plugin.install_file', {'path': filePath});
+      invalidateDiscoverCaches();
+      await refreshSnapshot();
+      await refreshLogs();
+      showToast('已安装插件包');
+      if (activeSourceId == null && videoSources.isNotEmpty) {
+        await selectHomeSource(videoSources.first.$1);
+      }
+    } else if (lower.endsWith('.js')) {
+      final script = await File(filePath).readAsString();
+      final proto =
+          script.contains('globalThis.lx') || script.contains('lx.on')
+          ? 'lx'
+          : 'musicfree';
+      await core!.invoke('music.import_script', {
+        'script': script,
+        'protocol': proto,
+      });
+      await refreshSnapshot();
+      showToast('已导入音乐脚本 ($proto)');
+    } else if (lower.endsWith('.m3u') || lower.endsWith('.m3u8')) {
+      final content = await File(filePath).readAsString();
+      await core!.invoke('tvbox.import_m3u', {
+        'content': content,
+        'name': fileName,
+      });
+      await refreshSnapshot();
+      showToast('已导入本地 M3U 直播源');
+    } else if (lower.endsWith('.json') || lower.endsWith('.txt')) {
+      final content = await File(filePath).readAsString();
+      if (_looksLikeTvboxOrLive(content)) {
+        await core!.invoke('tvbox.import_json', {
+          'content': content,
+          'name': fileName,
+        });
+        await refreshSnapshot();
+        showToast('已导入 TVBox / 直播配置');
+      } else {
+        await core!.invoke('plugin.install_text', {
+          'text': content,
+          'originUrl': filePath,
+        });
+        invalidateDiscoverCaches();
+        await refreshSnapshot();
+        if (activeSourceId == null && videoSources.isNotEmpty) {
+          await selectHomeSource(videoSources.first.$1);
+        }
+        showToast('已安装插件 JSON');
+      }
+    } else {
+      showToast('不支持的文件类型：$fileName');
+    }
+  }
+
+  /// 从「兼容源」里移除一个已落库的源。
+  Future<void> removeCompatSource(String id) async {
+    if (core == null || id.isEmpty) return;
+    try {
+      await core!.invoke('compat.remove', {'id': id});
+      await refreshSnapshot();
+      showToast('已移除兼容源');
+    } catch (e) {
+      showToast('移除失败：$e');
+    }
   }
 
   bool _looksLikeTvboxOrLive(String text) {
@@ -408,6 +480,33 @@ extension AppControllerPluginsExt on AppController {
     await _runImportTask('正在解析并安装粘贴内容…', () async {
       try {
         final trimmed = text.trim();
+        // 粘贴内容先过兼容层：`hghubx-src://` 口令、粘贴的订阅 JSON、单条 xbpq 规则
+        // 都能直接进兼容源库；认不出来再走下面的既有分支。
+        final detected =
+            await core!.invoke('compat.detect', {
+                  'text': trimmed,
+                  'fileName': 'paste.txt',
+                })
+                as Map<String, dynamic>;
+        if (detected['compatDomain'] == true) {
+          final res =
+              await core!.invoke('compat.import', {
+                    'text': trimmed,
+                    'fileName': 'paste.txt',
+                  })
+                  as Map<String, dynamic>;
+          final count = (res['count'] as num?)?.toInt() ?? 0;
+          showToast(
+            count == 0
+                ? '粘贴内容没有可导入的源：${detected['reason'] ?? ''}'
+                : '已导入 ${detected['kindLabel'] ?? '兼容源'} · $count 个源',
+          );
+          invalidateDiscoverCaches();
+          await refreshSnapshot();
+          await refreshLogs();
+          ok = true;
+          return;
+        }
         if (trimmed.contains('#EXTM3U') || trimmed.contains('#genre#')) {
           await core!.invoke('tvbox.import_m3u', {
             'content': trimmed,

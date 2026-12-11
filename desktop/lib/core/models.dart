@@ -144,6 +144,58 @@ class PluginSubscription {
   );
 }
 
+/// 小果兼容层落库的一个源（`compat.list` 的返回项）。
+///
+/// 这些源目前只做到「识别 + 落库」：`runnable` 为 false 表示执行层还没接，
+/// UI 必须如实标出来，不能让人以为点了就能播。
+class CompatSourceEntry {
+  final String id;
+  final String carrier;
+  final String kind;
+  final String kindLabel;
+  final String name;
+  final String entryFile;
+  final String origin;
+  final String note;
+  final int entries;
+  final int importedAtMs;
+  final bool runnable;
+  final List<String> files;
+  final List<String> sourceIds;
+
+  const CompatSourceEntry({
+    required this.id,
+    required this.carrier,
+    required this.kind,
+    required this.kindLabel,
+    required this.name,
+    this.entryFile = '',
+    this.origin = '',
+    this.note = '',
+    this.entries = 1,
+    this.importedAtMs = 0,
+    this.runnable = false,
+    this.files = const [],
+    this.sourceIds = const [],
+  });
+
+  factory CompatSourceEntry.fromJson(Map<String, dynamic> j) => CompatSourceEntry(
+    id: (j['id'] ?? '').toString(),
+    carrier: (j['carrier'] ?? '').toString(),
+    kind: (j['kind'] ?? '').toString(),
+    kindLabel: (j['kindLabel'] ?? '').toString(),
+    name: (j['name'] ?? '').toString(),
+    entryFile: (j['entryFile'] ?? '').toString(),
+    origin: (j['origin'] ?? '').toString(),
+    note: (j['note'] ?? '').toString(),
+    entries: (j['entries'] as num?)?.toInt() ?? 1,
+    importedAtMs: (j['importedAtMs'] as num?)?.toInt() ?? 0,
+    runnable: j['runnable'] == true,
+    files: (j['files'] as List?)?.map((e) => e.toString()).toList() ?? const [],
+    sourceIds: (j['sourceIds'] as List?)?.map((e) => e.toString()).toList() ?? const [],
+  );
+}
+
 class PluginAccountProfile {
   final String id;
   final String nickname;

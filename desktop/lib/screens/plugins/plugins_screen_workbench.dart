@@ -205,6 +205,19 @@ extension _PluginsScreenWorkbenchExt on _PluginsScreenState {
                             });
                           },
                         ),
+                      _buildModePill(
+                        c,
+                        '兼容源',
+                        count: ctrl.compatSources.length,
+                        active: activeMode == 3,
+                        onTap: () {
+                          _rebuild(() {
+                            _pluginMode = 3;
+                            _batchMode = false;
+                            _selectedIds.clear();
+                          });
+                        },
+                      ),
                     ],
                   ),
                 ),
@@ -288,6 +301,7 @@ extension _PluginsScreenWorkbenchExt on _PluginsScreenState {
               child: switch (activeMode) {
                 1 => _buildSubscriptionsMode(c, ctrl),
                 2 => _buildMacCmsMode(c, ctrl),
+                3 => _buildCompatSourcesMode(c, ctrl),
                 _ => _buildChannelWorkbenchMode(c, ctrl),
               },
             ),

@@ -138,6 +138,31 @@ enum CompatZip {
         return nil
     }
 
+    /// 解 gzip（HGhubX 分享口令里可能是 gzip 压缩的 JSON）。
+    /// 只处理头部（FEXTRA/FNAME/FCOMMENT/FHCRC），deflate 段复用 `inflateRaw`。
+    static func gunzip(_ bytes: [UInt8]) -> [UInt8]? {
+        guard bytes.count > 18, bytes[0] == 0x1f, bytes[1] == 0x8b else { return nil }
+        let flags = bytes[3]
+        var idx = 10
+        if flags & 0x04 != 0 {
+            guard idx + 2 <= bytes.count else { return nil }
+            let extra = Int(bytes[idx]) | (Int(bytes[idx + 1]) << 8)
+            idx += 2 + extra
+        }
+        if flags & 0x08 != 0 {
+            while idx < bytes.count, bytes[idx] != 0 { idx += 1 }
+            idx += 1
+        }
+        if flags & 0x10 != 0 {
+            while idx < bytes.count, bytes[idx] != 0 { idx += 1 }
+            idx += 1
+        }
+        if flags & 0x02 != 0 { idx += 2 }
+        guard idx < bytes.count else { return nil }
+        let capacity = min(16 * 1024 * 1024, max(4096, bytes.count * 20))
+        return inflateRaw(bytes[idx...], capacity: capacity)
+    }
+
     private static func inflateRaw(_ input: ArraySlice<UInt8>, capacity: Int) -> [UInt8]? {
         let source = Array(input)
         var output = [UInt8](repeating: 0, count: capacity)

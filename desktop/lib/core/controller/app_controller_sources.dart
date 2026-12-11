@@ -898,6 +898,9 @@ extension AppControllerSourcesExt on AppController {
     subscriptions = ((data['subscriptions'] as List?) ?? const [])
         .map((e) => PluginSubscription.fromJson(Map<String, dynamic>.from(e as Map)))
         .toList();
+    compatSources = ((data['compatSources'] as List?) ?? const [])
+        .map((e) => CompatSourceEntry.fromJson(Map<String, dynamic>.from(e as Map)))
+        .toList();
     musicPlugins = ((data['musicPlugins'] as List?) ?? const [])
         .map((e) => MusicPluginConfig.fromJson(Map<String, dynamic>.from(e as Map)))
         .toList();

@@ -2,7 +2,7 @@
 //!
 //! **这份文件是 `prototypes/guoapp-compat/dart/lib/compat_detect.dart` 的逐条移植**，
 //! 判定顺序、阈值、键表、提示文案必须与该参考实现完全一致；对拍基准是
-//! `docs/guoapp-compat/fixtures/detect_golden.json`（45 条，覆盖全部 carrier）。
+//! `docs/guoapp-compat/fixtures/detect_golden.json`（51 条，覆盖全部 carrier）。
 //!
 //! 规则编号（本文件里的 `@T`/`@Z`/`@A`/`@J`/`@C`/`@P` 加两位数字）是四端共用的锚点：
 //! 改规则要连编号一起改，否则 `bin/compat_audit.dart` 会报「规则序列不一致」。
@@ -45,6 +45,8 @@ pub enum Carrier {
     PyScript,
     PySubscription,
     PySubscriptionZip,
+    /// HGhubX 源包（`hg.json` / `hghubx-src://` 口令）：manifest + code 装在一个 JSON 里。
+    HgxPackage,
     IdjPlugin,
     IdjSubscription,
     IdjBackup,
@@ -75,6 +77,7 @@ impl Carrier {
             Carrier::PyScript => "pyScript",
             Carrier::PySubscription => "pySubscription",
             Carrier::PySubscriptionZip => "pySubscriptionZip",
+            Carrier::HgxPackage => "hgxPackage",
             Carrier::IdjPlugin => "idjPlugin",
             Carrier::IdjSubscription => "idjSubscription",
             Carrier::IdjBackup => "idjBackup",
@@ -97,9 +100,10 @@ impl Carrier {
             | Carrier::ModuleScript
             | Carrier::ManifestOnly => CompatKind::GuoappModule,
             Carrier::XbpqRule | Carrier::XbpqBatch | Carrier::XbpqList => CompatKind::Xbpq,
-            Carrier::JsScript | Carrier::JsSubscription | Carrier::JsSubscriptionZip => {
-                CompatKind::Js
-            }
+            Carrier::JsScript
+            | Carrier::JsSubscription
+            | Carrier::JsSubscriptionZip
+            | Carrier::HgxPackage => CompatKind::Js,
             Carrier::PyScript | Carrier::PySubscription | Carrier::PySubscriptionZip => {
                 CompatKind::Py
             }
@@ -118,7 +122,11 @@ impl Carrier {
     pub fn is_direct_source(self) -> bool {
         matches!(
             self,
-            Carrier::ModuleZip | Carrier::XbpqRule | Carrier::JsScript | Carrier::PyScript
+            Carrier::ModuleZip
+                | Carrier::XbpqRule
+                | Carrier::JsScript
+                | Carrier::PyScript
+                | Carrier::HgxPackage
         )
     }
 }
@@ -276,6 +284,19 @@ pub fn detect_text(text: &str, file_name: &str) -> DetectResult {
         // @T02
         return DetectResult::new(Carrier::M3u, "以 #EXTM3U 开头");
     }
+    if let Some(payload) = trimmed.strip_prefix("hghubx-src://") {
+        // @T06
+        if let Some(result) = hgx_from_share(payload) {
+            return result;
+        }
+        return DetectResult::new(Carrier::Unknown, "HGhubX 口令解码后不是有效源包");
+    }
+    if looks_like_bare_share(trimmed) {
+        // 裸 base64 可能只是随手粘贴的脚本/配置，解不动就走原来的判定，不能直接报错。
+        if let Some(result) = hgx_from_share(trimmed) {
+            return result;
+        }
+    }
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
         // @T03
         if let Some(parsed) = parse_json_loose(trimmed) {
@@ -412,6 +433,73 @@ pub fn detect_bytes(bytes: &[u8], file_name: &str) -> DetectResult {
 
 // ---------------------------------------------------------------- JSON 分支
 
+/// HGhubX 源包的结构判定（`hg.json` 本体）。
+///
+/// 条件与 guoappxp 的 `HgxSourcePackage.tryParse` 一致：manifest 是对象且 id/name
+/// 非空、id 符合 `^[a-z0-9][a-z0-9._-]{1,95}$`、code 非空且不超过 256 KB。
+fn hgx_result_of(map: &Map<String, Value>) -> Option<DetectResult> {
+    let manifest = map.get("manifest")?.as_object()?;
+    let code = map.get("code")?.as_str()?;
+    let id = manifest.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let name = manifest
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if id.is_empty() || name.is_empty() {
+        return None;
+    }
+    if !HGX_ID.is_match(id) {
+        return None;
+    }
+    let body = code.trim();
+    if body.is_empty() || body.len() > 256 * 1024 {
+        return None;
+    }
+    Some(
+        DetectResult::new(Carrier::HgxPackage, "HGhubX 源包（manifest + code）")
+            .name(name)
+            .entries(1)
+            .score(100),
+    )
+}
+
+fn looks_like_bare_share(text: &str) -> bool {
+    text.len() >= 80 && text.len() <= 4 * 1024 * 1024 && BARE_SHARE.is_match(text)
+}
+
+/// 解分享口令：base64url（标准 base64 也认）→ 可选 gzip → JSON → 源包。
+fn hgx_from_share(payload: &str) -> Option<DetectResult> {
+    use base64::Engine as _;
+    let compact: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
+    // 口令正文可能是 url-safe 也可能是标准 base64，带不带 `=` 填充都得认：
+    // 先按原样试两种，再削掉填充试两种（Dart 的 base64Url.encode 带填充，
+    // 而多数分享口令是去填充的 base64url）。
+    let trimmed = compact.trim_end_matches('=');
+    let bytes = base64::engine::general_purpose::URL_SAFE
+        .decode(compact.as_bytes())
+        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(compact.as_bytes()))
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(trimmed.as_bytes()))
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed.as_bytes()))
+        .ok()?;
+    if bytes.len() > 8 * 1024 * 1024 {
+        return None;
+    }
+    let raw = if bytes.len() > 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+        use std::io::Read;
+        let mut out = Vec::new();
+        flate2::read::GzDecoder::new(&bytes[..])
+            .take(16 * 1024 * 1024)
+            .read_to_end(&mut out)
+            .ok()?;
+        out
+    } else {
+        bytes
+    };
+    let parsed: Value = serde_json::from_slice(&raw).ok()?;
+    hgx_result_of(parsed.as_object()?)
+}
+
 fn classify_json(parsed: &Value, file_name: &str) -> DetectResult {
     // @A01 Legado 书源（数组或单条）：带 bookSourceUrl/ruleSearch，交给小说模块，
     // 绝不允许被订阅规则吞掉（真实踩过：书源数组会命中订阅容器）。
@@ -438,6 +526,12 @@ fn classify_json(parsed: &Value, file_name: &str) -> DetectResult {
     let Some(map) = parsed.as_object() else {
         return DetectResult::new(Carrier::Unknown, "JSON 根不是对象/数组");
     };
+
+    // @A03 HGhubX 源包（`hg.json`）：manifest 与 code 装在同一个 JSON 里，本身就是源。
+    // 必须先于 iDuanJu 插件包判定——两者都带 manifest，区别在于 HGX 带 `code` 而没有 `files`。
+    if let Some(result) = hgx_result_of(map) {
+        return result;
+    }
 
     // @J01 小果自定义源合集。
     if map.get("format").and_then(|v| v.as_str()) == Some("duanju-custom-sources")
@@ -999,6 +1093,44 @@ fn parse_json_loose(text: &str) -> Option<Value> {
     serde_json::from_str::<Value>(&repaired).ok()
 }
 
+/// 取订阅 JSON 的 `(名称, 地址)` 条目，供导入端展开。
+///
+/// 判定仍然只由 `detect` 负责：这里复用同一套行提取，绝不另写一套解析，
+/// 免得「判成 js 订阅、导入时却读不出条目」。取不到条目就返回 `None`。
+pub fn subscription_entries(text: &str) -> Option<Vec<(String, String)>> {
+    let parsed = parse_json_loose(text)?;
+    if looks_legado(&parsed) {
+        return None;
+    }
+    let rows = if let Some(items) = parsed.as_array() {
+        subscription_rows_of_array(items)
+    } else {
+        let map = parsed.as_object()?;
+        // iDuanJu 既有订阅（plugins/cms）走插件安装，不在这里展开。
+        if map.contains_key("plugins") || map.contains_key("cms") {
+            return None;
+        }
+        let rows = subscription_rows_of_map(map);
+        if rows.len() == 1 && subscription_url_of(&rows[0]).is_empty() {
+            return None;
+        }
+        rows
+    };
+    let mut out: Vec<(String, String)> = Vec::new();
+    for row in &rows {
+        let url = subscription_url_of(row);
+        if url.is_empty() {
+            continue;
+        }
+        out.push((subscription_name_of(row), url));
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
 fn repair_backslash_paths(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 16);
     let mut chars = text.chars().peekable();
@@ -1035,6 +1167,12 @@ fn repair_backslash_paths(text: &str) -> String {
     }
     out
 }
+
+static HGX_ID: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"^[a-z0-9][a-z0-9._-]{1,95}$").unwrap());
+
+static BARE_SHARE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"^[A-Za-z0-9+/\-_=\s]+$").unwrap());
 
 static SPIDER_ASSIGN: Lazy<Regex> = Lazy::new(|| Regex::new(r"\bspider\s*=\s*\{").unwrap());
 static META_LITERAL: Lazy<Regex> = Lazy::new(|| Regex::new(r"\bvar\s+meta\b|\bmeta\s*=\s*\{").unwrap());

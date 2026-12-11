@@ -11,7 +11,7 @@
     "score",
     "reason"
   ],
-  "count": 45,
+  "count": 51,
   "cases": [
     {
       "id": "file:modules/hello/manifest.json",
@@ -769,6 +769,96 @@
       }
     },
     {
+      "id": "text:hgx-share-gzip",
+      "input": {
+        "kind": "text",
+        "fileName": "",
+        "text": "hghubx-src://H4sIAAAAAAAACj2OTWrDMBSE9z7F8FYtBDnZKnSdXCAhYLIQ9kukYP0gycFgfIb2Du0p2uu0OUewQ7Odj_lmhgKgVGu2as8xGe9IYrWYUqucOXHKJDEUAECmIQnS514krSLT4hE7ZXkC280Bf--fvz9ft--Pf3h9WmkllmJJBTDO_to3c836pmtZcB98zAlvGKC9ZYlT5-psvMPLKwZEzl10qI5rjBjXs5-60KjMu9gmkqgeizrnkGRZqmAE98qGlkXtbanP4pK8mw4ci_EOw-EMvvkAAAA="
+      },
+      "note": "HGhubX 分享口令（gzip）",
+      "expect": {
+        "carrier": "hgxPackage",
+        "kind": "js",
+        "name": "HGX 口令源",
+        "ids": [],
+        "entries": 1,
+        "score": 100,
+        "reason": "HGhubX 源包（manifest + code）"
+      }
+    },
+    {
+      "id": "text:hgx-share-plain",
+      "input": {
+        "kind": "text",
+        "fileName": "",
+        "text": "hghubx-src://ewogICJzY2hlbWFWZXJzaW9uIjogMSwKICAibWFuaWZlc3QiOiB7CiAgICAiaWQiOiAiaGd4LnBsYWluIiwKICAgICJuYW1lIjogIkhHWCDmmI7mloflj6Pku6QiLAogICAgInZlcnNpb24iOiAiMS4wLjAiCiAgfSwKICAiY29kZSI6ICJtb2R1bGUuZXhwb3J0cyA9IHsgaG9tZTogZnVuY3Rpb24gKCkgeyByZXR1cm4gW107IH0gfTsiLAogICJ1cGRhdGVVcmxzIjogWwogICAgImh0dHBzOi8vYXBpLmV4YW1wbGUuY29tL2hnLmpzb24iCiAgXQp9"
+      },
+      "note": "HGhubX 分享口令（未压缩）",
+      "expect": {
+        "carrier": "hgxPackage",
+        "kind": "js",
+        "name": "HGX 明文口令",
+        "ids": [],
+        "entries": 1,
+        "score": 100,
+        "reason": "HGhubX 源包（manifest + code）"
+      }
+    },
+    {
+      "id": "text:hgx-bare-base64-json",
+      "input": {
+        "kind": "text",
+        "fileName": "",
+        "text": "ewogICJzY2hlbWFWZXJzaW9uIjogMSwKICAibWFuaWZlc3QiOiB7CiAgICAiaWQiOiAiaGd4LmJhcmUiLAogICAgIm5hbWUiOiAiSEdYIOijuCBiYXNlNjQiLAogICAgInZlcnNpb24iOiAiMS4wLjAiCiAgfSwKICAiY29kZSI6ICJtb2R1bGUuZXhwb3J0cyA9IHsgaG9tZTogZnVuY3Rpb24gKCkgeyByZXR1cm4gW107IH0gfTsiLAogICJ1cGRhdGVVcmxzIjogWwogICAgImh0dHBzOi8vYXBpLmV4YW1wbGUuY29tL2hnLmpzb24iCiAgXQp9"
+      },
+      "note": "裸 base64 的源包（口令正文单独复制）",
+      "expect": {
+        "carrier": "hgxPackage",
+        "kind": "js",
+        "name": "HGX 裸 base64",
+        "ids": [],
+        "entries": 1,
+        "score": 100,
+        "reason": "HGhubX 源包（manifest + code）"
+      }
+    },
+    {
+      "id": "text:hgx-share-broken",
+      "input": {
+        "kind": "text",
+        "fileName": "",
+        "text": "hghubx-src://这不是base64"
+      },
+      "note": "分享口令坏包：不能当成别的东西",
+      "expect": {
+        "carrier": "unknown",
+        "kind": "none",
+        "name": "",
+        "ids": [],
+        "entries": 0,
+        "score": 0,
+        "reason": "HGhubX 口令解码后不是有效源包"
+      }
+    },
+    {
+      "id": "text:hgx-manifest-no-code",
+      "input": {
+        "kind": "text",
+        "fileName": "",
+        "text": "{\"schemaVersion\":1,\"manifest\":{\"id\":\"hgx.x\",\"name\":\"缺 code\"}}"
+      },
+      "note": "HGX 缺 code → 不是源包",
+      "expect": {
+        "carrier": "unknown",
+        "kind": "none",
+        "name": "",
+        "ids": [],
+        "entries": 0,
+        "score": 0,
+        "reason": "JSON 结构不属于任何已知格式"
+      }
+    },
+    {
       "id": "file:_built/module-deflate.zip",
       "input": {
         "kind": "file",
@@ -804,6 +894,24 @@
         "entries": 0,
         "score": 0,
         "reason": "空压缩包"
+      }
+    },
+    {
+      "id": "file:hgx/hg.json",
+      "input": {
+        "kind": "file",
+        "path": "hgx/hg.json",
+        "fileName": "hg.json"
+      },
+      "note": "HGhubX 源包",
+      "expect": {
+        "carrier": "hgxPackage",
+        "kind": "js",
+        "name": "HGX 演示源",
+        "ids": [],
+        "entries": 1,
+        "score": 100,
+        "reason": "HGhubX 源包（manifest + code）"
       }
     },
     {

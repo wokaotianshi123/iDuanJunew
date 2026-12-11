@@ -76,7 +76,10 @@ void main(List<String> args) {
   File('${built.path}/empty.zip').writeAsBytesSync(empty);
   cases.add(_fileCase('_built/empty.zip', 'empty.zip', note: '空包'));
 
-  // 4. 用导出器现造的包，验证"导出→导入"闭环在四端一致。
+  // 4. HGhubX 源包（`hg.json`）：manifest + code 装在一个 JSON 里，与 iDuanJu 插件包区分。
+  cases.add(_fileCase('hgx/hg.json', 'hg.json', note: 'HGhubX 源包'));
+
+  // 5. 用导出器现造的包，验证"导出→导入"闭环在四端一致。
   final bundle = buildModuleBundle([
     for (final id in ['hello', 'hello2'])
       ModuleExportEntry(
@@ -194,7 +197,35 @@ List<_TextCase> _textCases() => [
           '{"name":"单条","url":"https://s.example.com/","rule":"{\\"分类url\\":\\"https://s.example.com/list\\"}"}',
           note: 'rule 为字符串'),
       _TextCase('index-no-format', '{"modules":[{"id":"a"}]}', note: 'modules 但 format 不是数字'),
+      _TextCase(
+        'hgx-share-gzip',
+        'hghubx-src://${base64Url.encode(gzip.encode(utf8.encode(_hgxJson(id: 'hgx.share', name: 'HGX 口令源'))))}',
+        note: 'HGhubX 分享口令（gzip）',
+      ),
+      _TextCase(
+        'hgx-share-plain',
+        'hghubx-src://${base64Url.encode(utf8.encode(_hgxJson(id: 'hgx.plain', name: 'HGX 明文口令')))}',
+        note: 'HGhubX 分享口令（未压缩）',
+      ),
+      _TextCase(
+        'hgx-bare-base64-json',
+        base64Url.encode(utf8.encode(_hgxJson(id: 'hgx.bare', name: 'HGX 裸 base64'))),
+        note: '裸 base64 的源包（口令正文单独复制）',
+      ),
+      _TextCase('hgx-share-broken', 'hghubx-src://这不是base64',
+          note: '分享口令坏包：不能当成别的东西'),
+      _TextCase('hgx-manifest-no-code',
+          '{"schemaVersion":1,"manifest":{"id":"hgx.x","name":"缺 code"}}',
+          note: 'HGX 缺 code → 不是源包'),
     ];
+
+/// 造一份最小 HGhubX 源包 JSON（golden 里用作分享口令的原文）。
+String _hgxJson({required String id, required String name}) => JsonEncoder.withIndent('  ').convert({
+      'schemaVersion': 1,
+      'manifest': {'id': id, 'name': name, 'version': '1.0.0'},
+      'code': 'module.exports = { home: function () { return []; } };',
+      'updateUrls': ['https://api.example.com/hg.json'],
+    });
 
 /// 合成包：与 compat_check.dart 的 build:* 保持一致（这里只负责物化）。
 List<int> _buildPackage(String name) {

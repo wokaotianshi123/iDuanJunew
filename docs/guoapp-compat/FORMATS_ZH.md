@@ -185,6 +185,32 @@ var spider = {
 
 导出包即此布局；导入时优先找 `xiaoguo.json`，其次任一能解析出条目的 `*.json`；未被订阅引用的 `.js` 作为独立脚本逐个导入。
 
+### 3.4 HGhubX 源包（`hg.json` / 分享口令）
+
+guoappxp 侧由 `HgxSourcePackage` 实现，iDuanJu 侧必须一并认识，否则从那边导出的源在这里会判成 `unknown`。
+
+```jsonc
+// hg.json —— 一个文件就是一个源
+{"schemaVersion": 1,
+ "manifest": {"id": "hgx.demo", "name": "演示源", "version": "1.2.0",
+              "runtime": {"kind": "quickjs", "entry": "inline"},
+              "network": {"origins": ["https://api.example.com"]},
+              "catalog": {"shortcuts": [{"id": "hot", "label": "热播"}]}},
+ "code": "module.exports = { home(){ return []; } };",
+ "updateUrls": ["https://api.example.com/hg.json"]}
+```
+
+三种入口都算同一类：
+
+| 入口 | 形态 | 处理 |
+| --- | --- | --- |
+| `hg.json` | JSON 文本（文件或粘贴） | 直接认 |
+| `hghubx-src://<base64>` | 分享口令，正文是 base64url（标准 base64 也认），可能是 gzip | 解 base64 →（gzip）→ JSON → 认 |
+| 裸 base64 | 口令正文被单独复制（≥80 字符） | 同上；**解不动就不算**，必须回落到其它判定 |
+
+约束与 guoappxp 一致：`manifest.id` 匹配 `^[a-z0-9][a-z0-9._-]{1,95}$`，`code` 非空且 ≤256 KB，解压后 ≤8 MB。
+与 iDuanJu 插件包的区别只在于 **带 `code`、不带 `files`**，所以判定顺序必须排在 `idjPlugin` 之前（同一个 `manifest` 键）。
+
 ## 4. PY 源与订阅
 
 ### 4.1 脚本
@@ -250,6 +276,7 @@ JSON 结构与 JS 完全一致（同一份解析器），差异只在脚本扩�
 | `xbpqList` | 文本 | 无 `{`/`[` 开头，多行里 ≥1 行符合「名称,http(s)://…」或裸 http(s) 站点地址，且无 JS/PY 特征 | 50 | 7 |
 | `jsSubscription` | 文本 JSON | 顶层是数组/对象且摊平后有 `url` 条目（条目指向 `.js` 或无扩展名） | 85 | 8 |
 | `jsSubscriptionZip` | zip | 含 `xiaoguo.json` 且包内脚本为 `.js` | strong | 8 |
+| `hgxPackage` | 文本 JSON / 口令 | 有 `manifest.id`+`manifest.name`+`code`（字符串，≤256 KB），id 符合 `^[a-z0-9][a-z0-9._-]{1,95}$`；或 `hghubx-src://<base64>` 口令、裸 base64 解出的同类 JSON | 100 | 4.5 |
 | `jsScript` | 文本 | 含 `spider` 定义（`var spider`/`spider =`/`spider.`）+ 含 `meta`；或含 `function home(`/`homeContent` JS 版特征 | 88 | 9 |
 | `pyScript` | 文本 | 含 `class Spider` 或 (`def categoryContent(` 且 `def detailContent(`) | 88 | 9 |
 | `pySubscription` | 文本 JSON | 同订阅结构，但条目指向 `.py` | 85 | 10 |
@@ -271,6 +298,9 @@ detect(input):
   if not looksLikeJson(text) and not looksLikeCode(text):
       if text startsWith '#EXTM3U': m3u
       if text has ≥1 站点地址行: xbpqList or urlList
+  if text startsWith 'hghubx-src://':        # HGhubX 分享口令
+      obj = decodeShare(text)                # base64 →（gzip）→ JSON
+      if obj != null: return classifyJson(obj)
   if isJson(text):
       obj = repairThenParse(text)            # 容错：注释、尾逗号、反斜杠路径
       if obj == null: script fallback
@@ -303,6 +333,9 @@ else layout_unknown
 | 只有 `{"主页url":"https://a/"}` | **不判 XBPQ**（缺 `分类url`） | 特征不足 → `unrecognized` |
 | `manifest.json` + `main.js` 但 manifest 无 `id` 有 `script` | `idjPlugin` | 二选一顺序见 §5 |
 | 脚本里出现 `module.exports` 但没有 `meta`/`spider` | **不判 js**（可能是模块 main.js） | 交给 zip 路径或报 `script_invalid` |
+| `{"schemaVersion":1,"manifest":{"id":"x","name":"y"}}` | **不判 HGX 源包**（缺 `code`） | 少了可执行体就不是源 |
+| `hghubx-src://这不是base64` | **不判 HGX 源包**（明确报口令解不动） | 有协议头就说明用户想导入口令，不能静默当成文本 |
+| 裸 base64 但解出来不是 JSON | **不判 HGX 源包** | 可能是脚本/配置的 base64，必须回落到原判定 |
 
 ## 7. 导出约定
 

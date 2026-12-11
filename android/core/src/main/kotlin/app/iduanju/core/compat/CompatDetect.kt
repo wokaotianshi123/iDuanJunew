@@ -1,6 +1,9 @@
 package app.iduanju.core.compat
 
+import java.io.ByteArrayInputStream
 import java.security.MessageDigest
+import java.util.Base64
+import java.util.zip.GZIPInputStream
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -9,7 +12,7 @@ import org.json.JSONObject
  *
  * **这份文件是 `prototypes/guoapp-compat/dart/lib/compat_detect.dart` 的逐条移植**，
  * 判定顺序、阈值、键表、提示文案必须与该参考实现完全一致；对拍基准是
- * `docs/guoapp-compat/fixtures/detect_golden.json`（45 条，覆盖全部 carrier）。
+ * `docs/guoapp-compat/fixtures/detect_golden.json`（51 条，覆盖全部 carrier）。
  *
  * 规则编号（本文件里的 `@T`/`@Z`/`@A`/`@J`/`@C`/`@P` 加两位数字）是四端共用的锚点：
  * 改规则要连编号一起改，否则 `bin/compat_audit.dart` 会报「规则序列不一致」。
@@ -38,6 +41,8 @@ object CompatDetect {
         PyScript("pyScript"),
         PySubscription("pySubscription"),
         PySubscriptionZip("pySubscriptionZip"),
+        /** HGhubX 源包（`hg.json` / `hghubx-src://` 口令）：manifest + code 装在一个 JSON 里。 */
+        HgxPackage("hgxPackage"),
         IdjPlugin("idjPlugin"),
         IdjSubscription("idjSubscription"),
         IdjBackup("idjBackup"),
@@ -54,7 +59,7 @@ object CompatDetect {
                 ModuleScript, ManifestOnly -> CompatKind.GuoappModule
 
                 XbpqRule, XbpqBatch, XbpqList -> CompatKind.Xbpq
-                JsScript, JsSubscription, JsSubscriptionZip -> CompatKind.Js
+                JsScript, JsSubscription, JsSubscriptionZip, HgxPackage -> CompatKind.Js
                 PyScript, PySubscription, PySubscriptionZip -> CompatKind.Py
                 IdjPlugin, IdjSubscription, IdjBackup, IdjLegadoSource, Tvbox, M3u,
                 UrlList, Unknown -> CompatKind.None
@@ -62,7 +67,8 @@ object CompatDetect {
 
         /** 该载体本身就是一个可直接安装的源吗（仓库/订阅要先展开）。 */
         val isDirectSource: Boolean
-            get() = this == ModuleZip || this == XbpqRule || this == JsScript || this == PyScript
+            get() = this == ModuleZip || this == XbpqRule || this == JsScript ||
+                this == PyScript || this == HgxPackage
     }
 
     enum class CompatKind(val code: String, val label: String, val prefix: String) {
@@ -136,6 +142,15 @@ object CompatDetect {
         if (trimmed.startsWith("#EXTM3U")) {
             // @T02
             return DetectResult(Carrier.M3u, "以 #EXTM3U 开头")
+        }
+        if (trimmed.startsWith("hghubx-src://")) {
+            // @T06
+            hgxFromShare(trimmed.substring("hghubx-src://".length))?.let { return it }
+            return DetectResult(Carrier.Unknown, "HGhubX 口令解码后不是有效源包")
+        }
+        if (looksLikeBareShare(trimmed)) {
+            // 裸 base64 可能只是随手粘贴的脚本/配置，解不动就走原来的判定，不能直接报错。
+            hgxFromShare(trimmed)?.let { return it }
         }
         if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
             // @T03
@@ -264,6 +279,58 @@ object CompatDetect {
 
     // ---------------------------------------------------------------- JSON 分支
 
+    private val HGX_ID = Regex("^[a-z0-9][a-z0-9._-]{1,95}$")
+    private val BARE_SHARE = Regex("^[A-Za-z0-9+/\\-_=\\s]+$")
+
+    /**
+     * HGhubX 源包的结构判定（`hg.json` 本体）。
+     *
+     * 条件与 guoappxp 的 `HgxSourcePackage.tryParse` 一致：manifest 是对象且 id/name
+     * 非空、id 符合 `^[a-z0-9][a-z0-9._-]{1,95}$`、code 非空且不超过 256 KB。
+     */
+    private fun hgxResultOf(map: JSONObject): DetectResult? {
+        val manifest = map.opt("manifest") as? JSONObject ?: return null
+        val code = map.opt("code") as? String ?: return null
+        val id = manifest.optString("id").trim()
+        val name = manifest.optString("name").trim()
+        if (id.isEmpty() || name.isEmpty()) return null
+        if (!HGX_ID.matches(id)) return null
+        val body = code.trim()
+        if (body.isEmpty() || body.toByteArray(Charsets.UTF_8).size > 256 * 1024) return null
+        return DetectResult(
+            Carrier.HgxPackage,
+            "HGhubX 源包（manifest + code）",
+            name = name,
+            entries = 1,
+            score = 100,
+        )
+    }
+
+    private fun looksLikeBareShare(text: String): Boolean =
+        text.length in 80..(4 * 1024 * 1024) && BARE_SHARE.matches(text)
+
+    /** 解分享口令：base64url（标准 base64 也认）→ 可选 gzip → JSON → 源包。 */
+    private fun hgxFromShare(payload: String): DetectResult? {
+        return try {
+            val compact = payload.replace(Regex("\\s"), "")
+            // 口令正文可能是 url-safe 也可能是标准 base64，带不带 `=` 填充都得认。
+            val padded = when (compact.length % 4) {
+                2 -> "$compact=="
+                3 -> "$compact="
+                else -> compact
+            }
+            var bytes = Base64.getUrlDecoder().decode(padded)
+            if (bytes.size > 8 * 1024 * 1024) return null
+            if (bytes.size > 2 && bytes[0] == 0x1f.toByte() && bytes[1] == 0x8b.toByte()) {
+                bytes = GZIPInputStream(ByteArrayInputStream(bytes)).use { it.readBytes() }
+            }
+            val parsed = JSONObject(String(bytes, Charsets.UTF_8))
+            hgxResultOf(parsed)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun classifyJson(parsed: Any, fileName: String): DetectResult {
         // @A01 Legado 书源（数组或单条）：带 bookSourceUrl/ruleSearch，交给小说模块，
         // 绝不允许被订阅规则吞掉（真实踩过：书源数组会命中订阅容器）。
@@ -286,6 +353,10 @@ object CompatDetect {
         }
         val map = parsed as? JSONObject
             ?: return DetectResult(Carrier.Unknown, "JSON 根不是对象/数组")
+
+        // @A03 HGhubX 源包（`hg.json`）：manifest 与 code 装在同一个 JSON 里，本身就是源。
+        // 必须先于 iDuanJu 插件包判定——两者都带 manifest，区别在于 HGX 带 `code` 而没有 `files`。
+        hgxResultOf(map)?.let { return it }
 
         // @J01 小果自定义源合集。
         if (map.optString("format") == "duanju-custom-sources" && map.opt("sites") is JSONArray) {

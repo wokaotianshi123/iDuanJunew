@@ -30,6 +30,7 @@ use std::sync::Arc;
 use url::Url;
 
 mod accounts;
+mod compat;
 mod helpers;
 mod media;
 mod music;
@@ -471,7 +472,13 @@ impl CoreEngine {
                 let s = self.store.read();
                 let history = self.decorate_history_covers(&s.state.plugins, &s.state.history);
                 let favorites = self.decorate_favorite_covers(&s.state.plugins, &s.state.favorites);
+                // 兼容源索引是独立文件（不动 state.json 的 schema），这里顺手带上，
+                // 前端一次刷新就能拿到，不用多跑一趟 RPC。
+                let compat_sources = compat::CompatStore::open(s.data_dir.join("compat"))
+                    .map(|st| st.list())
+                    .unwrap_or_default();
                 Ok(json!({
+                    "compatSources": compat_sources,
                     "plugins": s.state.plugins,
                     "subscriptions": s.state.subscriptions,
                     "musicPlugins": s.state.music_plugins,
@@ -568,6 +575,28 @@ impl CoreEngine {
                 Ok(json!(
                     self.decorate_favorite_covers(&s.state.plugins, &s.state.favorites)
                 ))
+            }
+
+            // -------- 小果兼容层（S2：识别 + 落库，执行层未接） --------
+            "compat.detect" => self.compat_detect(&p),
+            "compat.import" => self.compat_import(&p).await,
+            "compat.list" => {
+                let store = self
+                    .compat_store()
+                    .ok_or(("E_IO".to_string(), "无法初始化兼容源目录".to_string()))?;
+                let items = store.list();
+                Ok(json!({ "count": items.len(), "sources": items }))
+            }
+            "compat.remove" => {
+                let id = str_p("id");
+                if id.is_empty() {
+                    return Err(("E_INVALID".into(), "缺少源 id".into()));
+                }
+                let store = self
+                    .compat_store()
+                    .ok_or(("E_IO".to_string(), "无法初始化兼容源目录".to_string()))?;
+                store.remove(&id).map_err(|e| ("E_IO".into(), e))?;
+                Ok(json!({ "removed": id }))
             }
 
             // -------- idj1 Plugins Install / Manage / Run --------
