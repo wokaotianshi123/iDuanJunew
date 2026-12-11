@@ -1,9 +1,13 @@
 name: release on tag
 
-# Pushing a release tag (e.g. v1.0.21-release) builds iOS unsigned IPA, signed Android APK,
-# macOS DMGs for both Apple Silicon (arm64) and Intel (x86_64), and Windows x64 portable ZIP
-# in parallel, verifies signatures/manifests/checksums, and publishes one unified GitHub Release
-# containing all platform packages and a combined SHA256SUMS.txt.
+# 两条入口：
+#   1. 推一个发布标签（v1.0.22 之类）→ 全平台构建 + 发布，行为与以前一致；
+#   2. 手动运行（workflow_dispatch）→ 五个构建各自可勾选，可只出一两个平台的包。
+#
+# 手动运行的两个关键约定：
+#   - tag 留空 = 用当前分支构建，只出产物不发布（版本标签记为 dev-<分支>）；
+#   - tag 填了就必须是远端已存在的标签，否则前置检查会直接失败并说明怎么补推，
+#     而不是像以前那样在 checkout 阶段报 `git failed with exit code 1`。
 on:
   push:
     tags:
@@ -13,21 +17,170 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag already pushed to the repository (e.g. v1.5b15-novel-ui)
-        required: true
+        description: '发布标签（须已推到远端，例如 v1.0.22）。留空则用当前分支构建且不发布'
+        required: false
+        default: ''
+      build_ios:
+        description: '构建 iOS 未签名 IPA'
+        type: boolean
+        default: true
+      build_android:
+        description: '构建 Android 已签名 APK'
+        type: boolean
+        default: true
+      build_macos_arm64:
+        description: '构建 macOS DMG（Apple Silicon / arm64）'
+        type: boolean
+        default: true
+      build_macos_intel:
+        description: '构建 macOS DMG（Intel / x86_64）'
+        type: boolean
+        default: true
+      build_windows:
+        description: '构建 Windows x64 安装包 + 便携 ZIP'
+        type: boolean
+        default: true
+      publish:
+        description: '构建完成后发布 GitHub Release（需填 tag；只发布本次勾选构建的平台）'
+        type: boolean
+        default: true
+      with_python:
+        description: '把裁剪后的 CPython 打进桌面包（Windows 分支已实测；macOS 首次开启前请先在本地跑一次 scripts/fetch-desktop-python.sh）'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 jobs:
+  # 前置检查：把「ref 不存在」「发布缺标签」这类错误挪到最前面，并给出可执行的中文提示。
+  # 没有这一步时，用户看到的只是 checkout 的 exit code 1 加三次 14 秒重试，很难判断原因。
+  preflight:
+    name: validate inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      ref: ${{ steps.resolve.outputs.ref }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      publish: ${{ steps.resolve.outputs.publish }}
+      ios: ${{ steps.resolve.outputs.ios }}
+      android: ${{ steps.resolve.outputs.android }}
+      macos_arm64: ${{ steps.resolve.outputs.macos_arm64 }}
+      macos_intel: ${{ steps.resolve.outputs.macos_intel }}
+      windows: ${{ steps.resolve.outputs.windows }}
+      python: ${{ steps.resolve.outputs.python }}
+    steps:
+      - name: Resolve ref, tag and selected targets
+        id: resolve
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          EVENT_REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          INPUT_IOS: ${{ inputs.build_ios }}
+          INPUT_ANDROID: ${{ inputs.build_android }}
+          INPUT_MACOS_ARM64: ${{ inputs.build_macos_arm64 }}
+          INPUT_MACOS_INTEL: ${{ inputs.build_macos_intel }}
+          INPUT_WINDOWS: ${{ inputs.build_windows }}
+          INPUT_PYTHON: ${{ inputs.with_python }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          # 复选框在 shell 里是字符串；push 事件下这些输入为空，走下面全选分支。
+          flag() { case "${1:-}" in true|True|TRUE|1) echo true ;; *) echo false ;; esac; }
+
+          tag="${INPUT_TAG:-}"
+          tag="$(printf '%s' "$tag" | tr -d '[:space:]')"
+
+          if [ "$EVENT" = "push" ]; then
+            # 标签推送：全平台构建 + 发布，等于改造前的行为。
+            ref="$EVENT_REF"
+            tag="$REF_NAME"
+            version="${tag#v}"
+            publish=true; ios=true; android=true; macos_arm64=true; macos_intel=true; windows=true
+            python=false
+          else
+            publish="$(flag "${INPUT_PUBLISH:-}")"
+            ios="$(flag "${INPUT_IOS:-}")"
+            android="$(flag "${INPUT_ANDROID:-}")"
+            macos_arm64="$(flag "${INPUT_MACOS_ARM64:-}")"
+            macos_intel="$(flag "${INPUT_MACOS_INTEL:-}")"
+            windows="$(flag "${INPUT_WINDOWS:-}")"
+            python="$(flag "${INPUT_PYTHON:-}")"
+            if [ -n "$tag" ]; then
+              ref="refs/tags/$tag"
+              version="${tag#v}"
+            else
+              ref="$EVENT_REF"
+              version="dev-${REF_NAME}"
+            fi
+          fi
+
+          if [ "$publish" = "true" ] && [ -z "$tag" ]; then
+            echo "::error::发布需要标签：请在 tag 里填一个已推到远端的标签（例如 v1.0.22）；若只想拿构建产物，请取消勾选 publish。"
+            exit 1
+          fi
+
+          if [ -n "$tag" ] && [ "$EVENT" != "push" ]; then
+            # 用 token 走 HTTPS，私有仓库同样可用；--exit-code 让"标签不存在"变成非零退出。
+            if ! git ls-remote --exit-code --tags \
+                 "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" "refs/tags/${tag}" >/dev/null 2>&1; then
+              echo "::error::标签 '$tag' 在远端不存在。补推：git tag $tag && git push origin $tag（或把 tag 留空，只构建产物不发布）。"
+              exit 1
+            fi
+          fi
+
+          targets=()
+          [ "$ios" = "true" ] && targets+=("iOS")
+          [ "$android" = "true" ] && targets+=("Android")
+          [ "$macos_arm64" = "true" ] && targets+=("macOS-arm64")
+          [ "$macos_intel" = "true" ] && targets+=("macOS-intel")
+          [ "$windows" = "true" ] && targets+=("Windows")
+          if [ "${#targets[@]}" -eq 0 ]; then
+            echo "::error::一个构建目标都没选，请在 workflow_dispatch 里至少勾选一个平台。"
+            exit 1
+          fi
+
+          echo "ref=$ref"                   >> "$GITHUB_OUTPUT"
+          echo "tag=$tag"                   >> "$GITHUB_OUTPUT"
+          echo "version=$version"           >> "$GITHUB_OUTPUT"
+          echo "publish=$publish"           >> "$GITHUB_OUTPUT"
+          echo "ios=$ios"                   >> "$GITHUB_OUTPUT"
+          echo "android=$android"           >> "$GITHUB_OUTPUT"
+          echo "macos_arm64=$macos_arm64"   >> "$GITHUB_OUTPUT"
+          echo "macos_intel=$macos_intel"   >> "$GITHUB_OUTPUT"
+          echo "windows=$windows"           >> "$GITHUB_OUTPUT"
+          echo "python=$python"             >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### 本次构建"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "| --- | --- |"
+            echo "| 触发 | $EVENT |"
+            echo "| 检出 ref | \`$ref\` |"
+            echo "| 发布标签 | ${tag:-\`（不发布）\`} |"
+            echo "| 版本标签 | \`$version\` |"
+            echo "| 目标 | ${targets[*]} |"
+            echo "| 发布 | $publish |"
+            echo "| 随包 Python | $python |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
   ios:
     name: build unsigned iOS IPA
+    needs: preflight
+    if: ${{ needs.preflight.outputs.ios == 'true' }}
     runs-on: macos-15
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ needs.preflight.outputs.ref }}
       - uses: maxim-lobanov/setup-xcode@v1
         with:
           xcode-version: latest-stable
@@ -69,12 +222,14 @@ jobs:
 
   apk:
     name: build release Android APK
+    needs: preflight
+    if: ${{ needs.preflight.outputs.android == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ needs.preflight.outputs.ref }}
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -113,12 +268,14 @@ jobs:
 
   desktop-macos:
     name: build PC macOS DMG
+    needs: preflight
+    if: ${{ needs.preflight.outputs.macos_arm64 == 'true' }}
     runs-on: macos-15
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ needs.preflight.outputs.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -135,12 +292,13 @@ jobs:
           (cd desktop && flutter pub get && flutter analyze && flutter test test/widget_test.dart)
       - name: Build macOS release DMG
         env:
-          PUSHED_TAG: ${{ inputs.tag || github.ref_name }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          IDJ_PYTHON: ${{ needs.preflight.outputs.python == 'true' && '1' || '0' }}
         shell: bash
         run: |
           set -euo pipefail
           chmod +x desktop/scripts/build_macos.sh
-          desktop/scripts/build_macos.sh --dmg "$RUNNER_TEMP/dist-macos" "${PUSHED_TAG#v}"
+          desktop/scripts/build_macos.sh --dmg "$RUNNER_TEMP/dist-macos" "$VERSION"
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-macos
@@ -149,12 +307,14 @@ jobs:
 
   desktop-macos-intel:
     name: build PC macOS DMG (Intel x86_64)
+    needs: preflight
+    if: ${{ needs.preflight.outputs.macos_intel == 'true' }}
     runs-on: macos-15-intel
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ needs.preflight.outputs.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -178,12 +338,13 @@ jobs:
           (cd desktop && flutter pub get && flutter analyze && flutter test test/widget_test.dart)
       - name: Build macOS Intel release DMG
         env:
-          PUSHED_TAG: ${{ inputs.tag || github.ref_name }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          IDJ_PYTHON: ${{ needs.preflight.outputs.python == 'true' && '1' || '0' }}
         shell: bash
         run: |
           set -euo pipefail
           chmod +x desktop/scripts/build_macos.sh
-          desktop/scripts/build_macos.sh --dmg "$RUNNER_TEMP/dist-macos-intel" "${PUSHED_TAG#v}"
+          desktop/scripts/build_macos.sh --dmg "$RUNNER_TEMP/dist-macos-intel" "$VERSION"
       - name: Verify Intel DMG
         shell: bash
         run: |
@@ -204,12 +365,14 @@ jobs:
 
   desktop-windows:
     name: build PC Windows x64 ZIP
+    needs: preflight
+    if: ${{ needs.preflight.outputs.windows == 'true' }}
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ needs.preflight.outputs.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -249,14 +412,13 @@ jobs:
           cache: true
       - name: Build Windows release installer EXE and portable ZIP
         env:
-          PUSHED_TAG: ${{ inputs.tag || github.ref_name }}
+          VERSION: ${{ needs.preflight.outputs.version }}
         shell: pwsh
         run: |
           if (-not (Get-Command iscc.exe -ErrorAction SilentlyContinue) -and -not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
             choco install innosetup -y --no-progress
           }
-          $ver = $env:PUSHED_TAG.TrimStart('v')
-          .\desktop\scripts\build_windows.ps1 -OutDir "$env:RUNNER_TEMP\dist-windows" -VersionLabel $ver
+          .\desktop\scripts\build_windows.ps1 -OutDir "$env:RUNNER_TEMP\dist-windows" -VersionLabel $env:VERSION -SkipPython:${{ needs.preflight.outputs.python != 'true' }}
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-windows
@@ -267,185 +429,87 @@ jobs:
 
   publish:
     name: verify and publish GitHub Release
-    needs: [ios, apk, desktop-macos, desktop-macos-intel, desktop-windows]
+    needs: [preflight, ios, apk, desktop-macos, desktop-macos-intel, desktop-windows]
+    # !cancelled() + !failure()：被跳过的平台不算失败，只要有构建成功且没别的失败就继续；
+    # 默认的 needs 语义会把「构建被跳过」当成「整条链跳过」，那样单选 Windows 就永远发不出去。
+    if: ${{ !cancelled() && !failure() && needs.preflight.outputs.publish == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      PUSHED_TAG: ${{ inputs.tag || github.ref_name }}
+      PUSHED_TAG: ${{ needs.preflight.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ needs.preflight.outputs.ref }}
           fetch-depth: 0
       - uses: actions/download-artifact@v4
+        if: ${{ needs.preflight.outputs.ios == 'true' }}
         with:
           name: ios-unsigned
           path: dist/ios
       - uses: actions/download-artifact@v4
+        if: ${{ needs.preflight.outputs.macos_arm64 == 'true' }}
         with:
           name: desktop-macos
           path: dist/desktop-macos
       - uses: actions/download-artifact@v4
+        if: ${{ needs.preflight.outputs.macos_intel == 'true' }}
         with:
           name: desktop-macos-intel
           path: dist/desktop-macos-intel
       - uses: actions/download-artifact@v4
+        if: ${{ needs.preflight.outputs.windows == 'true' }}
         with:
           name: desktop-windows
           path: dist/desktop-windows
       - uses: actions/download-artifact@v4
+        if: ${{ needs.preflight.outputs.android == 'true' }}
         with:
           name: android-apk
           path: dist/android
       - name: Verify APK signature and manifest
+        if: ${{ needs.preflight.outputs.android == 'true' }}
         env:
           HAS_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
         shell: bash
         run: |
           set -euo pipefail
           TOOLS=$(find "${ANDROID_HOME}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
-          "$TOOLS/apksigner" verify --verbose --print-certs dist/android/app-release.apk > apk-signature.txt
+          apk="$(ls dist/android/*.apk | head -1)"
+          echo "APK: $apk"
+          "$TOOLS/apksigner" verify --verbose --print-certs "$apk" > apk-signature.txt
           if [ "$HAS_KEYSTORE" = "true" ]; then
             grep -qi 'a0750fb0907f21febe1ea3658ac595f4578d18cf9a8627ad59adfea37037c9c4' apk-signature.txt
           fi
-          "$TOOLS/aapt" dump badging dist/android/app-release.apk > apk-manifest.txt
-      - name: Verify packages, stage unified assets, and compute checksums
+          "$TOOLS/aapt" dump badging "$apk" > apk-manifest.txt
+      - name: Verify packages, stage assets, and write release notes
         shell: bash
         run: |
-          python3 - <<'PY'
-          import hashlib, os, pathlib, plistlib, re, zipfile
-
-          pushed_tag = os.environ['PUSHED_TAG'].strip()
-          assert re.fullmatch(r'v[0-9][0-9A-Za-z._-]{0,60}', pushed_tag), f'Unexpected tag: {pushed_tag}'
-          assert not pushed_tag.endswith('-android'), 'Trigger tag must not end with -android'
-
-          badging = pathlib.Path('apk-manifest.txt').read_text()
-          m = re.search(r"package: name='app.iduanju' versionCode='(\d+)' versionName='([\d.]+)-android'", badging)
-          assert m, f'Unexpected APK package/version: {badging[:300]}'
-          android_code, android_version = m.groups()
-
-          ipa_files = list(pathlib.Path('dist/ios').glob('*.ipa'))
-          assert len(ipa_files) == 1, f'Expected one IPA, found {ipa_files}'
-          ipa = ipa_files[0]
-          with zipfile.ZipFile(ipa) as archive:
-              assert archive.testzip() is None, 'Corrupt IPA'
-              info = plistlib.loads(archive.read('Payload/STV.app/Info.plist'))
-              assert info['CFBundleIdentifier'] == 'com.local.STV'
-              assert 'iPhoneOS' in info['CFBundleSupportedPlatforms']
-              assert archive.getinfo('Payload/STV.app/STV').file_size > 0
-          ios_version, ios_build = info['CFBundleShortVersionString'], info['CFBundleVersion']
-          assert re.fullmatch(r'\d+\.\d+(?:\.\d+)?', ios_version)
-          assert re.fullmatch(r'\d+', ios_build)
-
-          suffix_match = re.match(r'^v\d+(?:\.\d+)*(?:b\d+)?-([a-zA-Z0-9][a-zA-Z0-9._-]*)$', pushed_tag)
-          suffix = suffix_match.group(1) if suffix_match else ''
-          suffix_dash = f'-{suffix}' if suffix else ''
-
-          stage = pathlib.Path('dist/release')
-          stage.mkdir(parents=True, exist_ok=True)
-
-          ipa_dest = stage / ipa.name
-          ipa.rename(ipa_dest)
-
-          apk_dest = stage / f'iDuanJu-{android_version}{suffix_dash}-android.apk'
-          pathlib.Path('dist/android/app-release.apk').rename(apk_dest)
-
-          dmg_files = []
-          for dmg_dir, expected_arch in (
-              ('dist/desktop-macos', 'arm64'),
-              ('dist/desktop-macos-intel', 'x86_64'),
-          ):
-              matches = list(pathlib.Path(dmg_dir).glob('*.dmg'))
-              assert len(matches) == 1, f'Expected one macOS DMG in {dmg_dir}, found {matches}'
-              dmg = matches[0]
-              assert f'-macos-{expected_arch}.dmg' in dmg.name, (
-                  f'Expected {expected_arch} DMG in {dmg_dir}, got {dmg.name}'
-              )
-              assert dmg.stat().st_size > 5 * 1024 * 1024, f'Unexpectedly small DMG: {dmg.stat().st_size}'
-              dmg_dest = stage / dmg.name
-              dmg.rename(dmg_dest)
-              dmg_files.append(dmg_dest)
-
-          win_zips = list(pathlib.Path('dist/desktop-windows').glob('*.zip'))
-          assert len(win_zips) == 1, f'Expected one Windows ZIP, found {win_zips}'
-          win_zip = win_zips[0]
-          with zipfile.ZipFile(win_zip) as wz:
-              assert wz.testzip() is None, 'Corrupt Windows ZIP'
-              names = wz.namelist()
-              assert any(n.endswith('iduanju_desktop.exe') for n in names), 'Missing iduanju_desktop.exe in Windows ZIP'
-              assert any(n.endswith('idj_core.dll') for n in names), 'Missing idj_core.dll in Windows ZIP'
-              for required in ('flutter_windows.dll', 'libmpv-2.dll', 'msvcp140.dll',
-                               'vcruntime140.dll', 'vcruntime140_1.dll', 'data/icudtl.dat',
-                               'data/app.so', 'data/flutter_assets/AssetManifest.bin'):
-                  assert any(n.endswith('/' + required) for n in names), f'Missing {required} in Windows ZIP'
-          win_dest = stage / win_zip.name
-          win_zip.rename(win_dest)
-
-          win_exes = list(pathlib.Path('dist/desktop-windows').glob('*-setup.exe'))
-          assert len(win_exes) == 1, f'Expected one Windows installer EXE, found {win_exes}'
-          win_exe = win_exes[0]
-          assert win_exe.stat().st_size > 5 * 1024 * 1024, f'Unexpectedly small Windows installer EXE: {win_exe.stat().st_size}'
-          with win_exe.open('rb') as f:
-              assert f.read(2) == b'MZ', 'Windows installer EXE missing MZ PE header'
-          win_exe_dest = stage / win_exe.name
-          win_exe.rename(win_exe_dest)
-
-          sums = []
-          for package in (ipa_dest, apk_dest, *dmg_files, win_exe_dest, win_dest):
-              digest = hashlib.sha256(package.read_bytes()).hexdigest()
-              sums.append(f'{digest}  {package.name}\n')
-              print(f'Verified {package.name}: SHA256 {digest}')
-          (stage / 'SHA256SUMS.txt').write_text(''.join(sums))
-
-          with open(os.environ['GITHUB_ENV'], 'a') as out:
-              out.write(f'ANDROID_VERSION={android_version}\nANDROID_CODE={android_code}\n')
-              out.write(f'IOS_VERSION={ios_version}\nIOS_BUILD={ios_build}\n')
-              out.write(f'RELEASE_TAG={pushed_tag}\n')
-          PY
-      - name: Stage and publish unified Release
+          set -euo pipefail
+          python3 scripts/release/stage_assets.py \
+            --dist dist \
+            --tag "$PUSHED_TAG" \
+            --version "${{ needs.preflight.outputs.version }}" \
+            --notes release-notes.md \
+            --badging apk-manifest.txt \
+            --github-env "$GITHUB_ENV" \
+            --build-sha "$(git rev-parse HEAD)" \
+            --run-url "https://github.com/$GH_REPO/actions/runs/${GITHUB_RUN_ID}"
+      - name: Stage and publish GitHub Release
         shell: bash
         run: |
           set -euo pipefail
           BUILD_SHA=$(git rev-parse HEAD)
-          RUN_URL="https://github.com/$GH_REPO/actions/runs/${GITHUB_RUN_ID}"
 
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             echo "Release $RELEASE_TAG already exists; refusing to overwrite." >&2
             exit 1
           fi
 
-          NOTES_SRC=""
-          if [ -f "docs/releases/${PUSHED_TAG}.md" ]; then
-            NOTES_SRC="docs/releases/${PUSHED_TAG}.md"
-          fi
-
-          TITLE="i短剧 ${IOS_VERSION} (iOS / Android / macOS / Windows · ${RELEASE_TAG})"
-          INSTALL=$(printf '%s\n%s\n%s\n%s\n%s' \
-            "- **iOS**：包内版本 ${IOS_VERSION} build ${IOS_BUILD}（IPA 未签名，最低 iOS 16，请自签或巨魔安装）。" \
-            "- **Android**：包内版本 ${ANDROID_VERSION}-android（versionCode ${ANDROID_CODE}）。使用统一分发证书签名，可直接覆盖同签名旧版。" \
-            '- **macOS (Apple Silicon)**：下载文件名含 `arm64` 的 `.dmg`，将「i短剧」拖入「应用程序」；首次启动如提示已损坏，在终端运行一次 `xattr -cr /Applications/i短剧.app`。' \
-            '- **macOS (Intel)**：下载文件名含 `x86_64` 的 `.dmg`，安装方式同上。请根据芯片选择对应安装包，两者不可混用。' \
-            '- **Windows (x64 安装版，推荐)**：下载 `*-windows-x64-setup.exe` 双击安装，支持应用内自动更新与历史版本一键回退。' \
-            '- **Windows (x64 便携版)**：下载 `.zip` 解压后直接双击 `iduanju_desktop.exe` 运行（绿色便携包，内置 Rust 核心 `idj_core.dll` 与 `libmpv`）。')
-
-          if [ -n "$NOTES_SRC" ]; then
-            cp -- "$NOTES_SRC" release-notes.md
-            printf '\n---\n%s\n\n请选择 Assets 中的对应平台安装包（IPA / APK / DMG / EXE / ZIP），不要下载 Source code。SHA-256 见附件。\n构建源码：%s\n自动构建：%s\n' "$INSTALL" "$BUILD_SHA" "$RUN_URL" >> release-notes.md
-          else
-            cat > release-notes.md <<EOF
-          $TITLE
-
-          $INSTALL
-
-          请选择 Assets 中的对应平台安装包（IPA / APK / DMG / EXE / ZIP），不要下载 Source code。SHA-256 见附件。
-          构建源码：$BUILD_SHA
-          自动构建：$RUN_URL
-          EOF
-          fi
-
-          gh release create "$RELEASE_TAG" dist/release/* --target "$BUILD_SHA" --title "$TITLE" --notes-file release-notes.md --draft
+          gh release create "$RELEASE_TAG" dist/release/* --target "$BUILD_SHA" \
+            --title "$RELEASE_TITLE" --notes-file release-notes.md --draft
           gh release view "$RELEASE_TAG" --json assets > release-assets.json
           python3 - <<'PY'
           import hashlib, json, pathlib

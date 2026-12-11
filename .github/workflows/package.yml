@@ -3,12 +3,38 @@ name: package
 # Packaging only builds and uploads artifacts. Regression tests live in the separate validation workflows.
 on:
   workflow_dispatch:
+    inputs:
+      build_ios:
+        description: '构建 iOS 未签名 IPA'
+        type: boolean
+        default: true
+      build_android:
+        description: '构建 Android APK'
+        type: boolean
+        default: true
+      build_macos_arm64:
+        description: '构建 macOS DMG（Apple Silicon / arm64）'
+        type: boolean
+        default: true
+      build_macos_intel:
+        description: '构建 macOS DMG（Intel / x86_64）'
+        type: boolean
+        default: true
+      build_windows:
+        description: '构建 Windows x64 安装包 + 便携 ZIP'
+        type: boolean
+        default: true
+      with_python:
+        description: '把裁剪后的 CPython 打进桌面包（Windows 分支已实测；macOS 首次开启前请先在本地跑一次 scripts/fetch-desktop-python.sh）'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   ios:
+    if: ${{ inputs.build_ios }}
     name: unsigned iOS package
     runs-on: macos-15
     timeout-minutes: 90
@@ -54,6 +80,7 @@ jobs:
           if-no-files-found: error
 
   apk:
+    if: ${{ inputs.build_android }}
     name: Android APK
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -96,6 +123,7 @@ jobs:
           if-no-files-found: error
 
   desktop-macos:
+    if: ${{ inputs.build_macos_arm64 }}
     name: PC macOS DMG
     runs-on: macos-15
     timeout-minutes: 60
@@ -111,6 +139,8 @@ jobs:
           cache: true
       - name: Build macOS release DMG
         shell: bash
+        env:
+          IDJ_PYTHON: ${{ inputs.with_python && '1' || '0' }}
         run: |
           set -euo pipefail
           chmod +x desktop/scripts/build_macos.sh
@@ -122,6 +152,7 @@ jobs:
           if-no-files-found: error
 
   desktop-macos-intel:
+    if: ${{ inputs.build_macos_intel }}
     name: PC macOS DMG (Intel x86_64)
     runs-on: macos-15-intel
     timeout-minutes: 60
@@ -150,6 +181,8 @@ jobs:
           (cd desktop && flutter pub get && flutter analyze && flutter test test/widget_test.dart)
       - name: Build macOS Intel release DMG
         shell: bash
+        env:
+          IDJ_PYTHON: ${{ inputs.with_python && '1' || '0' }}
         run: |
           set -euo pipefail
           chmod +x desktop/scripts/build_macos.sh
@@ -161,6 +194,7 @@ jobs:
           if-no-files-found: error
 
   desktop-windows:
+    if: ${{ inputs.build_windows }}
     name: PC Windows x64 ZIP
     runs-on: windows-latest
     timeout-minutes: 60
@@ -209,7 +243,7 @@ jobs:
           if (-not (Get-Command iscc.exe -ErrorAction SilentlyContinue) -and -not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
             choco install innosetup -y --no-progress
           }
-          .\desktop\scripts\build_windows.ps1 -OutDir "$env:RUNNER_TEMP\dist-windows"
+          .\desktop\scripts\build_windows.ps1 -OutDir "$env:RUNNER_TEMP\dist-windows" -SkipPython:${{ !inputs.with_python }}
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-windows

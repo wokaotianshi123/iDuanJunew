@@ -401,7 +401,7 @@ third_party/python-desktop/python.exe -I -c \
 
 | # | 缺口 | 说明 |
 | --- | --- | --- |
-| 1 | macOS / Linux 分支未在本机实跑 | 本机只有 Windows。`bin+lib` 布局与 `copy_runtime` 的 posix 分支按 PBS 的 `install_only` 结构写，但必须在 mac 上跑一次 `fetch-desktop-python.sh` 才能算数 |
-| 2 | 打包脚本已接线但未跑过完整打包 | `build_windows.ps1` / `build_macos.sh` 的暂存、签名、缺文件断言都写好了，本机缺 cargo / flutter / Inno Setup / macOS，只能做静态检查 |
+| 1 | macOS / Linux 分支未在本机实跑 | 本机只有 Windows。`bin+lib` 布局与 `copy_runtime` 的 posix 分支按 PBS 的 `install_only` 结构写，但必须在 mac 上跑一次 `fetch-desktop-python.sh` 才能算数。**已确认的结构差异**：PBS 的 macOS 产物里标准库是 `lib/python3.13/` 目录、**没有任何 zip**，而裁剪器在 posix 分支把标准库打成 `bin/python313.zip`——这一步能不能被 CPython 的 getpath 认到尚未证实。真跑时 `--verify` 的导入闭包会直接失败并打印路径，不会静默出一个"能起但 py 源全废"的应用；修法是在 mac 上按实测位置落盘（大概率是 `lib/python313.zip`，否则改用 `PYTHONPATH`）。 |
+| 2 | 打包脚本已接线但未跑过完整打包 | `build_windows.ps1` / `build_macos.sh` 的暂存、签名、缺文件断言都写好了，本机缺 cargo / flutter / Inno Setup / macOS，只能做静态检查。CI 的 `with_python` 因此默认关闭 |
 | 3 | 安装器签名未自动化 | §8 的签名清单需要 CI 的证书与 `signtool`/`codesign` 凭据 |
 | 4 | 未做进程级沙箱 | §11，属于后续独立议题 |
