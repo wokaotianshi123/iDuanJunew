@@ -1,0 +1,77 @@
+name: compat
+
+# 四端探测器（Dart 参考实现 / Rust / Kotlin / Swift）共用同一份 golden：
+#   docs/guoapp-compat/fixtures/detect_golden.json（45 例 × 7 字段 = 315 项）
+# 这个工作流只做「不花钱、不打包」的验证，用来在合并前发现判定逻辑漂移：
+#   1. 静态审计：四端源码里该有的分支/文案是否都还在（176 项）；
+#   2. Dart 参考实现按 fixtures 逐条回归 + 导出再吃回来（65 项）；
+#   3. Kotlin 直接与 golden 对拍（315 项）；
+#   4. Rust 侧的 golden 对拍在 desktop 各构建任务里已由 cargo test 覆盖。
+# Swift 没有 Linux 运行时，只能靠 ios 任务的编译，加上三端同源改动兜住。
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'docs/guoapp-compat/**'
+      - 'prototypes/guoapp-compat/**'
+      - 'android/core/src/**'
+      - 'desktop/rust/src/compat/**'
+      - 'STV/Compat/**'
+      - '.github/workflows/compat.yml'
+  pull_request:
+    paths:
+      - 'docs/guoapp-compat/**'
+      - 'prototypes/guoapp-compat/**'
+      - 'android/core/src/**'
+      - 'desktop/rust/src/compat/**'
+      - 'STV/Compat/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dart:
+    name: dart reference + static audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: stable
+      - name: Static audit across four ends
+        run: dart prototypes/guoapp-compat/dart/bin/compat_audit.dart
+      - name: Reference implementation regression
+        run: dart prototypes/guoapp-compat/dart/bin/compat_check.dart
+
+  rust:
+    name: rust golden parity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/rust
+      - name: cargo test
+        working-directory: desktop/rust
+        run: cargo test --locked
+
+  kotlin:
+    name: kotlin golden parity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Golden cases match dart reference
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew :core:test --tests "app.iduanju.core.compat.CompatDetectTest"

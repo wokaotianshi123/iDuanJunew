@@ -80,6 +80,17 @@ jobs:
       - name: Fetch tags
         shell: bash
         run: git fetch --tags --force --quiet --prune origin
+      # 四端探测器共用一份 golden。这里跑的是能在 Linux 上自证的两条：静态审计（176 项）
+      # 与 Dart 参考实现的回归检查（65 项）。几分钟的构建之前先证明判定逻辑没漂移。
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: stable
+      - name: Verify compat detectors
+        shell: bash
+        run: |
+          set -euo pipefail
+          dart prototypes/guoapp-compat/dart/bin/compat_audit.dart
+          dart prototypes/guoapp-compat/dart/bin/compat_check.dart
       # 版本号算术与发布脚本的自检（几秒钟）。这两个脚本一旦出错，后面所有构建的版本号都会错，
       # 所以在真正算版本之前先证明它们是对的。
       - name: Verify release tooling
