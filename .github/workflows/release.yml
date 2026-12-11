@@ -291,6 +291,12 @@ jobs:
         with:
           channel: stable
           cache: true
+      # XBPQ 源的原生执行层是 guoappxp 的 Go 侧车，桌面打包脚本会现编它。
+      # go.mod 要求 1.26+，与仓库 go 1.26.0 声明保持一致。
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache: false
       - name: Stamp version ${{ needs.preflight.outputs.version }}
         shell: bash
         run: python3 scripts/release/version.py stamp --version "${{ needs.preflight.outputs.version }}"
@@ -331,6 +337,12 @@ jobs:
         with:
           channel: stable
           cache: true
+      # XBPQ 源的原生执行层是 guoappxp 的 Go 侧车，桌面打包脚本会现编它。
+      # go.mod 要求 1.26+，与仓库 go 1.26.0 声明保持一致。
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache: false
       - name: Assert runner is Intel x86_64
         shell: bash
         run: |
@@ -419,6 +431,12 @@ jobs:
         with:
           channel: stable
           cache: true
+      # XBPQ 源的原生执行层是 guoappxp 的 Go 侧车，桌面打包脚本会现编它。
+      # go.mod 要求 1.26+，与仓库 go 1.26.0 声明保持一致。
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache: false
       - name: Stamp version ${{ needs.preflight.outputs.version }}
         shell: bash
         run: python scripts/release/version.py stamp --version "${{ needs.preflight.outputs.version }}"

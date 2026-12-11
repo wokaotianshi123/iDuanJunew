@@ -25,7 +25,11 @@
 
 - JS / 小果模块：在 rquickjs 沙箱内直接跑，已做端到端测试（home/category/detail/play）。
 - py：Rust 侧长驻 CPython 子进程跑 `idj_py_host.py`；宿主协议自检 8/8，Rust 客户端在缺运行时/缺宿主脚本时显式报 `unsupported`。
-- XBPQ：走 guoappxp Go 侧车；**侧车可执行文件尚未随包分发**，缺失时报 `E_SIDECAR_MISSING`，不会静默当作已接好。
+- XBPQ：走 guoappxp Go 侧车。侧车二进制由 `scripts/fetch-compat-sidecar.sh` 现场编译，
+  桌面打包脚本（`build_windows.ps1` / `build_macos.sh`）默认把它放进发布包的
+  `guoapp-compat/`（macOS 为 `Contents/Resources/guoapp-compat/`），CI 三个桌面 job 已装 Go 1.26。
+  只有显式 `-SkipCompatSidecar` / `IDJ_COMPAT_SIDECAR_SKIP=1` 才会出精简包，
+  此时 XBPQ 源播放报 `E_SIDECAR_MISSING`，不会静默当作已接好。
 - 统一**导出** UI 接线、iOS/Android 原生执行层仍未做（改动点见 `ADAPTER_ZH.md §2–§5`）。
 
 ## 2. 怎么自己复跑
@@ -159,7 +163,7 @@ curl -s http://127.0.0.1:18080/api/info
 
 | # | 缺口 | 影响 | 下一步 |
 | --- | --- | --- | --- |
-| 1 | ~~桌面执行层未落地~~ **已关闭** | 四类源落库后会注册 idj1 虚拟插件，JS/模块走沙箱，py 走子进程，XBPQ 走侧车 | iOS/Android 原生执行层仍未做；XBPQ 侧车二进制还未随包分发 |
+| 1 | ~~桌面执行层未落地~~ **已关闭** | 四类源落库后会注册 idj1 虚拟插件，JS/模块走沙箱，py 走子进程，XBPQ 走侧车 | 桌面侧车已随包分发（`scripts/fetch-compat-sidecar.sh` + 打包脚本 + CI Go 1.26）；iOS/Android 原生执行层仍未做 |
 | ~~2~~ | ~~侧车没有 py~~ **已关闭** | 桌面 py 源可用；没有运行时是显式 `unsupported` | 见 `PY_HOST_ZH.md`：随包裁剪 CPython（20.6 MB / 9.1 MB）、一条命令复现、8 项自检 |
 | 3 | XBPQ 引擎只有 Dart 侧没有规则执行 | 判定能过，规则跑不了 | 直接搬 wrxbpq `internal/xbpq`（Go）作侧车能力；三端再按语言移植 |
 | 4 | iDuanJu 三端的类型还没加 `kind` | 前缀分派靠字符串，易错 | S2 时先改模型（`ADAPTER_ZH.md §3.2/§4.2`） |

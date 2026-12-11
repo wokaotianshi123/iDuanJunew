@@ -123,6 +123,24 @@ else
   done
 fi
 
+# XBPQ 源的原生执行层：guoappxp Go 侧车，单文件可执行程序。
+# 没有它，XBPQ 规则/订阅导入后能落库，但播放时报 E_SIDECAR_MISSING。
+#   IDJ_COMPAT_SIDECAR_SKIP=1 desktop/scripts/build_macos.sh   # 明确出精简包
+if [[ "${IDJ_COMPAT_SIDECAR_SKIP:-0}" == "1" ]]; then
+  echo "==> IDJ_COMPAT_SIDECAR_SKIP=1：本次构建不含 XBPQ 侧车，XBPQ 源将报 E_SIDECAR_MISSING"
+  rm -rf "$APP_BUNDLE/Contents/Resources/guoapp-compat"
+else
+  echo "==> Building guoappxp compat sidecar (idj-guoa-compat)..."
+  (cd "$ROOT/.." && scripts/fetch-compat-sidecar.sh)
+  SIDECAR_SRC="$ROOT/../third_party/guoapp-compat/idj-guoa-compat"
+  [[ -f "$SIDECAR_SRC" ]] || { echo "ERROR: compat sidecar not found at $SIDECAR_SRC" >&2; exit 1; }
+  SIDECAR_DST="$APP_BUNDLE/Contents/Resources/guoapp-compat"
+  rm -rf "$SIDECAR_DST"
+  mkdir -p "$SIDECAR_DST"
+  cp "$SIDECAR_SRC" "$SIDECAR_DST/idj-guoa-compat"
+  chmod +x "$SIDECAR_DST/idj-guoa-compat"
+fi
+
 # 签名顺序：内层二进制 → 整个 bundle。开着 Hardened Runtime 就有 Library Validation，
 # bin/python3 dlopen 自己目录下的 .so 时，那些 .so 必须是同一个 Team ID 签的，
 # 所以每个 .so/.dylib 都要单独签，不能只靠最后的 --deep（Apple 也明确不建议 --deep）。
@@ -137,6 +155,12 @@ if [[ -d "$APP_BUNDLE/Contents/Resources/python" ]]; then
     codesign --force --sign "$SIGN_IDENTITY" "$APP_BUNDLE/Contents/Resources/python/bin/python3"
 fi
 codesign --force --sign "$SIGN_IDENTITY" "$APP_BUNDLE/Contents/Frameworks/libidj_core.dylib" || true
+# 侧车是子进程，Hardened Runtime 下同样要签，否则 spawn 直接被拦。
+if [[ -f "$APP_BUNDLE/Contents/Resources/guoapp-compat/idj-guoa-compat" ]]; then
+  codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" \
+    "$APP_BUNDLE/Contents/Resources/guoapp-compat/idj-guoa-compat" 2>/dev/null ||
+    codesign --force --sign "$SIGN_IDENTITY" "$APP_BUNDLE/Contents/Resources/guoapp-compat/idj-guoa-compat"
+fi
 codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE" || true
 echo "==> Built macOS bundle cleanly: $APP_BUNDLE"
 

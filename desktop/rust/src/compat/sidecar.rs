@@ -16,6 +16,8 @@ static SIDECAR: OnceLock<Mutex<Option<SidecarClient>>> = OnceLock::new();
 static SOURCES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
 /// 找侧车可执行文件。发布包约定放在 `<exe目录>/guoapp-compat/`；
+/// macOS 的 .app 里 exe 在 `Contents/MacOS`，打包脚本把侧车放在
+/// `Contents/Resources/guoapp-compat/`，所以额外回退一层。
 /// 开发时可用 `IDJ_COMPAT_SIDECAR` 指向本地编译产物。
 pub fn resolve_sidecar(exe_dir: &Path) -> Option<PathBuf> {
     if let Ok(raw) = std::env::var("IDJ_COMPAT_SIDECAR") {
@@ -27,6 +29,7 @@ pub fn resolve_sidecar(exe_dir: &Path) -> Option<PathBuf> {
     let candidates = [
         exe_dir.join("guoapp-compat/idj-guoa-compat.exe"),
         exe_dir.join("guoapp-compat/idj-guoa-compat"),
+        exe_dir.join("../Resources/guoapp-compat/idj-guoa-compat"),
         exe_dir.join("idj-guoa-compat.exe"),
         exe_dir.join("idj-guoa-compat"),
     ];
@@ -87,9 +90,13 @@ pub fn ensure_source(
         "rule": rule,
         "kind": "maccms"
     }))?;
+    // 侧车把结果包在 data 里（`{"ok":true,"data":{"id":...}}`），旧版顶层也认，
+    // 两种都试一遍，避免侧车版本差异导致 XBPQ 源注册失败。
     let id = reply
-        .get("id")
+        .get("data")
+        .and_then(|v| v.get("id"))
         .and_then(|v| v.as_str())
+        .or_else(|| reply.get("id").and_then(|v| v.as_str()))
         .map(str::to_string)
         .ok_or_else(|| {
             (
@@ -104,6 +111,10 @@ pub fn ensure_source(
 }
 
 /// 直接调侧车动作（categories / catalog / detail / resolve…）。
+///
+/// 侧车统一用 `{"ok":true,"data":{...}}` 信封，这里把 `data` 解开再返回，
+/// 让虚拟插件脚本直接看到 `items` / `hasMore` / `streams` 这类字段，
+/// 不用每个方言各写一遍信封兼容。没有 `data` 时原样返回。
 pub fn call_action(
     rt: tokio::runtime::Handle,
     exe_dir: &Path,
@@ -114,7 +125,11 @@ pub fn call_action(
     let client = sidecar
         .as_mut()
         .ok_or_else(|| ("E_SIDECAR".into(), "侧车未启动".into()))?;
-    client.request(payload)
+    let reply = client.request(payload)?;
+    Ok(match reply.get("data") {
+        Some(inner) if !inner.is_null() => inner.clone(),
+        _ => reply,
+    })
 }
 
 fn with_sidecar<'a>(

@@ -34,6 +34,11 @@ xcuserdata/
 /third_party/python-desktop-src.tmp.*
 /third_party/python-desktop/
 
+# guoappxp Go 侧车（XBPQ 源的原生执行层）：源码由
+# scripts/fetch-compat-sidecar.sh 克隆，二进制由它编译产出，两者都可复现。
+/third_party/guoappxp-src/
+/third_party/guoapp-compat/
+
 # Local scratch plugin output directory and unpacked plugin sources
 /local-plugins/
 /PluginsSrc/

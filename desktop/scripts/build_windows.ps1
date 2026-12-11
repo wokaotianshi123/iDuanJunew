@@ -2,7 +2,8 @@
   [string]$OutDir = "",
   [string]$VersionLabel = "",
   [switch]$SkipInstaller,
-  [switch]$SkipPython
+  [switch]$SkipPython,
+  [switch]$SkipCompatSidecar
 )
 
 $ErrorActionPreference = "Stop"
@@ -22,7 +23,7 @@ if ([string]::IsNullOrWhiteSpace($VersionLabel)) {
 }
 $VersionLabel = $VersionLabel.TrimStart('v')
 
-Write-Host "==> [1/6] Building Rust idj_core.dll (release)..."
+Write-Host "==> [1/7] Building Rust idj_core.dll (release)..."
 Push-Location (Join-Path $Root "rust")
 try {
   cargo test --locked
@@ -38,7 +39,7 @@ if (-not (Test-Path $DllSrc)) {
   throw "Expected Rust library not found at $DllSrc"
 }
 
-Write-Host "==> [2/6] Building Flutter Windows x64 release app..."
+Write-Host "==> [2/7] Building Flutter Windows x64 release app..."
 Push-Location $Root
 try {
   flutter pub get
@@ -67,7 +68,7 @@ if (-not (Test-Path $ExePath)) {
   throw "Expected executable not found at $ExePath"
 }
 
-Write-Host "==> [3/6] Staging idj_core.dll alongside iduanju_desktop.exe..."
+Write-Host "==> [3/7] Staging idj_core.dll alongside iduanju_desktop.exe..."
 Copy-Item -Path $DllSrc -Destination (Join-Path $ReleaseDir "idj_core.dll") -Force
 
 # py 沙箱的宿主运行时（python.exe + idj_py_host.py + 裁剪过的标准库）。
@@ -75,10 +76,10 @@ Copy-Item -Path $DllSrc -Destination (Join-Path $ReleaseDir "idj_core.dll") -For
 # （-SkipPython），而不是因为下载失败就悄悄少一半功能。
 $PythonDir = Join-Path $ReleaseDir "python"
 if ($SkipPython) {
-  Write-Warning "==> [4/6] -SkipPython：本次构建不含 Python 运行时，py 源将报 unsupported"
+  Write-Warning "==> [4/7] -SkipPython：本次构建不含 Python 运行时，py 源将报 unsupported"
   if (Test-Path $PythonDir) { Remove-Item $PythonDir -Recurse -Force }
 } else {
-  Write-Host "==> [4/6] Staging Python runtime (python.exe + idj_py_host.py)..."
+  Write-Host "==> [4/7] Staging Python runtime (python.exe + idj_py_host.py)..."
   $BashCmd = Get-Command bash -ErrorAction SilentlyContinue
   if (-not $BashCmd) {
     throw "bash not found. Install Git for Windows (which provides bash) so scripts/fetch-desktop-python.sh can run, or pass -SkipPython to build without py support."
@@ -94,6 +95,34 @@ if ($SkipPython) {
   }
   if (Test-Path $PythonDir) { Remove-Item $PythonDir -Recurse -Force }
   Copy-Item -Path $PythonSrc -Destination $PythonDir -Recurse -Force
+}
+
+# XBPQ 源的原生执行层：guoappxp Go 侧车，单文件可执行程序。
+# 没有它，XBPQ 规则/订阅导入后能落库，但播放时报 E_SIDECAR_MISSING。
+# 与 python 一样，缺省必须带上；确实要出精简包时用 -SkipCompatSidecar 明确选择。
+$CompatDir = Join-Path $ReleaseDir "guoapp-compat"
+if ($SkipCompatSidecar) {
+  Write-Warning "==> [5/7] -SkipCompatSidecar：本次构建不含 XBPQ 侧车，XBPQ 源将报 E_SIDECAR_MISSING"
+  if (Test-Path $CompatDir) { Remove-Item $CompatDir -Recurse -Force }
+} else {
+  Write-Host "==> [5/7] Building guoappxp compat sidecar (idj-guoa-compat.exe)..."
+  $BashCmd2 = Get-Command bash -ErrorAction SilentlyContinue
+  if (-not $BashCmd2) {
+    throw "bash not found. Install Git for Windows (which provides bash) so scripts/fetch-compat-sidecar.sh can run, or pass -SkipCompatSidecar to build without XBPQ support."
+  }
+  $RepoRoot2 = (Resolve-Path (Join-Path $Root "..")).Path
+  $env:IDJ_COMPAT_OUT = Join-Path $RepoRoot2 "third_party\guoapp-compat"
+  & $BashCmd2.Source (Join-Path $RepoRoot2 "scripts/fetch-compat-sidecar.sh")
+  if ($LASTEXITCODE -ne 0) {
+    throw "scripts/fetch-compat-sidecar.sh failed with exit code $LASTEXITCODE; pass -SkipCompatSidecar to build without XBPQ support"
+  }
+  $SidecarSrc = Join-Path $env:IDJ_COMPAT_OUT "idj-guoa-compat.exe"
+  if (-not (Test-Path -LiteralPath $SidecarSrc -PathType Leaf)) {
+    throw "Expected compat sidecar not found at $SidecarSrc"
+  }
+  if (Test-Path $CompatDir) { Remove-Item $CompatDir -Recurse -Force }
+  New-Item -ItemType Directory -Force -Path $CompatDir | Out-Null
+  Copy-Item -Path $SidecarSrc -Destination (Join-Path $CompatDir "idj-guoa-compat.exe") -Force
 }
 
 # A successful build on a developer/CI machine can hide missing runtime files.
@@ -132,6 +161,18 @@ if (-not $SkipPython) {
   }
 }
 
+# 侧车少一个文件的表现是「XBPQ 源全部报 E_SIDECAR_MISSING」，同样要在归档前卡住。
+if (-not $SkipCompatSidecar) {
+  $RequiredSidecarFiles = @(
+    "guoapp-compat\idj-guoa-compat.exe"
+  )
+  foreach ($RequiredFile in $RequiredSidecarFiles) {
+    if (-not (Test-Path -LiteralPath (Join-Path $ReleaseDir $RequiredFile) -PathType Leaf)) {
+      throw "Bundled compat sidecar is incomplete, missing: $RequiredFile"
+    }
+  }
+}
+
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $ZipName = "iDuanJu-$VersionLabel-windows-x64.zip"
 $ZipPath = Join-Path $OutDir $ZipName
@@ -139,7 +180,7 @@ if (Test-Path $ZipPath) {
   Remove-Item $ZipPath -Force
 }
 
-Write-Host "==> [5/6] Packaging portable ZIP: $ZipPath ..."
+Write-Host "==> [6/7] Packaging portable ZIP: $ZipPath ..."
 $StageRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("idj_win_stage_" + [System.Guid]::NewGuid().ToString("N"))
 $AppFolder = Join-Path $StageRoot "iDuanJu-$VersionLabel-windows-x64"
 New-Item -ItemType Directory -Force -Path $AppFolder | Out-Null
@@ -157,7 +198,7 @@ Set-Content -Path "$ZipPath.sha256" -Value "$Hash  $ZipName" -Encoding Ascii
 Write-Host "==> Created Windows portable package: $ZipPath (SHA256: $Hash)"
 
 if (-not $SkipInstaller) {
-  Write-Host "==> [6/6] Building Windows installer EXE (Inno Setup)..."
+  Write-Host "==> [7/7] Building Windows installer EXE (Inno Setup)..."
   $IsccCmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
   $IsccPath = if ($IsccCmd) { $IsccCmd.Source } else { "" }
   if (-not $IsccPath) {
