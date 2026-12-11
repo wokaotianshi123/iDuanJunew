@@ -239,11 +239,15 @@ jobs:
           cache: true
       - name: Build Windows release installer EXE and portable ZIP
         shell: pwsh
+        env:
+          WITH_PYTHON: ${{ inputs.with_python }}
         run: |
           if (-not (Get-Command iscc.exe -ErrorAction SilentlyContinue) -and -not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
             choco install innosetup -y --no-progress
           }
-          .\desktop\scripts\build_windows.ps1 -OutDir "$env:RUNNER_TEMP\dist-windows" -SkipPython:${{ !inputs.with_python }}
+          $skipPython = $env:WITH_PYTHON -ne 'true'
+          Write-Host "with_python=$env:WITH_PYTHON → -SkipPython:$skipPython"
+          .\desktop\scripts\build_windows.ps1 -OutDir "$env:RUNNER_TEMP\dist-windows" -SkipPython:$skipPython
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-windows
