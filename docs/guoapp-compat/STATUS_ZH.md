@@ -42,6 +42,9 @@ dart prototypes/guoapp-compat/dart/bin/compat_check.dart docs/guoapp-compat/fixt
 dart prototypes/guoapp-compat/dart/bin/compat_golden.dart
 dart prototypes/guoapp-compat/dart/bin/compat_audit.dart
 #    各端测试框架跑同一份 detect_golden.json（Rust/Kotlin/Swift 见 ADAPTER_ZH §6）
+#    Rust:   cd desktop/rust && cargo test
+#    Kotlin: cd android && ./gradlew :core:test --tests "app.iduanju.core.compat.CompatDetectTest"
+#    无 Gradle 时也可以只用 kotlinc 编译探测器源码直接跑对拍（本机就是这么验的）
 
 # 5) py 宿主：本机解释器跑一遍协议自检
 python scripts/py-host-selftest.py
@@ -102,13 +105,17 @@ curl -s http://127.0.0.1:18080/api/info
 
 ### 3.3 四端探测器对拍（Dart / Rust / Kotlin / Swift）
 
-本机没有 cargo / JDK / Xcode，所以**不靠"编译通过"来证明一致**，而是把判定逻辑压缩成可跨语言比对的三个维度：
+最初本机没有 cargo / JDK / Xcode，所以先把判定逻辑压缩成可跨语言比对的三个维度；后来本机补上了 Rust 与 JDK 工具链（Swift 仍无），现在 Dart / Rust / Kotlin 三端都是**真跑**出来的 315 项，Swift 只能是编译级 + 静态审计。
 
 | 手段 | 内容 | 结果 |
 | --- | --- | --- |
 | golden 语料 | `compat_golden.dart` 生成 `fixtures/detect_golden.json`：45 例 × 7 字段（carrier/kind/name/ids/entries/score/reason），其中 25 例读磁盘上的真实 fixture、20 例是内联文本（带 `fileName`，用于没有落盘文件的场景） | 45 条落盘 |
 | 各端断言 | Rust `golden_cases_match_dart_reference`（`desktop/rust/src/compat/detect.rs`）、Kotlin `CompatDetectTest`（`android/core/src/test/...`）、Swift `CompatDetectTests`（`STVTests/`）都读**同一份** JSON，逐条比 7 个字段 | 测试已就位 |
 | 静态审计 | `compat_audit.dart` 从四端源码里抽三样东西比对：每个前缀下的规则锚点顺序（`@T..@P`）、六张 `@set begin/end` 判定表的行集合、理由文案的分段 | **176 项，0 不一致** |
+| 本机实跑 | Rust：`cargo test`（`rustc 1.100.1`）；Kotlin：JDK 21.0.2 + kotlinc 2.1.0 直接编译探测器源码跑 `main()`；Dart：`compat_check.dart` | **Dart 65 项 / Rust 315 项 / Kotlin 315 项，全绿** |
+| CI 兜底 | `release.yml` 的 preflight 跑静态审计 + Dart 回归；新增 `compat.yml` 在 push/PR 跑 dart 两条 + `cargo test` + `:core:test --tests CompatDetectTest` | 已接入 |
+
+这轮实跑抓到的**语义漂移**（三端都有，已修）：module-bundle 分支按成员逐条统计子目录，同一个目录的 `manifest.json` 与 `main.js` 各走一次，把 2 个目录数成 4 个模块。Dart 参考实现是 2，golden 里 `module-bundle-folder` 正好是这个形态，三端改动统一成「先去重子目录再判定」。同一轮还修掉 `zip.rs` 中央目录偏移量被存成 `usize` 的问题（字段本来是 `u32`，32 位平台上 `as usize` 会静默截断，CI 上是 13 个类型错误）。
 
 审计能抓到的**真实问题**（都已修）：
 
@@ -154,7 +161,7 @@ curl -s http://127.0.0.1:18080/api/info
 | 3 | XBPQ 引擎只有 Dart 侧没有规则执行 | 判定能过，规则跑不了 | 直接搬 wrxbpq `internal/xbpq`（Go）作侧车能力；三端再按语言移植 |
 | 4 | iDuanJu 三端的类型还没加 `kind` | 前缀分派靠字符串，易错 | S2 时先改模型（`ADAPTER_ZH.md §3.2/§4.2`） |
 | 5 | 模块 host 只有 P0 组清单，没有实现 | 商店模块大约 8 成可跑，剩余 2 成依赖 P1 | 按 `HOST_API_ZH.md §9` 两周节奏推进 |
-| 6 | 四端探测器的编译验证未做 | 本机无 cargo / JDK / Xcode，只能做 golden + 静态审计 | 到有工具链的机器上跑三个测试，或接 CI |
+| ~~6~~ | ~~四端探测器的编译验证未做~~ **已关闭（Swift 除外）** | Rust / Kotlin 已本机实跑 315 项，CI 也接上了；Swift 仍只有 `STVTests` 里那份测试和 ios 任务的编译 | Swift 侧找台 Mac 跑一次 `xcodebuild test` 即可彻底闭合 |
 | 7 | 打包脚本未跑过完整打包 | `build_windows.ps1` / `build_macos.sh` 的 python 暂存、签名、断言已写，没跑过端到端 | 在装有 cargo / Flutter / Inno Setup 的机器上跑一次 |
 
 
