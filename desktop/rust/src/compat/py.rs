@@ -16,6 +16,24 @@ use std::time::Duration;
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 const LOG_LIMIT: usize = 500;
 
+/// Windows 上让子进程不弹控制台窗口。
+///
+/// Flutter 桌面端是 GUI 子系统（`windows_subsystem = "windows"`），它 spawn 一个
+/// 控制台程序（python.exe / 侧车 .exe）时，Windows 默认会给子进程分配一个新的
+/// 控制台窗口——用户看到的就是「黑框闪一下」。`CREATE_NO_WINDOW` 让子进程
+/// 不接管也没有新控制台，stdin/stdout 管道照常工作。
+///
+/// 其它平台是空操作。
+#[cfg(windows)]
+pub fn hide_console_window(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+pub fn hide_console_window(_cmd: &mut Command) {}
+
 /// 解析 python 可执行文件。`IDJ_PYTHON=0` 是"故意不带运行时"的唯一合法开关。
 pub fn resolve_python(exe_dir: &Path) -> Option<PathBuf> {
     if let Ok(raw) = std::env::var("IDJ_PYTHON") {
@@ -70,7 +88,16 @@ pub fn resolve_host_script(exe_dir: &Path) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-/// `base.spider` 等 TVBox py 脚本库目录。
+/// `base.spider` 等 TVBox py 脚本库目录（含 `ios_site/` 那套 requests/lxml/Crypto shim）。
+///
+/// 查找顺序：
+/// 1. `IDJ_TVBOX_PY` 环境变量（开发/排障用）
+/// 2. `<exe目录>/tvbox-py`（发布包约定；打包脚本把 `shared/tvbox/py` 同步到这里）
+/// 3. `<exe目录>/../Resources/tvbox-py`（macOS .app 的 Resources）
+/// 4. `CARGO_MANIFEST_DIR/../../shared/tvbox/py`（仅 `cargo test`/`cargo run` 时有意义）
+///
+/// 第 4 条以前是唯一路径，导致发布包里恒为 None：`requests`/`Crypto` 都 import
+/// 不到，py 源一跑就 `ModuleNotFoundError`。
 pub fn resolve_tvbox_py(exe_dir: &Path) -> Option<PathBuf> {
     if let Ok(raw) = std::env::var("IDJ_TVBOX_PY") {
         let p = PathBuf::from(raw.trim());
@@ -78,14 +105,17 @@ pub fn resolve_tvbox_py(exe_dir: &Path) -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shared/tvbox/py");
-    if p.is_dir() {
-        // 仓库搬到别处时这个相对路径失效，返回 None 而不是一个假路径。
-        if let Ok(canon) = p.canonicalize() {
-            return Some(canon);
+    let candidates = [
+        exe_dir.join("tvbox-py"),
+        exe_dir.join("../Resources/tvbox-py"),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shared/tvbox/py"),
+    ];
+    for p in candidates {
+        if p.is_dir() {
+            // 能规范化就规范化；失败时仍返回，避免 Windows 上长路径/权限问题误伤。
+            return Some(p.canonicalize().unwrap_or(p));
         }
     }
-    let _ = exe_dir;
     None
 }
 
@@ -97,9 +127,28 @@ pub struct PyHostClient {
     lines: Receiver<String>,
     next_id: i64,
     logs: VecDeque<String>,
+    /// `_idj_host.call` 的执行器。由 `HostBridgeState` 注入，让 py 源发出的
+    /// 请求真正走宿主自己的 HTTP 栈（带域名白名单、cookie jar、代理与超时策略）。
+    ///
+    /// 早先这里是死代码，一律回 `宿主未注册 http`：py 源在桌面上只能拿到
+    /// 纯本地算出来的分类，任何需要联网的列表/详情/播放全部失败。
+    host_exec: Option<HostExec>,
 }
 
+/// `name` + `args_json` → `{"v": ...}` 或 `{"e": "..."}`。
+pub type HostExec = std::sync::Arc<dyn Fn(&str, &str) -> Value + Send + Sync>;
+
 impl PyHostClient {
+    /// 注入宿主回调执行器（在 `start` 之后、首次 `call` 之前设一次即可）。
+    pub fn set_host_exec(&mut self, exec: HostExec) {
+        self.host_exec = Some(exec);
+    }
+
+    /// 还没注入执行器时需要补一次。
+    pub fn needs_host_exec(&self) -> bool {
+        self.host_exec.is_none()
+    }
+
     /// 启动并做一次 `status` 握手。失败时杀掉子进程，不留僵尸。
     pub fn start(python: &Path, host_script: &Path, tvbox_py: Option<&Path>) -> Result<Self, (String, String)> {
         let mut cmd = Command::new(python);
@@ -112,6 +161,9 @@ impl PyHostClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // Windows：不弹黑色 cmd 窗口。Gui 子系统进程 spawn 控制台程序时，
+        // 系统默认会新建一个控制台窗口，表现为「闪一下黑框」。
+        hide_console_window(&mut cmd);
         if let Some(dir) = tvbox_py {
             cmd.env("IDJ_TVBOX_PY", dir);
         }
@@ -141,7 +193,12 @@ impl PyHostClient {
         if let Some(stderr) = child.stderr.take() {
             std::thread::spawn(move || {
                 for line in BufReader::new(stderr).lines() {
-                    let _ = line;
+                    // 诊断开关：IDJ_PY_DEBUG=1 时把 py 侧 stderr 转发出来。
+                    if std::env::var("IDJ_PY_DEBUG").as_deref() == Ok("1") {
+                        if let Ok(line) = line {
+                            eprintln!("[py] {}", line);
+                        }
+                    }
                 }
             });
         }
@@ -151,6 +208,7 @@ impl PyHostClient {
             lines,
             next_id: 1,
             logs: VecDeque::with_capacity(LOG_LIMIT),
+            host_exec: None,
         };
         let status = client.raw_call("status", json!({}))?;
         if status.get("ok") != Some(&json!(true)) {
@@ -237,15 +295,38 @@ impl PyHostClient {
                     continue;
                 }
             };
-            // 脚本通过 _idj_host.call 反向调用宿主。当前裁剪运行时以直连
-            // urllib 为主，这里给出明确错误而不是静默吞掉，便于诊断。
+            // 脚本通过 _idj_host.call 反向调用宿主（http / inflate）。
+            // 执行器由 HostBridgeState 注入，走宿主自己的 HTTP 栈，
+            // 这样域名白名单、cookie、代理和超时策略全都跟 idj1 插件一致。
             if let Some(host_id) = value.get("host") {
                 let name = value.get("call").and_then(|v| v.as_str()).unwrap_or("");
-                let reply = json!({
-                    "hostResult": host_id,
-                    "ok": false,
-                    "error": format!("宿主未注册 {}（请让脚本走 urllib/requests 直连）", name)
-                });
+                let args = value.get("args").and_then(|v| v.as_str()).unwrap_or("{}");
+                let reply = match self.host_exec.clone() {
+                    Some(exec) => {
+                        let result = exec(name, args);
+                        let mut out = serde_json::Map::new();
+                        out.insert("hostResult".into(), host_id.clone());
+                        match result.get("e") {
+                            Some(err) => {
+                                out.insert("ok".into(), json!(false));
+                                out.insert("error".into(), err.clone());
+                            }
+                            None => {
+                                out.insert("ok".into(), json!(true));
+                                out.insert(
+                                    "data".into(),
+                                    result.get("v").cloned().unwrap_or(Value::Null),
+                                );
+                            }
+                        }
+                        Value::Object(out)
+                    }
+                    None => json!({
+                        "hostResult": host_id,
+                        "ok": false,
+                        "error": format!("宿主未注册 {}（PyHostClient 未注入 host_exec）", name)
+                    }),
+                };
                 if self
                     .stdin
                     .write_all(reply.to_string().as_bytes())

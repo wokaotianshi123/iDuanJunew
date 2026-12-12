@@ -133,19 +133,66 @@ async function __call(name, args) {
   }
   return await __spider[name].apply(__spider, args);
 }
+// TVBox / CatPaw 方言的 home() 回包是 `{ class:[分类], filters:{tid:[筛选]}, list:[首页剧集] }`。
+// 分类在 **class**，不是 list —— 早期适配器只读 list，把首页剧集当分类，
+// 全被 `filter(id && name)` 滤掉，UI 上就是「源没有分类」。
+function __catClassRows(v) {
+  if (!v) return [];
+  if (Array.isArray(v.class)) return v.class;
+  if (Array.isArray(v.classes)) return v.classes;
+  if (Array.isArray(v.types)) return v.types;
+  if (Array.isArray(v.categories)) return v.categories;
+  if (Array.isArray(v)) {
+    // 纯数组：元素带 type_id/type_name 才当分类，带 vod_id 的当剧集
+    return v.filter((x) => x && typeof x === 'object' && !('vod_id' in x) && !('vodId' in x));
+  }
+  return [];
+}
+// home() 里自带的首页剧集
+function __homeItems(v) {
+  if (!v) return [];
+  if (Array.isArray(v.list)) return v.list;
+  if (Array.isArray(v.videos)) return v.videos;
+  if (Array.isArray(v.items)) return v.items;
+  if (Array.isArray(v)) return v.filter((x) => x && typeof x === 'object' && ('vod_id' in x || 'vodId' in x));
+  return [];
+}
+// 筛选条件（class 里每个分类对应的 filters）缓存，category() 时合并进 extend。
+const __filtersByCat = {};
+function __rememberFilters(raw) {
+  const f = raw && raw.filters;
+  if (!f || typeof f !== 'object') return;
+  for (const k of Object.keys(f)) __filtersByCat[k] = f[k];
+}
+function __extendFor(tid, extend) {
+  const out = Object.assign({}, extend && typeof extend === 'object' ? extend : {});
+  const spec = __filtersByCat[tid];
+  if (Array.isArray(spec)) {
+    for (const group of spec) {
+      if (!group || !group.key) continue;
+      if (out[group.key] !== undefined) continue;
+      const vals = Array.isArray(group.value) ? group.value : [];
+      const first = vals.find((x) => x && (x.v === '' || x.v === undefined)) || vals[0];
+      if (first && first.v !== undefined && first.v !== '') out[group.key] = String(first.v);
+    }
+  }
+  return out;
+}
 const __idj_export = {
   home: async function () {
     const raw = await __call('home', [{}, '']);
-    const cats = __catRows(raw).map((x) => ({
+    __rememberFilters(raw);
+    const cats = __catClassRows(raw).map((x) => ({
       id: __catId(x),
       name: __catName(x),
       isHome: true
     })).filter((c) => c.id && c.name);
-    return { categories: cats, items: [] };
+    return { categories: cats, items: __mapItems(__homeItems(raw)) };
   },
   category: async function (args) {
     const a = args || {};
-    const raw = await __call('category', [String(a.id || ''), a.page || 1, {}, '']);
+    const tid = String(a.id || '');
+    const raw = await __call('category', [tid, a.page || 1, {}, __extendFor(tid, {})]);
     const rows = raw && raw.list ? raw.list : __catRows(raw);
     return {
       items: __mapItems(rows),
@@ -182,8 +229,22 @@ const __idj_export = {
         return { streams: [{ url: parsed.url || ep, headers: parsed.headers || {} }] };
       }
     }
-    const url = raw ? String(raw.url || raw.playUrl || ep) : ep;
-    return { streams: [{ url: url, headers: raw && raw.header ? __makeHeaders(raw.header) : {} }] };
+    // 源自己报了错（NO_VARIANTS / NO_STREAM / MISSING_EPISODE …）就直接透出，
+    // 别把 episodeId 当播放地址回退 —— 那串 `第N集$sid:vid` 不是 URL，
+    // 宿主会当成非法地址滤掉，UI 上表现为「点了播放没反应」。
+    if (raw && raw.error) throw host.error('E_NO_STREAM', '取流失败：' + String(raw.error));
+    const url = raw ? String(raw.url || raw.playUrl || '') : '';
+    if (!url) throw host.error('E_NO_STREAM', '该集没有可播放地址');
+    // TVBox 方言里审计字段名是 decryptionKey / danmakuId；
+    // 丢了 key 加密 m3u8 就解不开（红果一类全靠它），所以必须映射到 key。
+    const stream = {
+      url: url,
+      headers: raw && raw.header ? __makeHeaders(raw.header) : {}
+    };
+    const key = raw && (raw.decryptionKey || raw.key || raw.cencKey || raw.hlsKey);
+    if (key) stream.key = String(key);
+    if (raw && raw.danmakuId) stream.danmakuId = String(raw.danmakuId);
+    return { streams: [stream] };
   }
 };
 "#;
@@ -278,6 +339,29 @@ function __rows(v) {
   if (Array.isArray(v.results)) return v.results;
   return [];
 }
+// TVBox / py 方言的 homeContent 回包是 `{class:[分类], filters:{...}, list:[首页剧集]}`。
+// 分类取 class，剧集取 list —— 不能共用一个「先 list 后 class」的函数，
+// 否则首页有推荐位的源会把剧集当分类，分类全被滤空（UI 上就是「没有分类」）。
+function __classRows(v) {
+  if (!v) return [];
+  if (Array.isArray(v.class)) return v.class;
+  if (Array.isArray(v.classes)) return v.classes;
+  if (Array.isArray(v.types)) return v.types;
+  if (Array.isArray(v.categories)) return v.categories;
+  if (Array.isArray(v)) {
+    return v.filter((x) => x && typeof x === 'object' && !('vod_id' in x) && !('vodId' in x));
+  }
+  return [];
+}
+function __listRows(v) {
+  if (!v) return [];
+  if (Array.isArray(v.list)) return v.list;
+  if (Array.isArray(v.videos)) return v.videos;
+  if (Array.isArray(v.items)) return v.items;
+  if (Array.isArray(v)) return v;
+  if (Array.isArray(v.data)) return v.data;
+  return [];
+}
 function __playFrom(raw) { return __text(raw).split('#')[0].trim(); }
 function __episodes(raw) {
   const out = [];
@@ -292,11 +376,24 @@ function __episodes(raw) {
   return out;
 }
 function __linesFrom(raw) {
-  const from = __playFrom(__cell(raw, ['vod_play_from', 'play_from', 'playFrom']));
-  const eps = __episodes(__cell(raw, ['vod_play_url', 'play_url', 'playUrl']));
+  // TVBox 的 vod_play_from 用 `$$$` 分线路（如 `原画$$$蓝光$$$超清`），
+  // vod_play_url 对应地用 `$$$` 分组。这里的 name 是**线路键**，
+  // 播放时必须原样回传给 playerContent(flag, id)，所以不能只取第一段。
+  const fromRaw = __cell(raw, ['vod_play_from', 'play_from', 'playFrom']);
+  const fromParts = fromRaw ? fromRaw.split('$$$').map((s) => s.trim()).filter(Boolean) : [];
+  const urlRaw = __cell(raw, ['vod_play_url', 'play_url', 'playUrl']);
+  const groups = urlRaw ? urlRaw.split('$$$') : [];
+  const lines = [];
+  for (let i = 0; i < groups.length; i++) {
+    const eps = __episodes(groups[i]);
+    if (!eps.length) continue;
+    lines.push({ name: fromParts[i] || (fromParts.length ? fromParts[0] : '默认线路'), episodes: eps });
+  }
+  if (lines.length) return lines;
+  const eps = __episodes(urlRaw);
+  if (eps.length) return [{ name: fromParts[0] || '默认线路', episodes: eps }];
   const direct = __cell(raw, ['videoUrl', 'url', 'playUrl']);
-  if (eps.length) return [{ name: from || '默认线路', episodes: eps }];
-  if (direct) return [{ name: from || '默认线路', episodes: [{ id: direct, name: '正片' }] }];
+  if (direct) return [{ name: fromParts[0] || '默认线路', episodes: [{ id: direct, name: '正片' }] }];
   return [];
 }
 function __mapVod(raw) {
@@ -311,9 +408,28 @@ function __mapVod(raw) {
     lines: lines
   };
 }
+// 播放地址是否像真流。源在取流失败时不会抛异常，而是回一个「软失败」对象：
+// py 方言回 `{parse:1, url: SITE+'/', msg:'红果取流失败：…'}`，
+// js 方言回 `{error:'NO_STREAM'}`。这类回包里的 url 是站点首页，
+// 交给播放器只会拉到一段 HTML（UI 上就是「点了播放一直转圈/没反应」）。
+// 所以带 msg/error 且地址不像流时，必须把源端原因抛出来。
+function __looksPlayable(u) {
+  const s = __text(u).toLowerCase();
+  if (!s) return false;
+  if (s.indexOf('.m3u8') >= 0 || s.indexOf('.mp4') >= 0 || s.indexOf('.m4v') >= 0) return true;
+  if (s.indexOf('.flv') >= 0 || s.indexOf('.mkv') >= 0 || s.indexOf('.ts') >= 0) return true;
+  if (s.indexOf('.m4a') >= 0 || s.indexOf('.mp3') >= 0 || s.indexOf('.mpd') >= 0) return true;
+  if (s.indexOf('mime_type=video') >= 0 || s.indexOf('format=mp4') >= 0) return true;
+  // 形如 `https://cdn/x/play?id=xxx` 的直链没有扩展名，靠 query 判不出来，放行。
+  return false;
+}
 function __streams(raw, fallback) {
   const s = raw && typeof raw === 'object' ? raw : {};
   const url = __text(s.url || s.playUrl || s.streamUrl || fallback);
+  const reason = __text(s.msg || s.error || s.message || s.errMsg);
+  if (!url || (reason && !__looksPlayable(url))) {
+    if (reason) throw host.error('E_NO_STREAM', reason);
+  }
   const headers = {};
   if (s.headers && typeof s.headers === 'object') {
     for (const k of Object.keys(s.headers)) headers[k] = __text(s.headers[k]);
@@ -442,36 +558,54 @@ async function __py(action, extra) {
 const __idj_export = {
   home: async function () {
     const raw = await __py('categories', {});
-    const cats = __rows(raw).map((x) => ({
+    // py 方言的 homeContent 也是 {class, filters, list}：分类取 class，剧集取 list。
+    const cats = __classRows(raw).map((x) => ({
       id: __cell(x, ['type_id', 'id', 'cateId', 'tid']),
       name: __cell(x, ['type_name', 'name', 'title', 'cateName']),
       isHome: true
     })).filter((c) => c.id && c.name);
-    return { categories: cats, items: [] };
+    return { categories: cats, items: __listRows(raw).map(__mapVod) };
   },
   category: async function (args) {
     const a = args || {};
     const raw = await __py('catalog', { category: __text(a.id), page: Number(a.page) || 1, extend: {} });
-    return { items: __rows(raw).map(__mapVod), hasMore: !!(raw && raw.hasMore) };
+    // categoryContent 一般回 {list, page, pagecount}：这里 list 就是列表，直接取。
+    const page = Number(a.page) || 1;
+    const pagecount = Number(raw && raw.pagecount) || 0;
+    return {
+      items: __listRows(raw).map(__mapVod),
+      hasMore: !!(raw && raw.hasMore) || (pagecount > 0 && page < pagecount)
+    };
   },
   search: async function (args) {
     const a = args || {};
     const raw = await __py('catalog', { query: __text(a.keyword), page: Number(a.page) || 1 });
-    return { items: __rows(raw).map(__mapVod), hasMore: !!(raw && raw.hasMore) };
+    return { items: __listRows(raw).map(__mapVod), hasMore: !!(raw && raw.hasMore) };
   },
   detail: async function (args) {
     const a = args || {};
     const raw = await __py('detail', { vodId: __text(a.id) });
-    const first = __rows(raw)[0] || {};
+    const first = __listRows(raw)[0] || {};
     const v = __mapVod(first);
     return { title: v.title, cover: v.cover, desc: v.desc, lines: v.lines };
   },
   play: async function (args) {
     const a = args || {};
-    const raw = await __py('resolve', {
-      flag: __text(a.line), playId: __text(a.episodeId), extend: {}
-    });
-    return { streams: __streams(raw, __text(a.episodeId)) };
+    const url0 = __text(a.episodeId);
+    // TVBox py 的 playerContent(flag, id) 里：
+    // - flag 是 `vod_play_from` 里用 `$$$` 分出来的线路键（如「原画」「蓝光」），
+    //   不是线路显示名「默认线路」；显示名传下去源会解析不到线路。
+    // - id 是 `vod_play_url` 里 `名$地址` 的地址部分，适配层已把整串塞进 episode 的 id。
+    const line = __text(a.line);
+    const flag = /\\$\\$\\$/.test(line) ? line.split('$$$')[0] : line;
+    const raw = await __py('resolve', { flag: flag, playId: url0, extend: {} });
+    if (!raw) throw host.error('E_NO_STREAM', '该集没有可播放地址');
+    // jx=1 表示源回的是需要浏览器/解析器的网页地址，桌面端交给通用解析器。
+    if (Number(raw.jx) === 1 && raw.url && typeof host.parsePlayUrl === 'function') {
+      const parsed = await host.parsePlayUrl(String(raw.url));
+      return { streams: [{ url: parsed.url || String(raw.url), headers: parsed.headers || {} }] };
+    }
+    return { streams: __streams(raw, url0) };
   }
 };
 "#,
@@ -817,5 +951,720 @@ module.exports = {
             crate::compat::sidecar::rule_base("{\"主页url\":\"https://example.com/\"}"),
             "https://example.com"
         );
+    }
+
+    /// 真实小果模块（`资源采集正常版_闪电分类版` 一类）用的是**同步** host API：
+    ///
+    /// ```js
+    /// var response = host.fetch({ method:'GET', url: ..., anyStatus:true, limit: ... });
+    /// if (response.blocked) ...  if (response.status < 200) ...
+    /// JSON.parse(host.preserveIntegers(text))
+    /// host.exclusive(function () { ... })
+    /// ```
+    ///
+    /// 之前 prelude 的 `host.fetch` 是 `async`，同步调用拿到 Promise，
+    /// `response.status` / `.blocked` 全是 undefined，模块逻辑必然抛错，
+    /// UI 上表现为 `[E_INTERNAL] 列表加载失败`。这里做纯 JS 层的形状校验，
+    /// 不需要联网：只要同步函数返回的对象带 status/blocked/body 就算过。
+    #[test]
+    fn module_host_surface_is_synchronous_and_shaped() {
+        use crate::CoreEngine;
+        use serde_json::json;
+
+        // fetch 指向不可解析的域名，不能靠网络；
+        // 关键断言是「返回值是对象而不是 Promise」，以及字段齐全。
+        // 形状本身通过 categories 的第二个 id 回传出来（home 会原样带出 id/name），
+        // 这样断言的是**运行时真实取值**，而不是源码里有没有某个字符串。
+        let module = r#"
+module.exports = {
+  categories: function () {
+    var ok = true;
+    var err = '';
+    var result = null;
+    try {
+      result = host.fetch({ method: 'GET', url: 'http://probe.invalid/probe',
+                            timeoutMs: 300, anyStatus: true, limit: 1024 });
+    } catch (e) { ok = false; err = String((e && e.message) || e); }
+    var isPromise = !!(result && typeof result.then === 'function');
+    var shapes = {
+      fetchThrew: !ok,
+      fetchError: err,
+      isPromise: isPromise,
+      type: typeof result,
+      status: (result || {}).status,
+      statusType: typeof (result || {}).status,
+      blocked: (result || {}).blocked,
+      blockedType: typeof (result || {}).blocked,
+      bodyType: typeof (result || {}).body,
+      preserved: host.preserveIntegers('{"uid":12345678901234567890,"n":1}'),
+      exclusive: (function () {
+        try { return host.exclusive(function () { return 'ok'; }); }
+        catch (e) { return 'err:' + ((e && e.message) || e); }
+      })(),
+      exclusiveReentry: (function () {
+        try {
+          host.exclusive(function () { host.exclusive(function () { return 1; }); });
+          return 'no-throw';
+        } catch (e) { return 'threw'; }
+      })()
+    };
+    return [{ id: 'probe', name: '探针' }, { id: JSON.stringify(shapes), name: 'shapes' }];
+  },
+  catalogPage: function () { return { items: [], hasMore: false }; },
+  detail: function () { return { drama: {}, chapters: [] }; },
+  resolveMedia: function () { return {}; },
+  search: function () { return { items: [] }; }
+};
+"#;
+        let tmp = std::env::temp_dir().join(format!("idj_compat_hshape_{}", uuid::Uuid::new_v4().simple()));
+        let manifest = json!({ "id": "probe", "name": "形状探针", "baseUrl": "http://probe.invalid" });
+        let script = module_source_to_idj1(
+            module,
+            "guoapp:probe",
+            &manifest.to_string(),
+            "http://probe.invalid",
+        );
+        let context = json!({
+            "source": "guoapp:probe",
+            "kind": "guoapp",
+            "manifest": manifest,
+            "baseUrl": "http://probe.invalid",
+            "dataDir": tmp.to_string_lossy().to_string()
+        });
+        let vpid = virtual_plugin_id("guoapp:probe");
+        let archive = virtual_plugin_archive_with(
+            "guoapp:probe",
+            "形状探针",
+            &script,
+            &["probe.invalid".to_string()],
+            &context,
+        );
+        let eng = CoreEngine::init(tmp.clone()).unwrap();
+        let install = eng.invoke("plugin.install_text", json!({ "text": archive }));
+        assert!(install.ok, "install failed: {:?}", install.error);
+
+        // home 会先跑 categories()，shapes 作为第二个分类的 id 被原样带出来。
+        let home = eng.invoke("plugin.home", json!({ "pluginId": vpid }));
+        assert!(home.ok, "home failed: {:?}", home.error);
+
+        let data = home.data.expect("home 应返回 data");
+        let cats = data["categories"].as_array().cloned().unwrap_or_default();
+        let raw = cats
+            .iter()
+            .find(|c| c["name"] == "shapes")
+            .and_then(|c| c["id"].as_str())
+            .expect("shapes 分类缺失：categories() 没有把探针结果带出来")
+            .to_string();
+        let shapes: serde_json::Value = serde_json::from_str(&raw).expect("shapes 不是合法 JSON");
+
+        // 核心回归：同步调用拿到的必须是对象，不是 Promise。
+        assert_eq!(
+            shapes["fetchThrew"], false,
+            "host.fetch 不该抛异常：{}",
+            shapes["fetchError"]
+        );
+        assert_eq!(shapes["isPromise"], false, "host.fetch 必须同步返回，不能是 Promise");
+        assert_eq!(shapes["type"], "object", "host.fetch 返回值必须是对象");
+        assert_eq!(shapes["statusType"], "number", "status 必须是数字，模块会做 `status < 200` 比较");
+        assert_eq!(
+            shapes["blockedType"], "boolean",
+            "blocked 必须是布尔，模块会做 `if (response.blocked)` 判断"
+        );
+        assert_eq!(shapes["bodyType"], "string", "body 必须始终是字符串，不能是 undefined");
+
+        // preserveIntegers 要把超过 2^53-1 的整数字面量加引号，避免 JSON.parse 丢精度。
+        let preserved = shapes["preserved"].as_str().unwrap_or("");
+        assert!(
+            preserved.contains("\"12345678901234567890\""),
+            "preserveIntegers 没保护大整数：{}",
+            preserved
+        );
+        assert!(
+            preserved.contains("\"n\":1"),
+            "preserveIntegers 不该改写普通整数：{}",
+            preserved
+        );
+
+        // exclusive 必须能正常执行，且防重入。
+        assert_eq!(shapes["exclusive"], "ok", "host.exclusive 应同步执行回调并返回结果");
+        assert_eq!(
+            shapes["exclusiveReentry"], "threw",
+            "host.exclusive 必须拒绝重入"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 拿**真实**小果模块跑一遍导入链路（`资源采集正常版_闪电分类版.zip` 解包后的
+    /// `manifest.json` + `main.js`）。
+    ///
+    /// 这条测试只验证「宿主层不再抛 TypeError / 不再是 Promise」：
+    /// - 模块自己的 `catalogPage` 在采集源全挂时会 throw `Error('列表加载失败，请稍后重试')`，
+    ///   那是**业务降级**，适配器会 catch 掉，属正常；
+    /// - 但 `response.status` / `response.blocked` 读到 undefined 导致的 `TypeError`，
+    ///   以及 `host.exclusive is not a function` 之类，就是宿主 bug。
+    ///
+    /// 真实文件不在时静默跳过（CI 上没有桌面素材）。可用
+    /// `IDJ_REAL_MODULE=<main.js 路径>` + `IDJ_REAL_MODULE_MANIFEST=<manifest.json 路径>` 指定。
+    #[test]
+    fn real_guoapp_module_imports_and_lists_categories() {
+        use crate::CoreEngine;
+        use serde_json::json;
+
+        let module_path = std::env::var("IDJ_REAL_MODULE")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| {
+                std::path::PathBuf::from(r"C:\Users\高潮\Desktop\资源采集正常版_闪电分类版.zip")
+            });
+        // 支持直接给 zip：由 build 脚本解包后的目录同样可以用环境变量指过来。
+        let (js_path, manifest_path) = if module_path.is_file()
+            && module_path.extension().and_then(|e| e.to_str()) == Some("zip")
+        {
+            let tmp = std::env::temp_dir().join(format!("idj_real_mod_{}", uuid::Uuid::new_v4().simple()));
+            let _ = std::fs::create_dir_all(&tmp);
+            let status = std::process::Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    &format!(
+                        "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+                        module_path.display(),
+                        tmp.display()
+                    ),
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            match status {
+                Ok(s) if s.success() => (tmp.join("main.js"), tmp.join("manifest.json")),
+                _ => {
+                    eprintln!("跳过：无法解包 {}", module_path.display());
+                    return;
+                }
+            }
+        } else {
+            let manifest = std::env::var("IDJ_REAL_MODULE_MANIFEST")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|_| module_path.with_file_name("manifest.json"));
+            (module_path, manifest)
+        };
+
+        if !js_path.is_file() || !manifest_path.is_file() {
+            eprintln!(
+                "跳过：真实模块不在（{} / {}）",
+                js_path.display(),
+                manifest_path.display()
+            );
+            return;
+        }
+
+        let source = std::fs::read_to_string(&js_path).expect("读 main.js 失败");
+        let manifest_text = std::fs::read_to_string(&manifest_path).expect("读 manifest.json 失败");
+        let manifest: serde_json::Value =
+            serde_json::from_str(&manifest_text).expect("manifest.json 不是合法 JSON");
+        let hosts: Vec<String> = manifest
+            .get("hosts")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let script = module_source_to_idj1(&source, "guoapp:thomas-normal", &manifest_text, "");
+        let tmp = std::env::temp_dir().join(format!("idj_real_eng_{}", uuid::Uuid::new_v4().simple()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let context = json!({
+            "source": "guoapp:thomas-normal",
+            "kind": "guoapp",
+            "manifest": manifest,
+            "baseUrl": "",
+            "dataDir": tmp.to_string_lossy().to_string()
+        });
+        let vpid = virtual_plugin_id("guoapp:thomas-normal");
+        let archive = virtual_plugin_archive_with(
+            "guoapp:thomas-normal",
+            "资源采集正常版·闪电分类",
+            &script,
+            &hosts,
+            &context,
+        );
+        let eng = CoreEngine::init(tmp.clone()).unwrap();
+        let install = eng.invoke("plugin.install_text", json!({ "text": archive }));
+        assert!(install.ok, "真实模块安装失败：{:?}", install.error);
+
+        // ---- 1) 分类列表：纯本地逻辑，必须成功且是真实的分类名 ----
+        let home = eng.invoke("plugin.home", json!({ "pluginId": vpid }));
+        assert!(home.ok, "真实模块 home 失败：{:?}", home.error);
+        let data = home.data.expect("home 应返回 data");
+        let cats = data["categories"].as_array().cloned().unwrap_or_default();
+        let names: Vec<String> = cats
+            .iter()
+            .filter_map(|c| c["name"].as_str().map(|s| s.to_string()))
+            .collect();
+        eprintln!("真实模块分类 {} 个：{:?}", names.len(), &names[..names.len().min(8)]);
+        assert!(!names.is_empty(), "真实模块没解析出分类，适配层没把 categories() 接上");
+        assert!(
+            names.iter().any(|n| n == "短剧"),
+            "分类里应该有『短剧』，实际：{:?}",
+            names
+        );
+
+        // ---- 2) 分类页：采集源靠网络，允许业务失败，但不允许宿主层 TypeError ----
+        let first_id = cats
+            .iter()
+            .find_map(|c| c["id"].as_str().map(|s| s.to_string()))
+            .expect("第一个分类缺 id");
+        let cat = eng.invoke(
+            "plugin.category",
+            json!({ "pluginId": vpid, "categoryId": first_id, "page": 1 }),
+        );
+        eprintln!("真实模块 category 结果：ok={} err={:?}", cat.ok, cat.error);
+        if let Some(err) = cat.error {
+            let msg = format!("{} {}", err.code, err.message);
+            // 宿主层 TypeError / 未定义函数是必须修的 bug；模块自己的业务异常是正常降级。
+            for bad in [
+                "is not a function",
+                "of undefined",
+                "of null",
+                "Cannot read",
+                "not iterable",
+                "E_SCRIPT",
+            ] {
+                assert!(
+                    !msg.contains(bad),
+                    "宿主层不该抛 {:?}，真实报错：{}",
+                    bad,
+                    msg
+                );
+            }
+            eprintln!("列表没出来（业务/网络），跳过详情与播放：{}", msg);
+            let _ = std::fs::remove_dir_all(&tmp);
+            return;
+        }
+
+        let cat_data = cat.data.clone().unwrap_or(json!({}));
+        let items = cat_data["items"].as_array().cloned().unwrap_or_default();
+        eprintln!("列表条数：{}", items.len());
+        assert!(!items.is_empty(), "分类页一条都没有，列表没接上：{:?}", cat_data);
+        let first = items[0].clone();
+        let drama_id = first["id"].as_str().unwrap_or_default().to_string();
+        eprintln!(
+            "首条：id={:?} title={:?} lines={}",
+            drama_id,
+            first["title"],
+            first["lines"].as_array().map(|a| a.len()).unwrap_or(0)
+        );
+        assert!(!drama_id.is_empty(), "列表项缺 id，点了进不去详情");
+
+        // ---- 3) 详情：列表项的 id 必须能被 detail() 接受 ----
+        let detail = eng.invoke("plugin.detail", json!({ "pluginId": vpid, "id": drama_id }));
+        eprintln!("detail：ok={} err={:?}", detail.ok, detail.error);
+        if detail.ok {
+            let d = detail.data.clone().unwrap_or(json!({}));
+            let lines = d["lines"].as_array().cloned().unwrap_or_default();
+            eprintln!(
+                "详情：title={:?} 线路 {} 条，首线集数 {}",
+                d["title"],
+                lines.len(),
+                lines
+                    .first()
+                    .and_then(|l| l["episodes"].as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0)
+            );
+            // ---- 4) 播放：拿第一集去换直链 ----
+            let ep = lines
+                .first()
+                .and_then(|l| l["episodes"].as_array())
+                .and_then(|a| a.first())
+                .cloned();
+            if let Some(ep) = ep {
+                let ep_id = ep["id"].as_str().unwrap_or_default().to_string();
+                let line_name = lines
+                    .first()
+                    .and_then(|l| l["name"].as_str())
+                    .unwrap_or("")
+                    .to_string();
+                eprintln!("第一集：id={:?} name={:?}", ep_id, ep["name"]);
+                let play = eng.invoke(
+                    "plugin.play",
+                    json!({ "pluginId": vpid, "id": drama_id, "episodeId": ep_id, "line": line_name }),
+                );
+                eprintln!("play：ok={} err={:?}", play.ok, play.error);
+                if play.ok {
+                    let p = play.data.clone().unwrap_or(json!({}));
+                    let streams = p["streams"].as_array().cloned().unwrap_or_default();
+                    eprintln!(
+                        "播放流 {} 条，首条 url={:?}",
+                        streams.len(),
+                        streams.first().and_then(|s| s["url"].as_str())
+                    );
+                    assert!(!streams.is_empty(), "play 返回没有 streams，播不了");
+                    let url = streams[0]["url"].as_str().unwrap_or("");
+                    assert!(
+                        url.starts_with("http") || url.starts_with("idj:"),
+                        "播放地址不是可用的 URL：{}",
+                        url
+                    );
+                } else if let Some(err) = play.error {
+                    let msg = format!("{} {}", err.code, err.message);
+                    for bad in ["is not a function", "of undefined", "Cannot read", "not iterable"] {
+                        assert!(!msg.contains(bad), "play 宿主层 TypeError：{}", msg);
+                    }
+                }
+            }
+        } else if let Some(err) = detail.error {
+            let msg = format!("{} {}", err.code, err.message);
+            for bad in ["is not a function", "of undefined", "Cannot read", "not iterable"] {
+                assert!(!msg.contains(bad), "detail 宿主层 TypeError：{}", msg);
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 真实 CatPaw 方言 js 源（`红果合辑弹幕.js`）走完整链路。
+    ///
+    /// 这个源跟小果模块的方言差别很大，容易在适配层漏接：
+    /// - `home()` 返回 `{ class: [...], filters: {...}, list: [...] }` —— 分类在 **`class`**，
+    ///   `list` 是首页剧集。适配层若把 `class` 漏掉、直接拿 `list` 当分类，
+    ///   分类会被 `filter(c => c.id && c.name)` 全部滤掉，UI 上就是「没有分类」。
+    /// - `fetch(url, opts).then(r => r.text())` 是浏览器风格 Response，
+    ///   必须有 `.text()`，光有 `body` 字符串不行。
+    /// - `play(flag, id, flags)` 返回 `{ parse: 0, url, header, decryptionKey }`。
+    ///
+    /// 真实文件不在时跳过；可用 `IDJ_REAL_JS=<path>` 指定。
+    #[test]
+    fn real_catpaw_js_source_lists_and_plays() {
+        use crate::CoreEngine;
+        use serde_json::json;
+
+        let path = std::env::var("IDJ_REAL_JS")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from(r"C:\Users\高潮\Desktop\红果合辑弹幕.js"));
+        if !path.is_file() {
+            eprintln!("跳过：真实 js 源不在（{}）", path.display());
+            return;
+        }
+        let source = std::fs::read_to_string(&path).expect("读 js 源失败");
+        let script = js_source_to_idj1(&source);
+        assert!(
+            script.contains("text: async () => text") || script.contains("text: async"),
+            "适配层 fetch 必须提供 Response.text()"
+        );
+
+        let vpid = virtual_plugin_id("js:红果合辑弹幕");
+        let tmp = std::env::temp_dir().join(format!("idj_real_js_{}", uuid::Uuid::new_v4().simple()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let hosts: Vec<String> = [
+            "hongguoduanju.com",
+            "api5-normal-lq.fqnovel.com",
+            "api5-normal-sinfonlinea.fqnovel.com",
+            "novel.snssdk.com",
+            "reading.snssdk.com",
+            "log.snssdk.com",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let archive = virtual_plugin_archive_with(
+            "js:红果合辑弹幕",
+            "红果合辑弹幕",
+            &script,
+            &hosts,
+            &json!({ "source": "js:红果合辑弹幕", "kind": "js", "dataDir": tmp.to_string_lossy().to_string() }),
+        );
+        let eng = CoreEngine::init(tmp.clone()).unwrap();
+        let install = eng.invoke("plugin.install_text", json!({ "text": archive }));
+        assert!(install.ok, "js 源安装失败：{:?}", install.error);
+
+        // ---- 1) 分类必须从 `class` 读出来 ----
+        let home = eng.invoke("plugin.home", json!({ "pluginId": vpid.clone() }));
+        assert!(home.ok, "js 源 home 失败：{:?}", home.error);
+        let home_data = home.data.clone().unwrap_or(json!({}));
+        let cats = home_data["categories"].as_array().cloned().unwrap_or_default();
+        let names: Vec<String> = cats
+            .iter()
+            .filter_map(|c| c["name"].as_str().map(|s| s.to_string()))
+            .collect();
+        eprintln!("js 源分类 {} 个：{:?}", names.len(), names);
+        assert!(
+            !names.is_empty(),
+            "js 源没分类：home() 的 `class` 字段没被适配层读到，实际 home={:?}",
+            home_data
+        );
+        assert!(
+            names.iter().any(|n| n == "真人剧"),
+            "分类里应该有『真人剧』，实际：{:?}",
+            names
+        );
+        // home 里自带的首页剧集也要一并带出来（很多源首页就有片）
+        let home_items = home_data["items"].as_array().cloned().unwrap_or_default();
+        eprintln!("js 源首页自带 {} 条", home_items.len());
+
+        // ---- 2) 列表 ----
+        let first_cat = cats[0]["id"].as_str().unwrap_or("real-drama").to_string();
+        let cat = eng.invoke(
+            "plugin.category",
+            json!({ "pluginId": vpid.clone(), "categoryId": first_cat, "page": 1 }),
+        );
+        eprintln!("js 源 category：ok={} err={:?}", cat.ok, cat.error);
+        let cat_items = cat
+            .data
+            .clone()
+            .unwrap_or(json!({}))
+            .get("items")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        eprintln!("js 源列表 {} 条", cat_items.len());
+        if let Some(err) = cat.error {
+            let msg = format!("{} {}", err.code, err.message);
+            for bad in ["is not a function", "of undefined", "Cannot read", "not iterable"] {
+                assert!(!msg.contains(bad), "js 源 category 宿主层 TypeError：{}", msg);
+            }
+            eprintln!("列表没出来（网络），跳过详情：{}", msg);
+            let _ = std::fs::remove_dir_all(&tmp);
+            return;
+        }
+        assert!(
+            !cat_items.is_empty(),
+            "js 源列表一条都没有，适配层 category 没接上：{:?}",
+            cat.data
+        );
+
+        // ---- 3) 详情 + 播放 ----
+        let drama_id = cat_items[0]["id"].as_str().unwrap_or_default().to_string();
+        eprintln!("首条 id={:?} title={:?}", drama_id, cat_items[0]["title"]);
+        let detail = eng.invoke("plugin.detail", json!({ "pluginId": vpid.clone(), "id": drama_id }));
+        eprintln!("js 源 detail：ok={} err={:?}", detail.ok, detail.error);
+        if let Some(err) = detail.error {
+            let msg = format!("{} {}", err.code, err.message);
+            for bad in ["is not a function", "of undefined", "Cannot read", "not iterable"] {
+                assert!(!msg.contains(bad), "js 源 detail 宿主层 TypeError：{}", msg);
+            }
+            let _ = std::fs::remove_dir_all(&tmp);
+            return;
+        }
+        let d = detail.data.clone().unwrap_or(json!({}));
+        let lines = d["lines"].as_array().cloned().unwrap_or_default();
+        let eps = lines
+            .first()
+            .and_then(|l| l["episodes"].as_array())
+            .cloned()
+            .unwrap_or_default();
+        eprintln!(
+            "js 源详情：title={:?} 线路 {} 集数 {}",
+            d["title"],
+            lines.len(),
+            eps.len()
+        );
+        assert!(!lines.is_empty(), "js 源详情没线路，播不了：{:?}", d);
+        assert!(!eps.is_empty(), "js 源详情线路里没集数：{:?}", lines[0]);
+
+        let ep_id = eps[0]["id"].as_str().unwrap_or_default().to_string();
+        let line_name = lines[0]["name"].as_str().unwrap_or("").to_string();
+        let play = eng.invoke(
+            "plugin.play",
+            json!({ "pluginId": vpid.clone(), "id": drama_id, "episodeId": ep_id, "line": line_name }),
+        );
+        eprintln!("js 源 play：ok={} err={:?}", play.ok, play.error);
+        if let Some(err) = play.error {
+            let msg = format!("{} {}", err.code, err.message);
+            for bad in ["is not a function", "of undefined", "Cannot read", "not iterable"] {
+                assert!(!msg.contains(bad), "js 源 play 宿主层 TypeError：{}", msg);
+            }
+            // 源内部取流失败（NO_STREAM / EMPTY_RESPONSE / BUSINESS_xxx）是源端签名或
+            // 上游限流，不是宿主 bug。但要区分「宿主把请求丢了」——那种会报
+            // E_PERMISSION / 域名未授权 / 地址无效。
+            for bad in ["E_PERMISSION", "域名未授权", "地址无效", "E_HTTP"] {
+                assert!(!msg.contains(bad), "宿主 HTTP 层没把请求发出去：{}", msg);
+            }
+            eprintln!("取流失败（源端签名/限流），宿主链路正常：{}", msg);
+        } else {
+            let p = play.data.clone().unwrap_or(json!({}));
+            let streams = p["streams"].as_array().cloned().unwrap_or_default();
+            eprintln!(
+                "js 源播放流 {} 条，首条={:?}",
+                streams.len(),
+                streams.first()
+            );
+            assert!(!streams.is_empty(), "js 源 play 没有 streams：{:?}", p);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 真实 TVBox py 源（`红果-合并集数带弹幕版-修复.py`）端到端。
+    ///
+    /// 这条覆盖本轮修掉的两个 shim bug：
+    /// 1. `_idj_http.exchange` 只读 `reply["code"]`，而 iDuanJu 宿主回的是 `status`，
+    ///    状态码恒为 0 → `requests` 的 `status_code` 永远 0，重定向/`raise_for_status`
+    ///    全失效（现象：分类能出，列表和播放全空）。
+    /// 2. `vod_play_from` 用 `$$$` 分多线路，早期只取第一段，线路键丢失后
+    ///    `playerContent(flag, id)` 解析不到线路。
+    ///
+    /// 真实文件或 Python 不在时跳过。`IDJ_REAL_PY` 可指定路径。
+    #[test]
+    fn real_tvbox_py_source_lists_and_plays() {
+        use crate::CoreEngine;
+        use serde_json::json;
+
+        let path = std::env::var("IDJ_REAL_PY")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| {
+                std::path::PathBuf::from(r"C://Users//高潮//Desktop//红果-合并集数带弹幕版-修复.py")
+            });
+        if !path.is_file() {
+            eprintln!("跳过：真实 py 源不在（{}）", path.display());
+            return;
+        }
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let tvbox = repo_root.join("shared/tvbox/py");
+        if !tvbox.join("ios_site").is_dir() {
+            eprintln!("跳过：找不到 py shim（{}）", tvbox.display());
+            return;
+        }
+        // 必须是绝对路径：py 子进程的 cwd 不确定，相对路径会解析失败，
+        // 结果 shim 没进 sys.path，requests 退回系统真实库，宿主回调彻底失效。
+        // Windows 的 canonicalize 会加 `\\?\` 前缀，Python 的 sys.path 认不了，
+        // 所以这里只做「绝对化」不做 canonicalize。
+        let tvbox = if tvbox.is_absolute() {
+            tvbox
+        } else {
+            std::env::current_dir().unwrap_or_default().join(&tvbox)
+        };
+        std::env::set_var("IDJ_TVBOX_PY", &tvbox);
+
+        let script = py_source_to_idj1(path.to_string_lossy().as_ref(), "红果短剧");
+        let vpid = virtual_plugin_id("py:红果短剧");
+        let tmp = std::env::temp_dir().join(format!("idj_real_py_{}", uuid::Uuid::new_v4().simple()));
+        let _ = std::fs::create_dir_all(&tmp);
+        // 白名单必须靠提取器从脚本里扫出来 —— 生产路径就是这样做的
+        // （`compat::hosts::hosts_from_files`）。测试里手写一份会掩盖真实 bug：
+        // 少一个 CDN 分片域名，取流就被 SSRF 白名单拦，表现为「只显示分类」。
+        let source_text = std::fs::read_to_string(&path).unwrap_or_default();
+        let exact = crate::compat::hosts::hosts_in_text(&source_text);
+        let hosts = crate::compat::hosts::expand_to_rules(&exact);
+        eprintln!("py 源提取域名 {} 条：{:?}", hosts.len(), exact);
+        assert!(
+            exact.iter().any(|h| h.contains("fqnovel")),
+            "提取器没扫到取流域名，播放必然被白名单拦：{:?}",
+            exact
+        );
+        let archive = virtual_plugin_archive_with(
+            "py:红果短剧",
+            "红果短剧",
+            &script,
+            &hosts,
+            &json!({ "source": "py:红果短剧", "kind": "py", "dataDir": tmp.to_string_lossy().to_string() }),
+        );
+        let eng = CoreEngine::init(tmp.clone()).unwrap();
+        let install = eng.invoke("plugin.install_text", json!({ "text": archive }));
+        assert!(install.ok, "py 源安装失败：{:?}", install.error);
+
+        let home = eng.invoke("plugin.home", json!({ "pluginId": vpid.clone() }));
+        assert!(home.ok, "py 源 home 失败：{:?}", home.error);
+        let home_data = home.data.clone().unwrap_or(json!({}));
+        let cats = home_data["categories"].as_array().cloned().unwrap_or_default();
+        let names: Vec<String> = cats
+            .iter()
+            .filter_map(|c| c["name"].as_str().map(|s| s.to_string()))
+            .collect();
+        eprintln!("py 源分类 {} 个：{:?}", names.len(), names);
+        assert!(!names.is_empty(), "py 源没分类：home 的 class 没读到");
+        assert!(names.iter().any(|n| n == "真人剧"), "分类缺『真人剧』：{:?}", names);
+
+        let tid = cats
+            .iter()
+            .find(|c| c["name"] == "真人剧")
+            .and_then(|c| c["id"].as_str())
+            .unwrap_or("real-drama")
+            .to_string();
+        let cat = eng.invoke("plugin.category", json!({ "pluginId": vpid.clone(), "categoryId": tid, "page": 1 }));
+        eprintln!("py 源 category：ok={} err={:?}", cat.ok, cat.error);
+        if let Some(err) = cat.error {
+            let msg = format!("{} {}", err.code, err.message);
+            for bad in ["is not a function", "of undefined", "Cannot read", "not iterable", "not subscriptable"] {
+                assert!(!msg.contains(bad), "py 源 category 适配层错误：{}", msg);
+            }
+            eprintln!("列表没出来（源端/网络）：{}", msg);
+            let _ = std::fs::remove_dir_all(&tmp);
+            return;
+        }
+        let items = cat
+            .data
+            .clone()
+            .unwrap_or(json!({}))
+            .get("items")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        eprintln!("py 源列表 {} 条", items.len());
+        assert!(!items.is_empty(), "py 源列表一条都没有：{:?}", cat.data);
+
+        let drama_id = items[0]["id"].as_str().unwrap_or_default().to_string();
+        let detail = eng.invoke("plugin.detail", json!({ "pluginId": vpid.clone(), "id": drama_id.clone() }));
+        eprintln!("py 源 detail：ok={} err={:?}", detail.ok, detail.error);
+        if !detail.ok {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return;
+        }
+        let d = detail.data.clone().unwrap_or(json!({}));
+        let lines = d["lines"].as_array().cloned().unwrap_or_default();
+        eprintln!("py 源详情线路 {} 条", lines.len());
+        assert!(!lines.is_empty(), "py 源详情没线路：{:?}", d);
+        // 真实源有 7 条线路（原画/蓝光/超清/…），这里的 name 必须是线路键
+        let line_name = lines[0]["name"].as_str().unwrap_or("").to_string();
+        eprintln!("首线 name={:?}（应为线路键，不是『默认线路』）", line_name);
+        assert!(
+            !line_name.is_empty() && line_name != "默认线路",
+            "线路键丢了，播放时 playerContent(flag, id) 会解析不到：{:?}",
+            line_name
+        );
+
+        let eps = lines[0]["episodes"].as_array().cloned().unwrap_or_default();
+        assert!(!eps.is_empty(), "py 源首线没集数");
+        let ep_id = eps[0]["id"].as_str().unwrap_or_default().to_string();
+        let play = eng.invoke(
+            "plugin.play",
+            json!({ "pluginId": vpid.clone(), "id": drama_id, "episodeId": ep_id, "line": line_name }),
+        );
+        eprintln!("py 源 play：ok={} err={:?}", play.ok, play.error);
+        if let Some(err) = play.error {
+            let msg = format!("{} {}", err.code, err.message);
+            // 适配层自身的错误（符号不存在、字段读错）一律算失败。
+            for bad in ["is not a function", "of undefined", "Cannot read", "not iterable"] {
+                assert!(!msg.contains(bad), "py 源 play 适配层错误：{}", msg);
+            }
+            // 源端取流失败（风控 / 设备号被拒 / 无可用路由）是软失败：它不抛异常，
+            // 而是回 `{parse:1, url: SITE+'/', msg:'红果取流失败：…'}`。适配层必须把
+            // 这个 msg 透出来，绝不能把站点首页当播放地址交给播放器 —— 那只会拉到
+            // 一段 HTML，UI 上就是「点了播放一直转圈」。
+            assert_eq!(err.code, "E_NO_STREAM", "py 源 play 非取流错误：{}", msg);
+            eprintln!("py 源取流失败（源端软失败已正确透出）：{}", err.message);
+            let _ = std::fs::remove_dir_all(&tmp);
+            return;
+        }
+        let p = play.data.clone().unwrap_or(json!({}));
+        let streams = p["streams"].as_array().cloned().unwrap_or_default();
+        eprintln!("py 源播放流 {} 条，首条={:?}", streams.len(), streams.first());
+        assert!(!streams.is_empty(), "py 源 play 没有 streams：{:?}", p);
+        let url = streams[0]["url"].as_str().unwrap_or("");
+        assert!(!url.is_empty(), "py 源播放地址为空");
+        // 真流必须带媒体扩展名或指向宿主本机代理，不能是站点首页。
+        let lower = url.to_ascii_lowercase();
+        assert!(
+            [".m3u8", ".mp4", ".m4v", ".flv", ".ts", ".mpd"]
+                .iter()
+                .any(|ext| lower.contains(ext)),
+            "py 源播放地址不像真流（源端软失败没被拦住）：{}",
+            url
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

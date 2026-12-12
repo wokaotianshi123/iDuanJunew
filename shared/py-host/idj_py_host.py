@@ -129,6 +129,10 @@ def _reader():
 def _host_call(name, args_json):
     """同步宿主回调：发请求、等父进程回包。"""
     global _host_seq
+    # 非 RPC 模式（被 `handle()` 直接调用 / 单元测试）没有父进程通道，
+    # 用本地直连兜底，否则蜘蛛一发请求就死在 _rpc_out 为 None 上。
+    if _rpc_out is None:
+        return _host_call_local(name, args_json)
     with _pending_lock:
         _host_seq += 1
         request_id = _host_seq
@@ -145,6 +149,86 @@ def _host_call(name, args_json):
     finally:
         with _pending_lock:
             _pending.pop(request_id, None)
+
+
+def _host_call_local(name, args_json):
+    """没有父进程时的直连实现，只覆盖 `_idj_http.exchange` 用到的 `http` / `inflate`。
+
+    桌面端永远走 RPC，这里只保证 `handle()` 可独立测试、可被其它宿主复用。
+    """
+    import gzip as _gzip
+    import urllib.error
+    import urllib.request
+
+    try:
+        args = json.loads(args_json or "{}")
+    except Exception:  # noqa: BLE001
+        args = {}
+    if not isinstance(args, dict):
+        args = {}
+
+    if name == "inflate":
+        kind = str(args.get("kind") or "gzip")
+        raw = base64.b64decode(args.get("b64") or "")
+        if kind == "gzip":
+            return {"v": base64.b64encode(_gzip.decompress(raw)).decode("ascii")}
+        if kind == "deflate":
+            import zlib
+
+            return {"v": base64.b64encode(zlib.decompress(raw)).decode("ascii")}
+        return {"e": "不支持的压缩格式：%s" % kind}
+
+    if name != "http":
+        return {"e": "本地模式不支持宿主调用：%s" % name}
+
+    url = str(args.get("url") or "")
+    method = str(args.get("method") or "GET").upper()
+    headers = args.get("headers") or {}
+    if not isinstance(headers, dict):
+        headers = {}
+    body = None
+    if args.get("bodyB64"):
+        body = base64.b64decode(args["bodyB64"])
+    timeout_ms = args.get("timeout")
+    timeout = (float(timeout_ms) / 1000.0) if timeout_ms else 30.0
+
+    request = urllib.request.Request(url, data=body, method=method)
+    for key, value in headers.items():
+        request.add_header(str(key), str(value))
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *_a, **_k):
+            return None
+
+    opener = urllib.request.build_opener(
+        *([] if args.get("redirect") else [_NoRedirect()])
+    )
+    try:
+        with opener.open(request, timeout=timeout) as resp:
+            status = resp.status
+            final_url = resp.geturl()
+            pairs = {}
+            for key, value in resp.headers.items():
+                pairs.setdefault(key, []).append(value)
+            payload = resp.read()
+    except urllib.error.HTTPError as err:
+        status = err.code
+        final_url = url
+        pairs = {}
+        for key, value in (err.headers or {}).items():
+            pairs.setdefault(key, []).append(value)
+        payload = err.read() if err.fp else b""
+    except Exception as error:  # noqa: BLE001
+        return {"e": "%s：%s" % (type(error).__name__, error)}
+
+    return {
+        "v": {
+            "status": status,
+            "url": final_url,
+            "headers": pairs,
+            "body": base64.b64encode(payload).decode("ascii"),
+        }
+    }
 
 
 class Interrupted(Exception):

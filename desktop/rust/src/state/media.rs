@@ -18,6 +18,32 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use url::Url;
 
+/// 兼容源转译出来的虚拟插件 id 前缀（`app.idj.compat.<hex>`，见 `compat::runtime`）。
+const COMPAT_PLUGIN_PREFIX: &str = "app.idj.compat";
+
+fn is_compat_plugin(pid: &str) -> bool {
+    pid.starts_with(COMPAT_PLUGIN_PREFIX)
+}
+
+/// 是不是「本机/局域网流地址」。
+///
+/// 兼容源会在 `playerContent` 里自己起一个本机中转端口（`127.0.0.1:<port>/hg.mp4`），
+/// 由它负责拉上游分片 + CENC 解密 + 响应 Range。宿主再把这个地址交给播放器。
+/// 这类地址必须放行，否则兼容源的取流一律被当成 SSRF 丢掉。
+fn is_local_stream_url(raw: &str) -> bool {
+    let Ok(u) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    if u.scheme() != "http" && u.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = u.host_str() else {
+        return false;
+    };
+    let h = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    h == "localhost" || h == "::1" || h.starts_with("127.") || h == "0.0.0.0"
+}
+
 impl CoreEngine {
     // ==================== Video / ShortDrama / Actor / Filter ====================
 
@@ -923,8 +949,21 @@ impl CoreEngine {
                     continue;
                 }
                 if !is_safe_playback_url(&url, true) {
-                    self.push_log(pid, "WARN", &format!("丢弃非公网/受限播放流地址：{}", url));
-                    continue;
+                    // 兼容源（py / js / 模块）常常自带一个本机解密中转：源在
+                    // `playerContent` 里自己 bind 一个 127.0.0.1 端口，回
+                    // `http://127.0.0.1:<port>/hg.mp4?vid=...`，宿主再去连它取流。
+                    // 这不是 SSRF —— 端口是源刚刚自己开的。按公网规则一律丢弃的话，
+                    // 表现就是「取流失败 / 一直转圈」，而源端日志里明明是成功的。
+                    let loopback_ok = is_compat_plugin(pid) && is_local_stream_url(&url);
+                    if !loopback_ok {
+                        self.push_log(pid, "WARN", &format!("丢弃非公网/受限播放流地址：{}", url));
+                        continue;
+                    }
+                    self.push_log(
+                        pid,
+                        "INFO",
+                        &format!("兼容源自建本机流服务，放行：{}", url),
+                    );
                 }
                 let lower_u = url.to_ascii_lowercase();
                 let format = opt_str_field(s.get("format")).unwrap_or_else(|| {

@@ -121,6 +121,15 @@ else
   for f in bin/python3 bin/python313.zip bin/idj_py_host.py BUNDLE.json; do
     [[ -f "$PY_DST/$f" ]] || { echo "ERROR: bundled Python runtime is incomplete, missing $f" >&2; exit 1; }
   done
+  # TVBox py 脚本库 + requests/lxml/Crypto shim：py 源 `import requests` 靠它。
+  SHIM_SRC="$ROOT/../shared/tvbox/py"
+  SHIM_DST="$APP_BUNDLE/Contents/Resources/tvbox-py"
+  [[ -d "$SHIM_SRC/ios_site" ]] || { echo "ERROR: TVBox py shim not found at $SHIM_SRC/ios_site" >&2; exit 1; }
+  rm -rf "$SHIM_DST"
+  cp -R "$SHIM_SRC" "$SHIM_DST"
+  for f in base/spider.py ios_site/requests/__init__.py ios_site/Crypto/Cipher/__init__.py; do
+    [[ -f "$SHIM_DST/$f" ]] || { echo "ERROR: bundled Python shim is incomplete, missing $f" >&2; exit 1; }
+  done
 fi
 
 # XBPQ 源的原生执行层：guoappxp Go 侧车，单文件可执行程序。

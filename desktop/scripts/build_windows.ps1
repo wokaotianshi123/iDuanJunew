@@ -95,6 +95,15 @@ if ($SkipPython) {
   }
   if (Test-Path $PythonDir) { Remove-Item $PythonDir -Recurse -Force }
   Copy-Item -Path $PythonSrc -Destination $PythonDir -Recurse -Force
+  # TVBox py 脚本库 + requests/lxml/Crypto shim：py 源 `import requests` 靠它，
+  # 缺了就会 ModuleNotFoundError。放在 <Release>/tvbox-py，Rust 侧同名查找。
+  $TvboxPySrc = Join-Path $RepoRoot "shared\tvbox\py"
+  $TvboxPyDst = Join-Path $ReleaseDir "tvbox-py"
+  if (-not (Test-Path (Join-Path $TvboxPySrc "ios_site"))) {
+    throw "Expected TVBox py shim not found at $TvboxPySrc\ios_site"
+  }
+  if (Test-Path $TvboxPyDst) { Remove-Item $TvboxPyDst -Recurse -Force }
+  Copy-Item -Path $TvboxPySrc -Destination $TvboxPyDst -Recurse -Force
 }
 
 # XBPQ 源的原生执行层：guoappxp Go 侧车，单文件可执行程序。
@@ -157,6 +166,16 @@ if (-not $SkipPython) {
   foreach ($RequiredFile in $RequiredPythonFiles) {
     if (-not (Test-Path -LiteralPath (Join-Path $ReleaseDir $RequiredFile) -PathType Leaf)) {
       throw "Bundled Python runtime is incomplete, missing: $RequiredFile"
+    }
+  }
+  $RequiredShimFiles = @(
+    "tvbox-py\base\spider.py",
+    "tvbox-py\ios_site\requests\__init__.py",
+    "tvbox-py\ios_site\Crypto\Cipher\__init__.py"
+  )
+  foreach ($RequiredFile in $RequiredShimFiles) {
+    if (-not (Test-Path -LiteralPath (Join-Path $ReleaseDir $RequiredFile) -PathType Leaf)) {
+      throw "Bundled Python shim is incomplete, missing: $RequiredFile"
     }
   }
 }

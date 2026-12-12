@@ -181,7 +181,8 @@ impl SidecarClient {
         let data = data_dir.join("guoapp-compat");
         std::fs::create_dir_all(&data)
             .map_err(|e| ("E_SIDECAR".into(), format!("创建侧车数据目录失败：{}", e)))?;
-        let child = Command::new(&exe)
+        let mut command = Command::new(&exe);
+        command
             .arg("-host")
             .arg("127.0.0.1")
             .arg("-port")
@@ -190,7 +191,10 @@ impl SidecarClient {
             .arg(&data)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        // 侧车是控制台程序，GUI 父进程直接 spawn 会闪黑框。
+        crate::compat::py::hide_console_window(&mut command);
+        let child = command
             .spawn()
             .map_err(|e| ("E_SIDECAR".into(), format!("启动侧车失败：{}", e)))?;
         let base = format!("http://127.0.0.1:{}", port);

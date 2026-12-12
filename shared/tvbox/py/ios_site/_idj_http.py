@@ -104,7 +104,18 @@ def exchange(method, url, headers, body=None, timeout=None, verify=True, redirec
             content = _gunzip(content)
         except Exception:
             pass
-    return int(reply.get("code") or 0), reply.get("url") or url, pairs, content
+    # 宿主 ABI 两个版本：i短剧 早期回 `code`，iDuanJu / guoappxp 回 `status`。
+    # 只认 `code` 会让所有 py 源拿到的状态码恒为 0 —— requests 的
+    # `resp.status_code` 就永远是 0，`raise_for_status`、重定向、`if r.status_code == 200`
+    # 全线失效（表现为：能出分类，列表和播放全是空）。
+    status = reply.get("status")
+    if status is None:
+        status = reply.get("code")
+    try:
+        status = int(status or 0)
+    except (TypeError, ValueError):
+        status = 0
+    return status, reply.get("url") or url, pairs, content
 
 
 def _quote_param(name, value):

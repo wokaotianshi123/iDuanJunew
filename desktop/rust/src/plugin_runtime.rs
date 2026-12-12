@@ -479,6 +479,36 @@ const IDJ1_PRELUDE: &str = r#"
     selectFirst: (q) => { const r = call('html.select', { id, q: String(q), first: true }); return r.length ? node(r[0]) : null; }
   });
   const opt = (o, extra) => Object.assign({}, o || {}, extra);
+  // host.fetch 有两种调用形状：
+  //   host.fetch({ url, method, headers, ... })      —— 小果模块（单对象参数）
+  //   host.fetch(url, { method, headers, ... })      —— 类 CatPaw / 标准 fetch
+  // 统一成内部 { url, ... } 后再走 compat.fetch；binary 时把 base64 体解回
+  // Uint8Array，模块拿到的是字节而不是字符串。
+  function normalizeFetchOptions(a, b) {
+    let o;
+    if (typeof a === 'string') {
+      o = Object.assign({}, b || {}, { url: a });
+    } else {
+      o = Object.assign({}, a || {});
+    }
+    const out = Object.assign({}, o);
+    // 标准 fetch 的 body 在 init 里；小果模块用 body 直传，语义相同。
+    if (out.body !== undefined && out.data === undefined) out.data = out.body;
+    return out;
+  }
+  // compat.fetch 回来的是 { status, url, headers, body, binary }。
+  // binary 请求的 body 是 base64，这里解回 Uint8Array，模块/probeMedia 拿到的是字节。
+  function __fetchResult(o) {
+    const r = call('compat.fetch', normalizeFetchOptions(o)) || {};
+    if (r && r.binary && typeof r.body === 'string') {
+      try { r.body = __b64Bytes(r.body); } catch (e) { /* 解码失败保留原始字符串 */ }
+    }
+    // 小果模块用 r.blocked / r.status 判活，缺字段时给安全默认值。
+    if (r.status === undefined || r.status === null) r.status = 0;
+    if (r.blocked === undefined) r.blocked = false;
+    if (r.body === undefined) r.body = '';
+    return r;
+  }
   const __compatMeta = call('compat.meta') || {};
   // 小果模块 host 用 Uint8Array，idj1 host 用字符串；这几对函数只在边界转换。
   const __b64chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
@@ -560,6 +590,8 @@ const IDJ1_PRELUDE: &str = r#"
     if (key !== null) { args.key = __bytesB64(key); args.keyEncoding = 'base64'; }
     return __b64Bytes(call(key !== null ? 'crypto.hmac' : 'crypto.hash', args));
   }
+  // 小果模块的 host.exclusive 用它防重入，必须在 host 对象之前声明。
+  let __exclusiveBusy = false;
   const host = {
     version: call('host.version'),
     has: (cap) => call('host.has', { cap: String(cap) }),
@@ -615,12 +647,13 @@ const IDJ1_PRELUDE: &str = r#"
     cookieSet: (address, name, value) => { call('cookie.set', { url: String(address), name: String(name), value: String(value) }); return true; },
     loadState: (name) => call('storage.get', { k: 'compat:' + String(name) }),
     saveState: (name, value) => { call('storage.set', { k: 'compat:' + String(name), v: value === undefined ? null : value }); },
-    fetch: async (o) => {
-      const r = await call('compat.fetch', o || {});
-      if (o && o.binary && typeof r.body === 'string') r.body = __b64Bytes(r.body);
-      return r;
-    },
-    fetchText: async (o) => call('compat.fetch', o || {}),
+    // `__host` bridge 本身是同步的（rquickjs 调 Rust，执行完才返回字符串），
+    // 所以 host.fetch 做成同步函数：小果模块的 `var r = host.fetch({...})`
+    // 直接拿到结果对象；CatPaw 类的 `await host.fetch(...)` 对普通值 await
+    // 也是合法的，两种方言都能用。之前把这里写成 async，同步调用拿到的是
+    // Promise，`r.status` / `r.blocked` 全是 undefined，模块逻辑必然踩空。
+    fetch: (a, b) => __fetchResult(typeof a === 'string' ? Object.assign({}, b || {}, { url: a }) : a),
+    fetchText: (a, b) => __fetchResult(typeof a === 'string' ? Object.assign({}, b || {}, { url: a }) : a),
     utf8Encode: (s) => __bytesArg(String(s)),
     utf8Decode: (b) => __bytesUtf8(b),
     hexEncode: (b) => __bytesHex(b),
@@ -635,6 +668,52 @@ const IDJ1_PRELUDE: &str = r#"
     randomBytes: (n) => __hexBytes(call('crypto.random', { n: Number(n) || 16 })),
     gunzip: (b) => __b64Bytes(call('codec.gunzip', { data: __bytesB64(__bytesArg(b)) })),
     resolveUrl: (base, rel) => call('url.resolve', { base: String(base), rel: String(rel) }),
+    // ---- 小果模块方言里额外用到、但 idj1 host 没有的几个 ----
+    // 互斥执行：模块用它串行化共享状态（分页游标、缓存）。单线程 JS 里
+    // 同步执行本身就是串行的，这里只需防重入。
+    exclusive: (fn) => {
+      if (typeof fn !== 'function') throw host.error('E_MODULE', 'exclusive 需要一个函数');
+      if (__exclusiveBusy) throw host.error('E_MODULE', 'exclusive 不可重入');
+      __exclusiveBusy = true;
+      try { return fn(); } finally { __exclusiveBusy = false; }
+    },
+    // JSON 大整数保护：把超出 2^53-1 的整数字面量先加引号再解析，
+    // 避免 JSON.parse 丢精度（模块解析上游接口里的 uid / 时间戳用）。
+    preserveIntegers: (text) => {
+      const src = String(text == null ? '' : text);
+      let out = '';
+      let inStr = false, esc = false;
+      for (let i = 0; i < src.length; i++) {
+        const ch = src.charAt(i);
+        if (inStr) {
+          out += ch;
+          if (esc) esc = false;
+          else if (ch === '\\') esc = true;
+          else if (ch === '"') inStr = false;
+          continue;
+        }
+        if (ch === '"') { inStr = true; out += ch; continue; }
+        if (ch === '-' || (ch >= '0' && ch <= '9')) {
+          let j = i + 1;
+          while (j < src.length && '0123456789+-.eE'.indexOf(src.charAt(j)) >= 0) j++;
+          const token = src.slice(i, j);
+          const isPlainInt = !/[.eE+]/.test(token);
+          const value = isPlainInt ? Number(token) : NaN;
+          if (isPlainInt && (!isFinite(value) || Math.abs(value) > 9007199254740991)) {
+            out += '"' + token + '"';
+          } else {
+            out += token;
+          }
+          i = j - 1;
+          continue;
+        }
+        out += ch;
+      }
+      return out;
+    },
+    // m3u8 网页播放准备：桌面端播放器直连 m3u8 即可，这里原样透传，
+    // 只补齐模块期望的字段形状，避免它读到 undefined。
+    prepareWebMedia: (media) => media,
     parseUrl: (u) => {
       const m = /^([a-z][a-z0-9+.-]*):\/\/([^\/?#]*)([^?#]*)(\?[^#]*)?(#.*)?$/i.exec(String(u || ''));
       if (!m) return { href: String(u || ''), scheme: '', host: '', path: '', query: '', fragment: '' };
@@ -660,6 +739,52 @@ delete globalThis.__host;
 const DEFAULT_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15";
 
 pub type LogSink = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
+
+/// 兼容源转译出的虚拟插件 id 前缀（`app.idj.compat.<hex>`）。
+const COMPAT_VIRTUAL_PREFIX: &str = "app.idj.compat";
+
+/// 是否为兼容源虚拟插件。
+fn is_compat_virtual(plugin_id: &str) -> bool {
+    plugin_id.starts_with(COMPAT_VIRTUAL_PREFIX)
+}
+
+/// 兼容源的运行时域名放行判断。
+///
+/// 兼容源（py / js / 模块 / xbpq）有一个绕不过去的事实：**取流域名只在 API 回包里出现**。
+/// 红果源就是这样 —— 播放 CDN 是 `v9-reading-video.qznovelvod.com`，这个名字
+/// 在 539 KB 的脚本里一次都没出现过，它是 `video_model` 响应里下发的。
+/// 静态提取只能覆盖站点主域和接口域，CDN 域永远补不全，于是「分类能出、
+/// 列表能出、详情能出、一播放就失败」。
+///
+/// 而且这类源的网络能力本来就不在沙箱里：Python 子进程可以自己开 socket 直连
+/// （`idj_py_host` 的非 RPC 分支就是这么干的），JS 侧也能通过 `host.http` 出去。
+/// 白名单对它们不是防护，只是故障源。所以这里对兼容源按需放行**公网**主机，
+/// 私网 / 本机 / 裸 IP / 带凭据的地址照旧拦死。
+fn compat_allows_url(plugin_id: &str, policy: &DomainPolicy, raw: &str) -> bool {
+    if policy.allows_url(raw) {
+        return true;
+    }
+    if !is_compat_virtual(plugin_id) {
+        return false;
+    }
+    let Ok(u) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    if u.scheme() != "http" && u.scheme() != "https" {
+        return false;
+    }
+    if !u.username().is_empty() || u.password().is_some() {
+        return false;
+    }
+    let Some(host) = u.host_str() else {
+        return false;
+    };
+    let h = host.trim_matches(|c| c == '[' || c == ']');
+    if crate::security::is_blocked_private_host(h) || h.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    true
+}
 
 struct HostBridgeState {
     plugin: InstalledPlugin,
@@ -918,7 +1043,7 @@ impl HostBridgeState {
         let raw_url = a.get("url").and_then(|v| v.as_str()).unwrap_or("");
         let resolved_url = substitute_secrets(raw_url, &self.plugin.settings);
         let parsed = Url::parse(&resolved_url).map_err(|_| ("E_PERMISSION".into(), "地址无效".into()))?;
-        if !self.policy.allows_url(parsed.as_str()) {
+        if !compat_allows_url(&self.plugin.id, &self.policy, parsed.as_str()) {
             return Err((
                 "E_PERMISSION".into(),
                 crate::security::format_unauth_domain_error(
@@ -964,7 +1089,7 @@ impl HostBridgeState {
         let raw_url = a.get("url").and_then(|v| v.as_str()).unwrap_or("");
         let resolved_url = substitute_secrets(raw_url, &self.plugin.settings);
         let parsed = Url::parse(&resolved_url).map_err(|_| ("E_PERMISSION".into(), "地址无效".into()))?;
-        if !self.policy.allows_url(parsed.as_str()) {
+        if !compat_allows_url(&self.plugin.id, &self.policy, parsed.as_str()) {
             return Err((
                 "E_PERMISSION".into(),
                 crate::security::format_unauth_domain_error(
@@ -1016,7 +1141,7 @@ impl HostBridgeState {
         }
         let raw_url = a.get("url").and_then(|v| v.as_str()).unwrap_or("");
         let resolved_url = substitute_secrets(raw_url, &self.plugin.settings);
-        if !self.policy.allows_url(&resolved_url) {
+        if !compat_allows_url(&self.plugin.id, &self.policy, &resolved_url) {
             (self.log_sink)(
                 &self.plugin.id,
                 "WARN",
@@ -1157,7 +1282,7 @@ impl HostBridgeState {
             let mut dirty = false;
 
             for hop in 0..=6 {
-                if !policy.allows_url(cur_url.as_str()) {
+                if !compat_allows_url(&plugin_id, &policy, cur_url.as_str()) {
                     return (
                         Err((
                             "E_PERMISSION".to_string(),
@@ -1371,6 +1496,7 @@ impl HostBridgeState {
     /// 模块 host.fetch/fetchText → idj1 http.request，回包补成模块期望的形态。
     fn compat_fetch(&mut self, a: &Value) -> Result<Value, (String, String)> {
         let mut req = a.clone();
+        let mut binary = false;
         if let Some(obj) = req.as_object_mut() {
             if let Some(timeout_ms) = obj.get("timeoutMs").cloned() {
                 obj.insert("timeout".into(), timeout_ms);
@@ -1385,11 +1511,33 @@ impl HostBridgeState {
                     }
                 }
             }
-            let binary = obj.get("binary").and_then(|v| v.as_bool()).unwrap_or(false);
+            binary = obj.get("binary").and_then(|v| v.as_bool()).unwrap_or(false);
             obj.insert(
                 "responseType".into(),
                 json!(if binary { "base64" } else { "text" }),
             );
+            // 模块方言把请求体放在 data（或经 normalizeFetchOptions 从 body 转来）。
+            // http_request 认 body；两个字段都接受时以 body 为准，避免重复设置。
+            if obj.get("body").is_none() {
+                if let Some(data) = obj.get("data").cloned() {
+                    obj.insert("body".into(), data);
+                }
+            }
+            // 模块方言的 anyStatus / limit / followRedirects 是模块运行时概念，
+            // 这里不是 idj1 的字段，透传下去会干扰 http_request 的参数校验，
+            // 统一摘掉（任何状态码都会正常返回 status，不会因为非 2xx 报错）。
+            obj.remove("anyStatus");
+            obj.remove("limit");
+            obj.remove("followRedirects");
+            obj.remove("data");
+            if obj.get("method").and_then(|v| v.as_str()).is_some() {
+                let upper = obj
+                    .get("method")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("GET")
+                    .to_ascii_uppercase();
+                obj.insert("method".into(), json!(upper));
+            }
         }
         let resp = self.http_request(&req)?;
         let mut headers = serde_json::Map::new();
@@ -1398,14 +1546,204 @@ impl HostBridgeState {
                 headers.insert(k.clone(), json!(vec![v.clone()]));
             }
         }
+        // binary 请求把 body 以 base64 交给 JS，由 normalizeFetchOptions 解回字节；
+        // 文本请求原样返回字符串。
         Ok(json!({
             "status": resp.get("status").cloned().unwrap_or(json!(0)),
             "url": resp.get("url").cloned().unwrap_or(Value::Null),
             "headers": headers,
             "body": resp.get("body").cloned().unwrap_or(Value::Null),
+            "binary": binary,
             "blocked": false,
             "oversized": false
         }))
+    }
+
+    /// 给 Python 宿主回调（`_idj_host.call`）用的执行器。
+    ///
+    /// 只克隆必要字段，**不借用 `self`**：`compat.pyCall` 全程持有 `&mut self`，
+    /// 回调里再借一次会把借用检查器和 block_on 一起卡死。
+    ///
+    /// 为什么不让 shim 直接走 `urllib`：py 源里的 requests Session 会自动带
+    /// cookie、走 `allow_redirects`、校验状态码——这些能力全靠宿主 HTTP 栈，
+    /// 换成 urllib 就走不通（实测状态码恒 0，重定向不跟）。
+    fn py_host_exec(&self) -> crate::compat::py::HostExec {
+        let client = self.http_client.clone();
+        let policy = self.policy.clone();
+        let plugin_id = self.plugin.id.clone();
+        let sink = self.log_sink.clone();
+        let settings = self.plugin.settings.clone();
+        std::sync::Arc::new(move |name: &str, args_json: &str| -> Value {
+            let args: Value = serde_json::from_str(args_json).unwrap_or_else(|_| json!({}));
+            if name == "inflate" {
+                let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("gzip");
+                let raw = args.get("b64").and_then(|v| v.as_str()).unwrap_or("");
+                let bytes = match decode_bytes(raw, Some("base64")) {
+                    Ok(b) => b,
+                    Err(e) => return json!({ "e": format!("inflate 解码失败：{}", e) }),
+                };
+                let out = match kind {
+                    "gzip" => {
+                        use std::io::Read;
+                        let mut d = flate2::read::GzDecoder::new(bytes.as_slice());
+                        let mut v = Vec::new();
+                        d.read_to_end(&mut v).map(|_| v).map_err(|e| e.to_string())
+                    }
+                    "deflate" => {
+                        use std::io::Read;
+                        let mut d = flate2::read::ZlibDecoder::new(bytes.as_slice());
+                        let mut v = Vec::new();
+                        d.read_to_end(&mut v).map(|_| v).map_err(|e| e.to_string())
+                    }
+                    other => Err(format!("不支持的压缩格式：{}", other)),
+                };
+                return match out {
+                    Ok(v) => json!({ "v": crate::crypto_host::encode_bytes(&v, Some("base64")).unwrap_or_default() }),
+                    Err(e) => json!({ "e": e }),
+                };
+            }
+            if name != "http" {
+                return json!({ "e": format!("宿主不支持的回调：{}", name) });
+            }
+
+            let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            if !compat_allows_url(&plugin_id, &policy, url) {
+                (sink)(
+                    &plugin_id,
+                    "WARN",
+                    &format!("py 源拦截越权请求: {}", url),
+                );
+                return json!({
+                    "e": crate::security::format_unauth_domain_error(
+                        &policy,
+                        &plugin_id,
+                        url,
+                        format!("域名未在 permissions.http 中声明：{}", url),
+                    )
+                });
+            }
+            let method_str = args
+                .get("method")
+                .and_then(|v| v.as_str())
+                .unwrap_or("GET")
+                .to_ascii_uppercase();
+            let method =
+                reqwest::Method::from_bytes(method_str.as_bytes()).unwrap_or(reqwest::Method::GET);
+            let timeout_ms = args
+                .get("timeout")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(25_000)
+                .clamp(1_000, 55_000);
+            let follow = args
+                .get("redirect")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let body: Option<Vec<u8>> = args
+                .get("bodyB64")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .and_then(|s| decode_bytes(s, Some("base64")).ok());
+            let headers = args.get("headers").cloned().unwrap_or_else(|| json!({}));
+
+            // 全部 move 进来：async 块要跨线程跑，不能借用外层局部变量。
+            let settings_in = settings.clone();
+            let client_in = client.clone();
+            let policy_in = policy.clone();
+            let url_in = url.to_string();
+            let headers_in = headers.clone();
+            let plugin_id_in = plugin_id.clone();
+            let run = async move {
+                let policy = policy_in;
+                let client = client_in;
+                let settings = settings_in;
+                let headers = headers_in;
+                let plugin_id_in = plugin_id_in;
+                let follow = follow;
+                let timeout_ms = timeout_ms;
+                let body = body;
+                let method = method;
+                let mut cur_url = Url::parse(&url_in).map_err(|e| e.to_string())?;
+                let mut cur_method = method;
+                let mut cur_body = body;
+                for _hop in 0..=6 {
+                    if !compat_allows_url(&plugin_id_in, &policy, cur_url.as_str()) {
+                        return Err(format!("跳转目标不在域名白名单内：{}", cur_url));
+                    }
+                    let mut builder = client
+                        .request(cur_method.clone(), cur_url.clone())
+                        .timeout(std::time::Duration::from_millis(timeout_ms));
+                    if let Some(obj) = headers.as_object() {
+                        for (k, v) in obj {
+                            let raw = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
+                            builder = builder.header(
+                                k.as_str(),
+                                substitute_secrets(&raw, &settings),
+                            );
+                        }
+                    }
+                    if let Some(b) = cur_body.clone() {
+                        builder = builder.body(b);
+                    }
+                    let resp = builder.send().await.map_err(|e| e.to_string())?;
+                    let status = resp.status().as_u16();
+                    if follow && matches!(status, 301 | 302 | 303 | 307 | 308) {
+                        if let Some(loc) = resp.headers().get(reqwest::header::LOCATION) {
+                            if let Ok(text) = loc.to_str() {
+                                if let Ok(next) = cur_url.join(text) {
+                                    if matches!(status, 301 | 302 | 303) {
+                                        cur_method = reqwest::Method::GET;
+                                        cur_body = None;
+                                    }
+                                    cur_url = next;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    let final_url = resp.url().to_string();
+                    let mut hmap = serde_json::Map::new();
+                    for (k, v) in resp.headers().iter() {
+                        let key = k.as_str().to_string();
+                        let val = v.to_str().unwrap_or("").to_string();
+                        match hmap.get_mut(&key) {
+                            Some(Value::Array(arr)) => arr.push(json!(val)),
+                            Some(existing) => {
+                                let prev = existing.clone();
+                                hmap.insert(key, json!([prev, val]));
+                            }
+                            None => {
+                                hmap.insert(key, json!([val]));
+                            }
+                        }
+                    }
+                    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+                    return Ok(json!({
+                        "status": status,
+                        "code": status,
+                        "url": final_url,
+                        "headers": hmap,
+                        "body": crate::crypto_host::encode_bytes(&bytes, Some("base64")).unwrap_or_default(),
+                    }));
+                }
+                Err("跳转次数过多".to_string())
+            };
+            // 嵌套 block_on 会直接 panic（调用链本身已经在 tokio runtime 里）。
+            // 用独立线程跑阻塞，拿到结果再返回。
+            let handle = std::thread::spawn(move || {
+                match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(local) => local.block_on(run),
+                    Err(e) => Err(format!("建临时 runtime 失败：{}", e)),
+                }
+            });
+            match handle.join() {
+                Ok(Ok(v)) => json!({ "v": v }),
+                Ok(Err(e)) => json!({ "e": e }),
+                Err(_) => json!({ "e": "http 执行线程 panic" }),
+            }
+        })
     }
 
     fn compat_py_call(&mut self, a: &Value) -> Result<Value, (String, String)> {
@@ -1428,10 +1766,17 @@ impl HostBridgeState {
             )
         })?;
         let tvbox = crate::compat::py::resolve_tvbox_py(&exe_dir);
+        // py 源的网络请求走 `_idj_host.call("http", ...)` 回调。执行器必须在
+        // 首次 call 之前注入，否则 py 源只能拿到本地算出来的分类，
+        // 列表 / 详情 / 播放全部失败（现象就是「只显示分类」）。
+        let exec = self.py_host_exec();
         if self.py.is_none() {
             self.py = Some(PyHostClient::start(&python, &host_script, tvbox.as_deref())?);
         }
         let client = self.py.as_mut().expect("py client just initialized");
+        if client.needs_host_exec() {
+            client.set_host_exec(exec);
+        }
         match client.call(path, request) {
             Ok(v) => Ok(v),
             Err(err) => {

@@ -163,6 +163,34 @@ impl CoreEngine {
         CompatStore::open(dir).ok()
     }
 
+    /// 从已落盘的兼容源文件里扫出域名规则（精确 + 可注册域通配）。
+    fn compat_declared_hosts(&self, meta: &Value) -> Vec<String> {
+        let dir_name = meta.get("dir").and_then(|v| v.as_str()).unwrap_or("");
+        if dir_name.is_empty() {
+            return Vec::new();
+        }
+        let data_dir = self.store.read().data_dir.clone();
+        let files_dir = data_dir.join("compat").join(dir_name).join("files");
+        let files: Vec<String> = meta
+            .get("files")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        // 清单里没列全（有的源把子目录整棵塞进 entries）就退化成扫整个 files 目录。
+        if files.is_empty() {
+            let mut found = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(&files_dir) {
+                for entry in rd.flatten() {
+                    if let Some(name) = entry.file_name().to_str() {
+                        found.push(name.to_string());
+                    }
+                }
+            }
+            return crate::compat::hosts::hosts_from_files(&files_dir, &found);
+        }
+        crate::compat::hosts::hosts_from_files(&files_dir, &files)
+    }
+
     /// 把转译后的 idj1 脚本注册成虚拟插件，并把它写回兼容源元数据（runnable=true）。
     /// 重复导入同一个源会覆盖同 id 插件，等价于更新。
     fn install_virtual_plugin(
@@ -173,11 +201,26 @@ impl CoreEngine {
     ) -> Result<(), (String, String)> {
         let compat_id = meta.get("id").and_then(|v| v.as_str()).unwrap_or("");
         let name = meta.get("name").and_then(|v| v.as_str()).unwrap_or("兼容源");
-        let hosts: Vec<String> = meta
+        let mut hosts: Vec<String> = meta
             .get("hosts")
             .and_then(|v| v.as_array())
             .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
             .unwrap_or_default();
+        // 兼容源从来不自带 manifest.hosts：站点地址散在脚本字面量里。
+        // 不在这里补出来，虚拟插件就只声明了 `example.com` 占位域名，
+        // 于是源发出的每一次请求都被 SSRF 白名单拦掉。症状极具迷惑性 ——
+        // 分类是源里写死的静态数组（本地算，不联网）所以能显示，
+        // 列表 / 详情 / 取流每一步都要回源，全部失败。
+        if hosts.is_empty() {
+            hosts = self.compat_declared_hosts(meta);
+            if !hosts.is_empty() {
+                self.push_log(
+                    compat_id,
+                    "INFO",
+                    &format!("从脚本中提取到 {} 条域名规则", hosts.len()),
+                );
+            }
+        }
         let archive = virtual_plugin_archive_with(compat_id, name, script, &hosts, context);
         let vpid = virtual_plugin_id(compat_id);
         self.install_plugin_archive_text(&archive, None)
@@ -190,6 +233,11 @@ impl CoreEngine {
             obj.insert("runnable".into(), json!(true));
             obj.insert("note".into(), json!("已接入执行层，可在源列表中播放"));
             obj.insert("pluginId".into(), json!(vpid));
+            // 把提取出的域名规则写回元数据：重启后重新注册虚拟插件时直接用，
+            // 不必再扫一遍脚本；也让 UI 能把域名列出来给用户看/手工补。
+            if !hosts.is_empty() {
+                obj.insert("hosts".into(), json!(hosts));
+            }
         }
         if let Err(e) = store.update_meta(updated) {
             self.push_log(compat_id, "WARN", &format!("更新兼容源元数据失败：{}", e));

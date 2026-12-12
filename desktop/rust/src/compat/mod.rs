@@ -9,6 +9,7 @@
 //! Swift / Kotlin 两份，然后用 `detect_golden.json` 对拍。
 
 pub mod detect;
+pub mod hosts;
 pub mod ids;
 pub mod py;
 pub mod runtime;
