@@ -1109,7 +1109,14 @@ impl CoreEngine {
                     proxied_url,
                     format: if is_hls { "hls".into() } else { format },
                     headers,
-                    key: mpv_cenc_key.or(raw_key),
+                    // 只下发**形状合法**的 CENC 密钥，不写 `mpv_cenc_key.or(raw_key)`。
+                    //
+                    // `raw_key` 里还混着 HLS 的 `#EXT-X-KEY` AES-128 密钥，以及各种
+                    // 自定义非 hex 串。HLS 的密钥由 mpv 自己从 m3u8 里解出来，再往
+                    // `demuxer-lavf-o` 塞一个 `decryption_key=` 只会让它拿错的 key 去
+                    // 试 mov 解密。反正 Dart 侧只对 32 位 hex 拼这个选项、形状不对的
+                    // 会被丢掉 —— 与其让下游猜，不如这里就不给。
+                    key: mpv_cenc_key,
                     proxy: proxy_cfg,
                 });
             }
