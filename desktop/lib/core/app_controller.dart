@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
@@ -64,6 +65,16 @@ class AppController extends ChangeNotifier {
   Timer? _toastTimer;
   String? _activeStreamUrl;
   Map<String, String> _activeStreamHeaders = const {};
+
+  /// 当前片源的 CENC 内容密钥（32 位十六进制，空串=明文）。
+  ///
+  /// 这个值只在 `_configureMpvProperties` 里用，落到 mpv 的
+  /// `demuxer-lavf-o=...,decryption_key=<hex>`，由 FFmpeg 的 mov 解复用器
+  /// 边读边解。**不要**改回 iDuanJu 自带的代理解密：那条路要先把整片拉完
+  /// 再原地解密，既没有 Range 也没法 seek，切集必然超时。
+  String _activeStreamKey = '';
+
+  static final RegExp _cencKeyPattern = RegExp(r'^[0-9a-f]{32}$');
   static const MethodChannel _floatingChannel = MethodChannel('app.iduanju/floating_player');
 
   // Overlay Detail & Actor Profile pages (preserves underlying tab scroll position)
@@ -588,7 +599,13 @@ class AppController extends ChangeNotifier {
     } catch (_) {}
   }
 
-  Future<void> _configureMpvProperties({required bool useHardware}) async {
+  /// 下发 mpv 播放属性。
+  ///
+  /// [cencKey] 非空且形如 32 位十六进制时，会被拼进 `demuxer-lavf-o` 交给 FFmpeg 的
+  /// mov 解复用器做**流式** CENC 解密。**每次 open 之前都要重新调一次**：mpv 的
+  /// 属性在同一个 Player 实例上是粘的，上一集是加密源、这一集是明文源时，
+  /// 不重设就会把上一集的 `decryption_key` 带过来。
+  Future<void> _configureMpvProperties({required bool useHardware, String cencKey = ''}) async {
     try {
       final platform = videoPlayer.platform;
       if (platform is NativePlayer) {
@@ -609,7 +626,39 @@ class AppController extends ChangeNotifier {
         await _setMpvProp(platform, 'demuxer-readahead-secs', '30');
         await _setMpvProp(platform, 'network-timeout', '30');
         const lavfReconnect = 'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=3';
-        await _setMpvProp(platform, 'demuxer-lavf-o', lavfReconnect);
+        final demuxerOpts = StringBuffer(lavfReconnect);
+        final key = cencKey.trim().toLowerCase();
+        if (key.isNotEmpty) {
+          if (_cencKeyPattern.hasMatch(key)) {
+            // CENC 片源：把内容密钥直接交给 FFmpeg 的 mov 解复用器。
+            //
+            // FFmpeg 读到 `stsd/encv/sinf/schi/tenc` 后会用 `decryption_key` 对
+            // `senc` 里每个 sample 的 IV 做 AES-CTR 就地解密 —— 只解当前正在读的
+            // 那几个 sample，Range 请求照常，首字节是即时的，seek 也是即时的。
+            // guoappxp 的 `demuxer-lavf-o` 里最后一条就是这个。
+            demuxerOpts.write(',decryption_key=$key');
+          } else {
+            // 密钥形状不对（源给了非 32 位 hex）时宁可当明文试，也不要往 mpv 传垃圾，
+            // 否则 lavf 会把整个 open 失败掉，报错信息还完全指不到源。
+            debugPrint('[mpv] 忽略形状非法的 CENC 密钥: $cencKey');
+          }
+        }
+        // 三段是给 lavf 的探测/协议开关（实测用 libmpv 2 逐项验过，均非必需但不害）：
+        //   `strict=experimental` —— mov 解复用器允许非规范结构（CENC 片源的
+        //       `sinf/senc` 常被标成 free/skip，严格模式会直接判成非法）；
+        //   `allowed_extensions=ALL` —— 红果的 CDN 地址是
+        //       `https://host/<hex>/<hex>/video/tos/cn/...?a=..&...`，**没有 .mp4 扩展名**；
+        //   `protocol_whitelist=[…,crypto,…]` —— 加密片源必须显式放行 `crypto`。
+        //
+        // ⚠ `protocol_whitelist` 里的逗号必须转义成 `\,`。
+        // `demuxer-lavf-o` 是 mpv 的 OPT_KEYVALUELIST，按**逗号**切 key=value；
+        // 裸写 `[http,https,tls,crypto,…]` 会被切碎，实测 readback 变成
+        //   `protocol_whitelist=http,https,tcp,tls,crypto,data,file`
+        // 即方括号消失、只剩第一个值生效，后面的 `crypto` 变成**没有值的裸 key**。
+        // （`mpv_set_property_string` 传裸 `[],` 虽然 rc=0 但同样被切碎）
+        demuxerOpts.write(',strict=experimental,allowed_extensions=ALL');
+        demuxerOpts.write(',protocol_whitelist=[http\\,https\\,tcp\\,tls\\,crypto\\,data\\,file]');
+        await _setMpvProp(platform, 'demuxer-lavf-o', demuxerOpts.toString());
         await _setMpvProp(platform, 'stream-lavf-o', lavfReconnect);
       }
     } catch (_) {}
@@ -771,7 +820,7 @@ class AppController extends ChangeNotifier {
     usingSoftwareFallback = true;
     playerBuffering = true;
     notifyListeners();
-    await _configureMpvProperties(useHardware: false);
+    await _configureMpvProperties(useHardware: false, cencKey: _activeStreamKey);
     if (_disposed || gen != _playGen) return;
     _openingVideo = true;
     _awaitingOpenResult = false;
@@ -876,7 +925,7 @@ class AppController extends ChangeNotifier {
       await videoPlayer.stop();
     } catch (_) {}
     // Restore preferred hardware decode for the fresh stream
-    await _configureMpvProperties(useHardware: settings.hardwareDecode);
+    await _configureMpvProperties(useHardware: settings.hardwareDecode, cencKey: _activeStreamKey);
   }
 
   Future<dynamic> _handleFloatingMethodCall(MethodCall call) async {

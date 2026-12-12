@@ -862,7 +862,7 @@ extension AppControllerSourcesExt on AppController {
     }
     notifyListeners();
     if (hwChanged) {
-      unawaited(_configureMpvProperties(useHardware: next.hardwareDecode));
+      unawaited(_configureMpvProperties(useHardware: next.hardwareDecode, cencKey: _activeStreamKey));
     }
     if (!next.enableTelegram && activeTab == NavTab.telegram) {
       setTab(NavTab.home);

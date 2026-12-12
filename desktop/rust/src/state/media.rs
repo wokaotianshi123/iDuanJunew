@@ -1066,7 +1066,29 @@ impl CoreEngine {
                 let is_remote_http = lower_u.starts_with("http://") || lower_u.starts_with("https://");
                 let already_local =
                     lower_u.starts_with("http://127.0.0.1:") || lower_u.starts_with("http://localhost:");
-                let proxied_url = if is_remote_http && !already_local {
+
+                // CENC 片源：把密钥交给播放器（mpv/FFmpeg 的 mov 解复用器），
+                // **不**经过本机 loopback 代理。
+                //
+                // 走代理时的 `fetch_or_decrypt_cenc` 是「整片 GET → 内存里原地解密 →
+                // 再吐给播放器」：没有 Range、首字节要等 12~17MB 拉完、seek 无处可去，
+                // 切集必然撞上读超时（表现就是「第 1 集能放，第 2 集黑屏」）。
+                // 交给 FFmpeg 则是按 sample 边读边解，Range 与 seek 都是原生行为，
+                // 清晰度也和源给的完全一致。guoappxp 的做法就是在 mpv 上设
+                // `demuxer-lavf-o=…,decryption_key=<hex>` 并把真实 CDN 地址直接喂给 mpv。
+                //
+                // 只认 32 位十六进制：FFmpeg 的 `decryption_key` 就是这个格式，
+                // 形状不对时宁可退回代理那条路（宁愿慢，也不要 open 直接失败）。
+                let mpv_cenc_key = cenc_key
+                    .as_deref()
+                    .map(|k| k.trim().to_ascii_lowercase())
+                    .filter(|k| k.len() == 32 && k.bytes().all(|b| b.is_ascii_hexdigit()));
+
+                let proxied_url = if mpv_cenc_key.is_some() && is_remote_http && !already_local {
+                    // 留空：Dart 侧 `StreamItem.playableUrl` 会回落到 `url`，
+                    // mpv 拿到的是真实 CDN 地址 + `decryption_key`。
+                    None
+                } else if is_remote_http && !already_local {
                     Some(self.proxy.register_stream(ProxyTicket {
                         url: url.clone(),
                         headers: headers.clone(),
@@ -1087,7 +1109,7 @@ impl CoreEngine {
                     proxied_url,
                     format: if is_hls { "hls".into() } else { format },
                     headers,
-                    key: raw_key,
+                    key: mpv_cenc_key.or(raw_key),
                     proxy: proxy_cfg,
                 });
             }

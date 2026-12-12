@@ -701,12 +701,25 @@ class StreamItem {
   final String format;
   final Map<String, String> headers;
 
+  /// CENC 内容密钥（32 位十六进制）。
+  ///
+  /// 官方免费短剧一类的源在 `play()` 里直接给 `decryptionKey`，片源本身是
+  /// ISO/IEC 23001-7 `cenc` 加密的 MP4。这里**不在本地解密**：把这个值交给
+  /// mpv 的 `demuxer-lavf-o=decryption_key=`，由 FFmpeg 的 mov 解复用器边读边解。
+  /// 理由有三条：
+  ///   1. 整片解密要先拉完 12~17MB 才吐首字节，切集必然超过读超时；
+  ///   2. 整片解密拿不到 Range，播放器没法 seek；
+  ///   3. FFmpeg 走的是同一份密钥，清晰度和源给的完全一致（1080p 就是 1080p）。
+  /// 空串表示明文片源。
+  final String key;
+
   const StreamItem({
     required this.name,
     required this.url,
     this.proxiedUrl,
     required this.format,
     required this.headers,
+    this.key = '',
   });
 
   String get playableUrl => (proxiedUrl != null && proxiedUrl!.isNotEmpty) ? proxiedUrl! : url;
@@ -717,6 +730,7 @@ class StreamItem {
     proxiedUrl: j['proxiedUrl']?.toString(),
     format: (j['format'] ?? 'mp4').toString(),
     headers: ((j['headers'] as Map?) ?? const {}).map((k, v) => MapEntry(k.toString(), v.toString())),
+    key: (j['key'] ?? '').toString().trim().toLowerCase(),
   );
 }
 
