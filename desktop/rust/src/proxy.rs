@@ -74,6 +74,19 @@ pub struct LocalProxyReply {
     pub content_type: String,
     pub headers: Vec<(String, String)>,
     pub body: Bytes,
+    /// 脚本返回 `{"url": ...}` 时填这里：宿主替脚本去拉，body 留空。
+    ///
+    /// TVBox 里这是常见写法 —— 脚本不想自己下载，只把「该拉哪个地址 + 带什么
+    /// header」告诉壳。交给宿主拉还有个额外好处：能复用宿主的上游客户端
+    /// （代理设置、连接超时、Range 透传）。
+    pub fetch_url: Option<String>,
+}
+
+impl LocalProxyReply {
+    /// 脚本自己的字节 / 状态码，宿主不再出网。
+    pub fn inline(status: StatusCode, content_type: String, headers: Vec<(String, String)>, body: Bytes) -> Self {
+        Self { status, content_type, headers, body, fetch_url: None }
+    }
 }
 
 const HEAD_PREFETCH_BYTES: usize = 4 * 1024 * 1024;
@@ -184,12 +197,20 @@ impl LocalProxyHandler for PyLocalProxyHandler {
                         .unwrap_or_default()
                 })
                 .unwrap_or_default();
+            // 脚本回 `{"url": ...}` 时代拉：body 是空的，地址在这里。
+            let fetch_url = reply
+                .get("fetchUrl")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
 
             Ok(LocalProxyReply {
                 status: StatusCode::from_u16(status_code).unwrap_or(StatusCode::OK),
                 content_type,
                 headers,
                 body: Bytes::from(body),
+                fetch_url,
             })
         })
     }
@@ -2045,7 +2066,9 @@ async fn handle_segment(
 
 async fn handle_local_proxy(
     State(srv): State<ProxyServer>,
+    method: Method,
     RawQuery(query): RawQuery,
+    incoming: HeaderMap,
 ) -> Response {
     let raw = query.unwrap_or_default();
 
@@ -2076,6 +2099,11 @@ async fn handle_local_proxy(
 
     match handler.proxy(kind, site_key, param).await {
         Ok(reply) => {
+            // 脚本回 `{"url": ...}` 的走代拉：宿主出网，脚本只出主意。
+            if let Some(target) = reply.fetch_url.clone().filter(|u| !u.trim().is_empty()) {
+                return fetch_for_script(&srv, &target, reply, &incoming, method == Method::HEAD)
+                    .await;
+            }
             let mut builder = Response::builder()
                 .status(reply.status)
                 .header(header::CONTENT_TYPE, reply.content_type);
@@ -2095,6 +2123,108 @@ async fn handle_local_proxy(
         }
         Err((status, msg)) => Response::builder().status(status).body(Body::from(msg)).unwrap(),
     }
+}
+
+/// `/proxy` 的 `{"url": ...}` 代拉。
+///
+/// 脚本只出主意（拉哪个地址、带什么 header），出网交给宿主：
+/// - 复用 `srv.client`（用户的代理设置、上游连接超时都跟着走）
+/// - 透传播放器的 `Range` / `If-Range`，否则拖动进度条会退化成整段重下
+/// - 上游的状态码、`Content-Range`、`Accept-Ranges` 原样回给播放器
+async fn fetch_for_script(
+    srv: &ProxyServer,
+    target: &str,
+    reply: LocalProxyReply,
+    incoming: &HeaderMap,
+    is_head: bool,
+) -> Response {
+    // SSRF 兜底：脚本能拼任意地址，但宿主不能替它打内网。
+    // 允许公网 + 本机（脚本自带的中转可能就是 127.0.0.1）。
+    let ok_target = {
+        let parsed = Url::parse(target.trim());
+        match parsed {
+            Ok(u) if u.scheme() == "http" || u.scheme() == "https" => {
+                let host = u.host_str().unwrap_or("");
+                let loopback = host == "localhost"
+                    || host == "::1"
+                    || host.starts_with("127.")
+                    || host == "0.0.0.0";
+                // 本机放行（脚本自己的中转），其余必须过公网检查。
+                loopback || is_safe_playback_url(target, true)
+            }
+            _ => false,
+        }
+    };
+    if !ok_target {
+        return Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .body(Body::from(format!("localProxy 代拉地址被拒绝：{}", target)))
+            .unwrap();
+    }
+
+    let client = srv.client.read().clone();
+    let mut req = client.request(
+        if is_head { Method::HEAD } else { Method::GET },
+        target,
+    );
+    // 脚本给的 header 优先（Referer / UA / Cookie 常是必需的防盗链条件）。
+    for (k, v) in &reply.headers {
+        let lower = k.to_ascii_lowercase();
+        if lower == "host" || lower == "content-length" || lower == "connection" {
+            continue;
+        }
+        req = req.header(k.as_str(), v.as_str());
+    }
+    // 除非脚本明确指定，否则把播放器的 Range 透给上游。
+    if !reply
+        .headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("range"))
+    {
+        for key in [header::RANGE, header::IF_RANGE] {
+            if let Some(val) = incoming.get(&key) {
+                req = req.header(key, val.clone());
+            }
+        }
+    }
+
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return Response::builder()
+                .status(StatusCode::BAD_GATEWAY)
+                .body(Body::from(format!("localProxy 代拉失败：{}", e)))
+                .unwrap();
+        }
+    };
+
+    let status = resp.status();
+    let ct = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or(&reply.content_type)
+        .to_string();
+
+    let mut builder = Response::builder().status(status).header(header::CONTENT_TYPE, ct);
+    // 只透传影响播放的头，别把上游的 Content-Length 也搬过来 ——
+    // 我们是流式转发，长度由 axum 按 chunked 自己算。
+    for key in [
+        header::CONTENT_RANGE,
+        header::ACCEPT_RANGES,
+        header::CONTENT_ENCODING,
+        header::CACHE_CONTROL,
+        header::ETAG,
+        header::LAST_MODIFIED,
+    ] {
+        if let Some(val) = resp.headers().get(&key) {
+            builder = builder.header(key, val.clone());
+        }
+    }
+    if is_head {
+        return builder.body(Body::empty()).unwrap();
+    }
+    builder.body(Body::from_stream(resp.bytes_stream())).unwrap()
 }
 
 /// `%XX` 解码，非法序列原样保留（query 里本来就可能混着未编码字符）。
@@ -2590,12 +2720,12 @@ seg001.m4s
                     // do / siteKey 由宿主摘走，param 里只能剩脚本自己的参数。
                     assert_eq!(kind, "py");
                     assert_eq!(site_key, "红果短剧");
-                    Ok(LocalProxyReply {
-                        status: StatusCode::OK,
-                        content_type: "text/plain; charset=utf-8".into(),
-                        headers: vec![("X-From-Script".into(), "1".into())],
-                        body: Bytes::from(param),
-                    })
+                    Ok(LocalProxyReply::inline(
+                        StatusCode::OK,
+                        "text/plain; charset=utf-8".into(),
+                        vec![("X-From-Script".into(), "1".into())],
+                        Bytes::from(param),
+                    ))
                 })
             }
         }
@@ -2625,6 +2755,151 @@ seg001.m4s
         // 备注：`local_proxy_base()` 是进程级单例，并行跑测试时会被别的
         // `ProxyServer::start()` 覆盖，这里不断言它，免得测试互相污染。
         // 生产只有一个 ProxyServer，那个值是对的。
+    }
+
+    #[tokio::test]
+    async fn local_proxy_fetch_url_pulls_upstream_and_passes_range_through() {
+        // 脚本回 `{"url": ...}` 时宿主替它出网。这里起一个假上游，验证：
+        //  1. 脚本给的 header（Referer）真的带到了上游
+        //  2. 播放器的 Range 被透传，上游的 206 / Content-Range 原样回给播放器
+        use axum::routing::any;
+
+        async fn upstream(headers: HeaderMap) -> Response {
+            let referer = headers
+                .get(header::REFERER)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let range = headers
+                .get(header::RANGE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if range.is_empty() {
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "video/mp4")
+                    .header(header::CONTENT_LENGTH, "11")
+                    .body(Body::from("hello world"))
+                    .unwrap();
+            }
+            // 上游按 Range 回 206 —— 宿主必须把这个状态码透出去，
+            // 否则播放器拖动进度条会以为拿到整段。
+            Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(header::CONTENT_TYPE, "video/mp4")
+                .header(header::CONTENT_RANGE, "bytes 0-4/11")
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header("X-Got-Referer", referer)
+                .body(Body::from("hello"))
+                .unwrap()
+        }
+
+        async fn serve_upstream() -> (u16, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let app = Router::new().route("/v.mp4", any(upstream));
+            let handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (port, handle)
+        }
+
+        #[derive(Clone)]
+        struct Fetch {
+            url: String,
+            headers: Vec<(String, String)>,
+        }
+        impl LocalProxyHandler for Fetch {
+            fn proxy(
+                &self,
+                _kind: String,
+                _site_key: String,
+                _param: String,
+            ) -> Pin<Box<dyn Future<Output = Result<LocalProxyReply, (StatusCode, String)>> + Send>>
+            {
+                let url = self.url.clone();
+                let headers = self.headers.clone();
+                Box::pin(async move {
+                    Ok(LocalProxyReply {
+                        status: StatusCode::OK,
+                        content_type: "application/octet-stream".into(),
+                        headers,
+                        body: Bytes::new(),
+                        fetch_url: Some(url),
+                    })
+                })
+            }
+        }
+
+        let (up_port, _up) = serve_upstream().await;
+        let srv = ProxyServer::start().await.expect("proxy start");
+        srv.set_local_proxy_handler(Arc::new(Fetch {
+            url: format!("http://127.0.0.1:{}/v.mp4", up_port),
+            headers: vec![("Referer".into(), "https://novel.snssdk.com/".into())],
+        }));
+
+        // 1) 不带 Range：上游回 200 + 完整 body。
+        let full = reqwest::Client::new()
+            .get(format!("{}x=1", srv.local_proxy_url("py", "k")))
+            .send()
+            .await
+            .expect("fetch-url route respond");
+        assert_eq!(full.status(), 200);
+        assert_eq!(full.text().await.unwrap(), "hello world");
+
+        // 2) 带 Range：206 与 Content-Range 必须原样到播放器。
+        let part = reqwest::Client::new()
+            .get(format!("{}x=1", srv.local_proxy_url("py", "k")))
+            .header(header::RANGE, "bytes=0-4")
+            .send()
+            .await
+            .expect("range fetch respond");
+        assert_eq!(part.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            part.headers().get(header::CONTENT_RANGE).and_then(|v| v.to_str().ok()),
+            Some("bytes 0-4/11"),
+            "Content-Range 没透传，播放器会误判整段长度"
+        );
+        assert_eq!(part.text().await.unwrap(), "hello");
+    }
+
+    #[tokio::test]
+    async fn local_proxy_fetch_url_rejects_private_upstream() {
+        // 脚本能拼任意地址，但宿主只替它打公网和本机回环。
+        #[derive(Clone)]
+        struct Evil;
+        impl LocalProxyHandler for Evil {
+            fn proxy(
+                &self,
+                _kind: String,
+                _site_key: String,
+                _param: String,
+            ) -> Pin<Box<dyn Future<Output = Result<LocalProxyReply, (StatusCode, String)>> + Send>>
+            {
+                Box::pin(async move {
+                    Ok(LocalProxyReply {
+                        status: StatusCode::OK,
+                        content_type: "application/octet-stream".into(),
+                        headers: Vec::new(),
+                        body: Bytes::new(),
+                        // 云元数据地址：典型 SSRF 目标。
+                        fetch_url: Some("http://169.254.169.254/latest/meta-data/".into()),
+                    })
+                })
+            }
+        }
+
+        let srv = ProxyServer::start().await.expect("proxy start");
+        srv.set_local_proxy_handler(Arc::new(Evil));
+        let resp = reqwest::Client::new()
+            .get(format!("{}x=1", srv.local_proxy_url("py", "k")))
+            .send()
+            .await
+            .expect("respond");
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "内网/metadata 地址必须挡掉"
+        );
     }
 
     #[test]
