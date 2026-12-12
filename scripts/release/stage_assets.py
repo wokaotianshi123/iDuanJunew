@@ -106,17 +106,37 @@ def verify_ios(directory: pathlib.Path, expect_version: str = "") -> dict:
     return {"version": version, "build": build, "files": [ipa]}
 
 
+def expected_android_package(root: pathlib.Path | None = None) -> str:
+    """从 `android/app/build.gradle.kts` 读 applicationId，别在脚本里硬编码。
+
+    包名改过一次（`app.iduanju` → `com.iduanjunew.app`），当时这个正则没跟着改，
+    校验恒定失败。读构建配置是唯一不会漂的来源。
+    """
+    build = (root or pathlib.Path(__file__).resolve().parent.parent.parent) / "android/app/build.gradle.kts"
+    try:
+        text = build.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    match = re.search(r'^\s*applicationId\s*=\s*"([^"]+)"', text, re.MULTILINE)
+    return match.group(1) if match else ""
+
+
 def verify_android(directory: pathlib.Path, badging_path: pathlib.Path,
                    expect_version: str = "") -> dict:
     if not badging_path.is_file():
         fail(f"缺少 aapt badging 输出：{badging_path}（发布环节的 APK 校验步骤必须先跑）")
     badging = badging_path.read_text(encoding="utf-8", errors="replace")
+    package = expected_android_package()
+    # 包名读不到就退回「任意合法 applicationId」——不要因为脚本自身读不到
+    # 构建配置就把正常发布卡死，包名一致性另有 version.py --check 兜。
+    name_pattern = rf"{re.escape(package)}" if package else r"[A-Za-z][\w.]*"
     match = re.search(
-        r"package: name='app\.iduanju' versionCode='(\d+)' versionName='([\d.]+)-android'",
+        rf"package: name='{name_pattern}' versionCode='(\d+)' versionName='([\d.]+)-android'",
         badging,
     )
     if not match:
-        fail(f"APK 包名/版本不符合预期：{badging[:300]}")
+        hint = f"（期望包名 {package}）" if package else ""
+        fail(f"APK 包名/版本不符合预期{hint}：{badging[:300]}")
     code, version = match.groups()
     if expect_version and version != expect_version:
         fail(f"包内版本 {version} 与本次发布版本 {expect_version} 不一致：构建时没有写入版本号")

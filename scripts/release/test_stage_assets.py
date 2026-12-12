@@ -26,6 +26,18 @@ for _stream in (sys.stdout, sys.stderr):
 
 HERE = pathlib.Path(__file__).resolve().parent
 SCRIPT = pathlib.Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else HERE / "stage_assets.py"
+sys.path.insert(0, str(HERE))
+# fixture 的包名和校验脚本共用同一个来源（android/app/build.gradle.kts），
+# 否则包名一改，测试会「因为 fixture 还写老包名而失败」，指错方向。
+from stage_assets import expected_android_package  # noqa: E402
+
+# fixture 与真实构建配置必须同源。读不到 applicationId 说明仓库结构变了，
+# 这时任何「包名不符」的失败都不可信，先在这里叫停。
+_DETECTED_PACKAGE = expected_android_package()
+if not _DETECTED_PACKAGE:
+    print("读不到 android/app/build.gradle.kts 的 applicationId，无法构造 APK fixture")
+    raise SystemExit(2)
+ANDROID_PACKAGE = _DETECTED_PACKAGE
 
 
 def first_line(text: str) -> str:
@@ -75,8 +87,8 @@ def make_windows(path: pathlib.Path, drop: str = "") -> None:
 
 def make_apk_badging(path: pathlib.Path, version: str) -> None:
     path.write_text(
-        "package: name='com.iduanjunew.app' versionCode='%s' versionName='%s-android'\n"
-        "sdkVersion:'26'\ntargetSdkVersion:'34'\n" % (BUILD, version),
+        "package: name='%s' versionCode='%s' versionName='%s-android'\n"
+        "sdkVersion:'26'\ntargetSdkVersion:'34'\n" % (ANDROID_PACKAGE, BUILD, version),
         encoding="utf-8",
     )
 
