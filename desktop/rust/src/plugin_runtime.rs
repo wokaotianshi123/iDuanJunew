@@ -668,6 +668,16 @@ const IDJ1_PRELUDE: &str = r#"
     randomBytes: (n) => __hexBytes(call('crypto.random', { n: Number(n) || 16 })),
     gunzip: (b) => __b64Bytes(call('codec.gunzip', { data: __bytesB64(__bytesArg(b)) })),
     resolveUrl: (base, rel) => call('url.resolve', { base: String(base), rel: String(rel) }),
+    // 小果模块方言的 HTML 入口是**顶层** `host.parseHtml(text)`，不是 idj1 的
+    // `host.html.parse`。两者返回同一棵 {tag, attrs, text, children[]} 树，
+    // 所以这里直接转调，不复制实现。
+    // 不补这一条时，模块里 `host.parseHtml(...)` 是 undefined，
+    // 报的是 `[E_INTERNAL] host.parseHtml is not a function` —— 分类能出
+    // （静态数组，不解析页面），列表/详情全军覆没，看起来像"站点改版"。
+    parseHtml: (text, baseUrl) => node(call('html.parse', {
+      text: text == null ? '' : String(text),
+      base: baseUrl ? String(baseUrl) : ''
+    })),
     // ---- 小果模块方言里额外用到、但 idj1 host 没有的几个 ----
     // 互斥执行：模块用它串行化共享状态（分页游标、缓存）。单线程 JS 里
     // 同步执行本身就是串行的，这里只需防重入。
@@ -1667,6 +1677,104 @@ impl HostBridgeState {
                     Err(e) => json!({ "e": e }),
                 };
             }
+            // ---- cipher / hash / rsa ----
+            // `shared/tvbox/py/ios_site/Crypto` 是纯 Python 的 pycryptodome 替身，
+            // 它自己不做分组运算，全部转给宿主：
+            //   Crypto/Cipher/_modes.py  -> `call("cipher", alg, mode, pad, encrypt, keyB64, ivB64?, dataB64)`
+            //   Crypto/Hash/_base.py     -> `call("hash", alg, b64)`（返回 **hex**，不是 base64）
+            //   Crypto/PublicKey/RSA.py  -> `call("rsa", op, ...)`
+            // 桌面端 py 桥以前只认 http/inflate，于是红果这类一取流就
+            // `cipher: 本地模式不支持宿主调用：cipher`，本机 /hg.mp4 直接 502，
+            // 播放器拿到的响应体是错误文本 —— 报的就是 `Failed to recognize file format`。
+            if name == "cipher" {
+                let b64 = |k: &str| -> Result<Vec<u8>, String> {
+                    match args.get(k).and_then(|v| v.as_str()) {
+                        Some(s) if !s.is_empty() => decode_bytes(s, Some("base64")),
+                        _ => Ok(Vec::new()),
+                    }
+                };
+                let alg = args.get("alg").and_then(|v| v.as_str()).unwrap_or("aes");
+                let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("cbc");
+                let encrypt = args.get("encrypt").and_then(|v| v.as_bool()).unwrap_or(true);
+                let pad = args.get("pad").and_then(|v| v.as_str()).unwrap_or("pkcs7");
+                let key = match b64("keyB64") {
+                    Ok(v) => v,
+                    Err(e) => return json!({ "e": format!("cipher key 解码失败：{}", e) }),
+                };
+                let iv = match b64("ivB64") {
+                    Ok(v) => if v.is_empty() { None } else { Some(v) },
+                    Err(e) => return json!({ "e": format!("cipher iv 解码失败：{}", e) }),
+                };
+                let data = match b64("dataB64") {
+                    Ok(v) => v,
+                    Err(e) => return json!({ "e": format!("cipher data 解码失败：{}", e) }),
+                };
+                if !alg.eq_ignore_ascii_case("aes") {
+                    return json!({ "e": format!("py 源只接入了 AES 分组算法，收到 {}", alg) });
+                }
+                let padding = !(pad.eq_ignore_ascii_case("none") || pad.eq_ignore_ascii_case("zero"));
+                return match aes_crypt_aad(encrypt, mode, &key, iv.as_deref(), &data, padding, None) {
+                    Ok(out) => {
+                        json!({ "v": encode_bytes(&out, Some("base64")).unwrap_or_default() })
+                    }
+                    Err(e) => json!({ "e": e }),
+                };
+            }
+            if name == "hash" {
+                let alg = args.get("alg").and_then(|v| v.as_str()).unwrap_or("md5");
+                let data = match args
+                    .get("b64")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "hash 缺少 b64".to_string())
+                    .and_then(|s| decode_bytes(s, Some("base64")))
+                {
+                    Ok(v) => v,
+                    Err(e) => return json!({ "e": e }),
+                };
+                return match hash_bytes(alg, &data) {
+                    // ABI 约定这一支返回 hex（`bytes.fromhex(call("hash", …))`）。
+                    Ok(v) => json!({ "v": v.iter().map(|b| format!("{:02x}", b)).collect::<String>() }),
+                    Err(e) => json!({ "e": e }),
+                };
+            }
+            if name == "rsa" {
+                let op = args.get("op").and_then(|v| v.as_str()).unwrap_or("encrypt");
+                let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                let data = match args
+                    .get("dataB64")
+                    .and_then(|v| v.as_str())
+                    .map(|s| decode_bytes(s, Some("base64")))
+                    .transpose()
+                {
+                    Ok(v) => v.unwrap_or_default(),
+                    Err(e) => return json!({ "e": e }),
+                };
+                let pad = args.get("pad").and_then(|v| v.as_str()).unwrap_or("pkcs1");
+                return match op {
+                    "verify" => {
+                        let sig = match args
+                            .get("sigB64")
+                            .and_then(|v| v.as_str())
+                            .map(|s| decode_bytes(s, Some("base64")))
+                            .transpose()
+                        {
+                            Ok(v) => v.unwrap_or_default(),
+                            Err(e) => return json!({ "e": e }),
+                        };
+                        let hash = args.get("hash").and_then(|v| v.as_str()).unwrap_or("sha256");
+                        match rsa_verify(key, &data, &sig, hash) {
+                            Ok(ok) => json!({ "v": ok }),
+                            Err(e) => json!({ "e": e }),
+                        }
+                    }
+                    "encrypt" => match rsa_encrypt(key, &data, pad.eq_ignore_ascii_case("oaep")) {
+                        Ok(v) => json!({ "v": encode_bytes(&v, Some("base64")).unwrap_or_default() }),
+                        Err(e) => json!({ "e": e }),
+                    },
+                    other => json!({ "e": format!("py 源未接入的 RSA 操作：{}", other) }),
+                };
+            }
+
             if name != "http" {
                 return json!({ "e": format!("宿主不支持的回调：{}", name) });
             }
