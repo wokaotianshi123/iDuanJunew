@@ -993,6 +993,8 @@ module.exports = {
       type: typeof result,
       status: (result || {}).status,
       statusType: typeof (result || {}).status,
+      // 连不上时宿主会降级成 status=0 并带一条 error，源侧靠它定位。
+      error: (result || {}).error,
       blocked: (result || {}).blocked,
       blockedType: typeof (result || {}).blocked,
       bodyType: typeof (result || {}).body,
@@ -1066,6 +1068,22 @@ module.exports = {
         assert_eq!(shapes["isPromise"], false, "host.fetch 必须同步返回，不能是 Promise");
         assert_eq!(shapes["type"], "object", "host.fetch 返回值必须是对象");
         assert_eq!(shapes["statusType"], "number", "status 必须是数字，模块会做 `status < 200` 比较");
+        // 连不上 / 上游报错时 status 必须是数字而不是 undefined：
+        // 模块拿它做 `status < 200` 比较，undefined 会让判断恒为 false，
+        // 失败被当成成功。具体是 0（DNS 挂）还是 502（上游网关）看网络环境，
+        // 这里只锁「一定拿到数字」。降级成 status=0 时必须带 error 供定位。
+        let status = shapes["status"].as_i64().unwrap_or(-1);
+        assert!(
+            status == 0 || status >= 500,
+            "连不上/上游报错时 status 应是 0 或 5xx，实际 {}",
+            shapes["status"]
+        );
+        if status == 0 {
+            assert!(
+                !shapes["error"].as_str().unwrap_or("").is_empty(),
+                "status=0 却没带 error，源侧没法定位"
+            );
+        }
         assert_eq!(
             shapes["blockedType"], "boolean",
             "blocked 必须是布尔，模块会做 `if (response.blocked)` 判断"

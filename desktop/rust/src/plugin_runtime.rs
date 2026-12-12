@@ -803,6 +803,31 @@ struct HostBridgeState {
     py: Option<std::sync::Arc<PyHostClient>>,
 }
 
+/// `host.fetch` 的哪些错误该降级成「status=0 的响应」而不是抛出。
+///
+/// 只认连接层失败：DNS 解析不了、连不上、超时、重定向打转。
+/// 越权域名（`E_PERMISSION`）、参数错（`E_PARSE`）、限流（`E_RATE_LIMIT`）
+/// 都属于「源自己写错了」，必须抛出去 —— 静默成 status=0 会让这类 bug
+/// 表现成「网络偶发失败」，排查时完全找不到方向。
+fn fetch_error_is_degradable(code: &str, _msg: &str) -> bool {
+    code.starts_with("E_NETWORK") || code.starts_with("E_TIMEOUT")
+}
+
+/// 把连接层失败包成模块方言期望的响应对象。
+fn fetch_degraded_response(req: &Value, binary: bool, msg: &str) -> Value {
+    json!({
+        "status": 0,
+        "url": req.get("url").cloned().unwrap_or(Value::Null),
+        "headers": {},
+        "body": "",
+        "binary": binary,
+        "blocked": false,
+        "oversized": false,
+        // 源侧唯一能看到的原因，必须带。
+        "error": msg,
+    })
+}
+
 impl HostBridgeState {
     fn handle(&mut self, name: &str, args_json: &str) -> Result<Value, (String, String)> {
         let a: Value = serde_json::from_str(args_json).unwrap_or(json!({}));
@@ -1512,6 +1537,14 @@ impl HostBridgeState {
     }
 
     /// 模块 host.fetch/fetchText → idj1 http.request，回包补成模块期望的形态。
+    /// 模块方言的契约是「host.fetch 永远返回响应对象，不抛」：
+    /// 源里写的是 `var r = host.fetch(...); if (r.status < 200) ...`，
+    /// 一抛异常整条链路就死在 try/catch 外面。
+    ///
+    /// 所以「连接层失败」（DNS 解析不了、连不上、超时、重定向打转）不能当异常
+    /// 往上冒 —— 那是「这次请求没成功」，等价于一个 status=0 的响应。
+    /// 只有请求本身不合法（越权域名 / 参数错）才继续抛，那是源的 bug，
+    /// 静默成 status=0 反而更难查。
     fn compat_fetch(&mut self, a: &Value) -> Result<Value, (String, String)> {
         let mut req = a.clone();
         let mut binary = false;
@@ -1557,7 +1590,21 @@ impl HostBridgeState {
                 obj.insert("method".into(), json!(upper));
             }
         }
-        let resp = self.http_request(&req)?;
+        // 模块方言的契约是「host.fetch 永远返回响应对象，不抛」：
+        // 源里写的是 `var r = host.fetch(...); if (r.status < 200) ...`，
+        // 一抛异常整条链路就死在 try/catch 外面。
+        //
+        // 所以「连接层失败」（DNS 解析不了、连不上、超时、重定向打转）不能当异常
+        // 往上冒 —— 那是「这次请求没成功」，等价于一个 status=0 的响应。
+        // 只有请求本身不合法（越权域名 / 参数错）才继续抛，那是源的 bug，
+        // 静默成 status=0 反而更难查。
+        let resp = match self.http_request(&req) {
+            Ok(v) => v,
+            Err(e) if fetch_error_is_degradable(&e.0, &e.1) => {
+                return Ok(fetch_degraded_response(&req, binary, &e.1));
+            }
+            Err(e) => return Err(e),
+        };
         let mut headers = serde_json::Map::new();
         if let Some(src) = resp.get("headers").and_then(|v| v.as_object()) {
             for (k, v) in src {
@@ -2052,4 +2099,45 @@ fn extract_js_error<'js>(ctx: &rquickjs::Ctx<'js>, err: rquickjs::Error) -> (Str
         return (code, msg);
     }
     ("E_INTERNAL".to_string(), format!("{}", err))
+}
+
+#[cfg(test)]
+mod fetch_contract_tests {
+    use super::*;
+
+    #[test]
+    fn connection_errors_degrade_but_source_bugs_propagate() {
+        // 连接层失败：模块方言要求 host.fetch 回响应对象而不是抛。
+        assert!(fetch_error_is_degradable("E_NETWORK", "dns error"));
+        assert!(fetch_error_is_degradable("E_TIMEOUT", "timed out"));
+        // 源自己的错：越权域名、参数错、限流。这些静默成 status=0 会让
+        // 「源写错了」看起来像「网络偶发失败」，必须抛。
+        assert!(!fetch_error_is_degradable("E_PERMISSION", "域名未授权"));
+        assert!(!fetch_error_is_degradable("E_PARSE", "地址无效"));
+        assert!(!fetch_error_is_degradable("E_RATE_LIMIT", "超过 60 次"));
+        assert!(!fetch_error_is_degradable("E_INTERNAL", "boom"));
+    }
+
+    #[test]
+    fn degraded_response_keeps_status_numeric_and_carries_error() {
+        let resp = fetch_degraded_response(
+            &json!({ "url": "http://probe.invalid/probe" }),
+            false,
+            "网络请求失败：dns error",
+        );
+        // status 必须是数字：模块拿它做 `status < 200`，undefined 会让
+        // 失败被当成成功。
+        assert_eq!(resp["status"].as_i64(), Some(0), "status 必须是数字 0");
+        assert_eq!(resp["blocked"], json!(false), "blocked 必须是布尔");
+        assert_eq!(resp["body"].as_str(), Some(""), "body 必须是空字符串");
+        assert_eq!(
+            resp["url"].as_str(),
+            Some("http://probe.invalid/probe"),
+            "url 要原样带回去，源侧靠它判断是哪个请求失败"
+        );
+        assert!(
+            resp["error"].as_str().map(str::is_empty) == Some(false),
+            "必须带 error，否则源侧完全看不到原因"
+        );
+    }
 }
