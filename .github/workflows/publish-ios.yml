@@ -80,20 +80,28 @@ jobs:
           set -euo pipefail
           [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?-ios$ ]]
           python3 - <<'PY'
-          import hashlib, os, pathlib, plistlib, re, zipfile
+          import hashlib, os, pathlib, plistlib, re, sys, zipfile
+          # 期望的应用名 / bundle id 从 project.yml 读，和发布脚本同一个来源；
+          # 写死会在 target 或 bundle id 改名后让这条前置校验恒定失败。
+          sys.path.insert(0, 'scripts/release')
+          from stage_assets import expected_ios_app
+          app_name, bundle_id = expected_ios_app()
+          assert app_name and bundle_id, 'project.yml 里读不到 iOS application target'
           files = list(pathlib.Path('dist/ios').glob('*.ipa'))
           assert len(files) == 1, f'Expected one IPA, found {files}'
           ipa = files[0]
           tag_version = re.fullmatch(r'v(\d+\.\d+(?:\.\d+)?)-ios', os.environ['RELEASE_TAG']).group(1)
           with zipfile.ZipFile(ipa) as archive:
               assert archive.testzip() is None, 'Corrupt IPA'
-              info = plistlib.loads(archive.read('Payload/STV.app/Info.plist'))
-              assert info['CFBundleIdentifier'] == 'com.local.STV'
+              info = plistlib.loads(archive.read(f'Payload/{app_name}.app/Info.plist'))
+              assert info['CFBundleIdentifier'] == bundle_id, (
+                  f"IPA bundle id {info['CFBundleIdentifier']} != {bundle_id}"
+              )
               assert info['CFBundleShortVersionString'] == tag_version, (
                   f"IPA version {info['CFBundleShortVersionString']} != tag version {tag_version}"
               )
               assert 'iPhoneOS' in info['CFBundleSupportedPlatforms']
-              assert archive.getinfo('Payload/STV.app/STV').file_size > 0
+              assert archive.getinfo(f'Payload/{app_name}.app/{app_name}').file_size > 0
               ios_version = info['CFBundleShortVersionString']
               ios_build = info['CFBundleVersion']
           digest = hashlib.sha256(ipa.read_bytes()).hexdigest()

@@ -136,18 +136,40 @@ if ($SkipCompatSidecar) {
 
 # A successful build on a developer/CI machine can hide missing runtime files.
 # Reject incomplete portable bundles before publishing them to clean Windows PCs.
-$RequiredFiles = @(
-  "iduanju_desktop.exe",
-  "idj_core.dll",
-  "flutter_windows.dll",
-  "libmpv-2.dll",
-  "msvcp140.dll",
-  "vcruntime140.dll",
-  "vcruntime140_1.dll",
-  "data\icudtl.dat",
-  "data\app.so",
-  "data\flutter_assets\AssetManifest.bin"
-)
+#
+# 清单不再在这里手抄：scripts/release/stage_assets.py 从
+# desktop/windows/CMakeLists.txt 的 install(...) 解析出「便携包里该有什么」，
+# 与发布环节的 verify_windows 共用同一份定义。两边各写一份就会漂移
+# （历史上 APK 包名就是这样各改各的）。
+$RepoRootForMembers = (Resolve-Path (Join-Path $Root "..")).Path
+$StageAssets = Join-Path $RepoRootForMembers "scripts\release\stage_assets.py"
+if (-not (Test-Path -LiteralPath $StageAssets -PathType Leaf)) {
+  throw "Expected stage_assets.py not found at $StageAssets"
+}
+
+# Windows 上 python 可能是 py launcher 或 python3；逐个试。
+$PyCmd = $null
+foreach ($candidate in @("python", "python3", "py")) {
+  $found = Get-Command $candidate -ErrorAction SilentlyContinue
+  if ($found) { $PyCmd = $found.Source; break }
+}
+if (-not $PyCmd) {
+  throw "python not found. Install Python 3 (or add it to PATH) so stage_assets.py can supply the required-file list."
+}
+
+$MemberLines = & $PyCmd $StageAssets --print-windows-members
+if ($LASTEXITCODE -ne 0) {
+  throw "stage_assets.py --print-windows-members failed with exit code $LASTEXITCODE"
+}
+# 目录族带尾斜杠，只用作「该目录下必须有文件」的提示；具体文件已在上面列全。
+$RequiredFiles = @($MemberLines | Where-Object {
+  -not [string]::IsNullOrWhiteSpace($_) -and -not $_.TrimEnd().EndsWith("/")
+} | ForEach-Object { $_.Trim().Replace("/", "\") })
+if ($RequiredFiles.Count -eq 0) {
+  throw "stage_assets.py returned an empty required-file list; the CMake install parsing likely broke."
+}
+Write-Host "==> Required members from CMake install ($($RequiredFiles.Count) files)"
+
 foreach ($RequiredFile in $RequiredFiles) {
   if (-not (Test-Path -LiteralPath (Join-Path $ReleaseDir $RequiredFile) -PathType Leaf)) {
     throw "Portable Windows bundle is missing required file: $RequiredFile"
@@ -190,6 +212,20 @@ if (-not $SkipCompatSidecar) {
       throw "Bundled compat sidecar is incomplete, missing: $RequiredFile"
     }
   }
+}
+
+# 所有文件都已就位，现在把「包里实际有什么」固化成清单。理由：MSVC 运行时
+# （msvcp140 / vcruntime140 / vcruntime140_1 …）的名字由本机工具链决定，源码里
+# 推不出来；发布环节跑在另一台机器上，没法再回来看 Release 目录。写清单同样只
+# 有 python 侧一份实现（--write-bundle-manifest），PowerShell 不再自己扫目录。
+# 它顺带在构建机上就复查 CRT 家族：缺了当场失败，而不是等发布环节才发现。
+Write-Host "==> Recording bundle manifest (BUNDLE-MANIFEST.txt) ..."
+& $PyCmd $StageAssets --write-bundle-manifest $ReleaseDir
+if ($LASTEXITCODE -ne 0) {
+  throw "stage_assets.py --write-bundle-manifest failed with exit code $LASTEXITCODE; the portable bundle is missing MSVC runtime files or the Release directory is gone."
+}
+if (-not (Test-Path -LiteralPath (Join-Path $ReleaseDir "BUNDLE-MANIFEST.txt") -PathType Leaf)) {
+  throw "BUNDLE-MANIFEST.txt was not written into $ReleaseDir"
 }
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null

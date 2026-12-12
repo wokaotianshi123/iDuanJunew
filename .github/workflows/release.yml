@@ -437,6 +437,12 @@ jobs:
         with:
           go-version: '1.26'
           cache: false
+      # 下面两步都用 python：version.py 写版本号、build_windows.ps1 调
+      # stage_assets.py 取便携包必须含的文件清单（从 CMakeLists.txt 解析）。
+      # 不要依赖 runner 预装的 python，显式装一个。
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
       - name: Stamp version ${{ needs.preflight.outputs.version }}
         shell: bash
         run: python scripts/release/version.py stamp --version "${{ needs.preflight.outputs.version }}"

@@ -243,6 +243,11 @@ jobs:
         with:
           channel: stable
           cache: true
+      # build_windows.ps1 用 python 调 scripts/release/stage_assets.py 取「便携包必须
+      # 含哪些文件」，那份清单从 desktop/windows/CMakeLists.txt 解析而来，不再手抄。
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
       - name: Build Windows release installer EXE and portable ZIP
         shell: pwsh
         env:

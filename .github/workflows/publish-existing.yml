@@ -76,20 +76,29 @@ jobs:
         shell: bash
         run: |
           python3 - <<'PY'
-          import hashlib, os, pathlib, plistlib, re, zipfile
+          import hashlib, os, pathlib, plistlib, re, sys, zipfile
+          # 期望的包名 / 应用名 / bundle id 都从构建配置读，和发布脚本同一个来源。
+          sys.path.insert(0, 'scripts/release')
+          from stage_assets import expected_android_package, expected_ios_app
+          package_name = expected_android_package()
+          app_name, bundle_id = expected_ios_app()
+          assert package_name, 'android/app/build.gradle.kts 里读不到 applicationId'
+          assert app_name and bundle_id, 'project.yml 里读不到 iOS application target'
           badging = pathlib.Path('apk-manifest.txt').read_text()
-          m = re.search(r"package: name='com.iduanjunew.app' versionCode='(\d+)' versionName='([\d.]+)-android'", badging)
-          assert m, 'Unexpected APK package/version'
+          m = re.search(
+              rf"package: name='{re.escape(package_name)}' versionCode='(\d+)' versionName='([\d.]+)-android'",
+              badging)
+          assert m, f'Unexpected APK package/version (expected {package_name})'
           code, android_version = m.groups()
           ipa_files = list(pathlib.Path('dist/ios').glob('*.ipa'))
           assert len(ipa_files) == 1
           ipa = ipa_files[0]
           with zipfile.ZipFile(ipa) as archive:
               assert archive.testzip() is None
-              info = plistlib.loads(archive.read('Payload/STV.app/Info.plist'))
-              assert info['CFBundleIdentifier'] == 'com.local.STV'
+              info = plistlib.loads(archive.read(f'Payload/{app_name}.app/Info.plist'))
+              assert info['CFBundleIdentifier'] == bundle_id
               assert 'iPhoneOS' in info['CFBundleSupportedPlatforms']
-              assert archive.getinfo('Payload/STV.app/STV').file_size > 0
+              assert archive.getinfo(f'Payload/{app_name}.app/{app_name}').file_size > 0
           version, build = info['CFBundleShortVersionString'], info['CFBundleVersion']
           assert re.fullmatch(r'\d+\.\d+(?:\.\d+)?', version)
           assert re.fullmatch(r'\d+', build)
