@@ -27,8 +27,24 @@ instance = one thread = one interpreter. Binary values travel as Base64. Everyth
 | `inflate` | `{b64, kind:"gzip"\|"zlib"\|"raw"}` | Base64 |
 | `json5` | `{s}` | parsed value (lenient JSON parser) |
 | `s2t` / `t2s` | `{s}` | string |
-| `proxyUrl` | `{local, kind:"js"\|"py"}` | `http://127.0.0.1:<port>/proxy?do=js&siteKey=<key>` (with trailing query, ready for `&k=v`) |
+| `proxyUrl` | `{local, kind:"js"\|"py", siteKey?}` | `http://127.0.0.1:<port>/proxy?do=py&siteKey=<key>&` (trailing `&`, ready for `ac=list&...`) |
 | `log` | `{m}` | null |
+
+## `localProxy` 通道
+
+脚本可以用 `getProxyUrl()`（py: `base.localProxy.Proxy.getUrl()`）拿到本机代理地址，把
+参数拼在后面，宿主收到 `/proxy?do=<kind>&siteKey=<key>&<脚本自己的参数>` 后回调脚本的
+`localProxy`：
+
+- **Host → 脚本**：py 侧 `dispatch` 的 `proxy` 动作，`request = {action:"proxy", query, siteKey}`。
+  参数按签名分流：`localProxy(param)` 里按下标取值（`param.get("vid")`）的源收 dict，
+  注解 `param: str` 或纯字符串处理的源收 `?query`。
+- **脚本 → Host**：`localProxy` 可返回 `str` / `dict{code,type,content,headers}` /
+  `[code, type, body, headers, flag]` / `{"url": ...}`（宿主代拉）。py 侧统一规范成
+  `{code, type, b64, headers, fetchUrl?}`。
+- 代理层只认识 `LocalProxyHandler` trait，不区分 py/js；具体答话人由插件运行时注册
+  （py 在首次拉起宿主时登记 `PyLocalProxyHandler`）。
+- `Content-Length` / `Transfer-Encoding` / `Connection` 由 axum 自己算，脚本设了也会被丢掉。
 
 ## JS environment
 

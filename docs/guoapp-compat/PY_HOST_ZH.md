@@ -370,8 +370,13 @@ py 源是**可信度未知的第三方代码**。当前隔离做到：
   `action` 由 `_fill_defaults` 补空实现，不因为缺它们拒绝导入。
 - **`print`**：一律进 stderr，永远不进协议通道。
 
-没做的：`localProxy` 的真实代理动作、`getDependence` 的动态依赖下载。遇到这类源报
-`unsupported` 的具体原因，而不是"加载失败"。
+没做的：`getDependence` 的动态依赖下载。遇到这类源报 `unsupported` 的具体原因，而不是"加载失败"。
+
+`localProxy` 已接通（原先"没做"）：`getProxyUrl()` 由宿主 `proxyUrl` 回调返回
+`http://127.0.0.1:<port>/proxy?do=py&siteKey=<key>&`，宿主收到 `/proxy` 后经
+`dispatch` 的 `proxy` 动作回调脚本，脚本的四种返回形式（`str` / `dict` /
+五元组 / `{"url"}` 代拉）统一规范成 `{code, type, b64, headers}` 写回 HTTP 响应。
+参数按签名分流：按下标取值的源收 dict，`param: str` 的源收 `?query`。
 
 ---
 

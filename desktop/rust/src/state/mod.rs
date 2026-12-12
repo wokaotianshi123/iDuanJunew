@@ -85,6 +85,10 @@ impl CoreEngine {
             Some(proxy_log_sink),
         );
         proxy.set_tg_handler(tg.clone());
+        // 兼容源 `localProxy` 的答话人（`/proxy?do=py`）。
+        // 这里只装一个「转给当前 py 宿主」的 handler；具体宿主要等某个 py 源
+        // 第一次被调用时才拉起来，所以注册表是空的也得先把路由立好。
+        proxy.set_local_proxy_handler(std::sync::Arc::new(crate::proxy::PyLocalProxyHandler::new()));
         tg.maybe_auto_restore(&rt);
         let engine = Self {
             rt,
@@ -210,6 +214,18 @@ impl CoreEngine {
             "proxy.clear_cache" => {
                 self.proxy.clear_prefetch_caches();
                 Ok(json!(true))
+            }
+            "proxy.local_url" => {
+                // 脚本侧 `getProxyUrl()` 的等价物，方便 UI / 外部调试拿地址。
+                let kind = {
+                    let k = str_p("kind");
+                    if k.is_empty() { "py".to_string() } else { k }
+                };
+                let site_key = str_p("siteKey");
+                Ok(json!({
+                    "url": self.proxy.local_proxy_url(&kind, &site_key),
+                    "port": self.proxy.port,
+                }))
             }
             "proxy.last_error" => {
                 let target = str_p("url");

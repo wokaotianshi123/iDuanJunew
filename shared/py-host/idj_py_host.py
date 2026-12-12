@@ -340,6 +340,136 @@ def _norm_pg(value):
     return page if page > 0 else 1
 
 
+# 脚本 localProxy 的返回值约定（与 shared/tvbox/py/idj_runner.py 的 _proxy 一致）：
+#   str                                  -> 200 text/plain
+#   dict {code, type, content, headers}  -> 对应字段
+#   [code, type, body, headers, flag]    -> TVBox 五元组
+#   (body, headers)                      -> 常见二元组简写
+# body 可以是 bytes / str / {'url': ...}（交给宿主去拉）。
+_PROXY_DEFAULT_TYPE = "application/octet-stream"
+
+
+def _proxy_wants_text(spider):
+    """`localProxy` 收 str 还是 dict？
+
+    两种写法在 TVBox 生态里都存在：
+      * 主流：`def localProxy(self, param)` + `param.get("vid")`  —— 要 dict
+      * 老壳：`def localProxy(self, param)` 直接当 query 串用      —— 要 str
+
+    判据用注解优先（`param: str` / `param: dict`），其次看方法体里有没有
+    `.get(` / `["` 这种明确的下标取值。都判不出来就按 dict —— 主流写法。
+    """
+    fn = getattr(spider, "localProxy", None)
+    if fn is None:
+        return False
+    try:
+        import inspect
+
+        sig = inspect.signature(fn)
+        names = [n for n in sig.parameters if n != "self"]
+        if names:
+            ann = sig.parameters[names[0]].annotation
+            if ann is str:
+                return True
+            if ann is dict:
+                return False
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import inspect
+
+        body = inspect.getsource(fn)
+    except Exception:  # noqa: BLE001
+        return False
+    # 源码里出现 `param.get(` 或 `param[` = 明确按下标取值 = 要 dict。
+    for token in (".get(", "['", '["'):
+        if token in body:
+            return False
+    return False
+
+
+def _proxy_body(value):
+    """把 body 归一到 bytes；返回 (bytes, 要不要宿主代拉 url)。"""
+    if value is None:
+        return b"", None
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value), None
+    if isinstance(value, str):
+        return value.encode("utf-8"), None
+    if isinstance(value, dict) and value.get("url"):
+        # `{'url': ...}` 是 TVBox 的「宿主代拉」写法。宿主侧已把 localProxy 的
+        # 网络出口收敛到自己的 HTTP 栈，这里只需要把地址交出去。
+        return b"", value
+    return json.dumps(value, ensure_ascii=False, default=str).encode("utf-8"), None
+
+
+def _proxy_reply(result):
+    """把 localProxy 的返回规范成 `{code, type, b64, headers, fetchUrl?}`。"""
+    code = 200
+    mime = _PROXY_DEFAULT_TYPE
+    headers = {}
+    body = result
+    flag = None
+
+    if isinstance(result, dict):
+        code = result.get("code", result.get("status", 200))
+        mime = result.get("type") or result.get("mime") or _PROXY_DEFAULT_TYPE
+        headers = result.get("headers") or {}
+        # 有的源把「宿主代拉」直接写在顶层：{"url": ..., "headers": ...}
+        if result.get("url") and not any(
+            k in result for k in ("content", "body", "data")
+        ):
+            body = {"url": result["url"], "headers": result.get("headers") or {}}
+        else:
+            body = result.get("content", result.get("body", result.get("data")))
+    elif isinstance(result, (list, tuple)):
+        items = list(result) + [None] * 5
+        code, mime, body, headers, flag = items[:5]
+        code = code if code is not None else 200
+        mime = mime or _PROXY_DEFAULT_TYPE
+
+    if isinstance(headers, str):
+        try:
+            headers = json.loads(headers) if headers else {}
+        except ValueError:
+            headers = {}
+    headers = {str(k): str(v) for k, v in dict(headers or {}).items()}
+
+    try:
+        code = int(code)
+    except (TypeError, ValueError):
+        code = 200
+
+    fetch_url = None
+    if isinstance(body, dict) and body.get("url"):
+        fetch_url = str(body["url"])
+        data = b""
+        if isinstance(body.get("headers"), dict):
+            for key, value in body["headers"].items():
+                headers.setdefault(str(key), str(value))
+    elif flag == 1 and isinstance(body, str):
+        # 老壳的 dataURL 写法：data:...;base64,XXXX
+        raw = body.split("base64,", 1)[-1]
+        try:
+            data = base64.b64decode(raw)
+        except Exception:  # noqa: BLE001
+            data = body.encode("utf-8")
+    else:
+        data, nested = _proxy_body(body)
+        if nested:
+            fetch_url = str(nested["url"])
+
+    out = {
+        "code": code,
+        "type": str(mime or _PROXY_DEFAULT_TYPE),
+        "b64": base64.b64encode(data).decode("ascii"),
+        "headers": headers,
+    }
+    if fetch_url:
+        out["fetchUrl"] = fetch_url
+    return out
+
+
 def _home(spider, request):
     result = _arity(spider.homeContent, (True,))
     if isinstance(result, dict):
@@ -417,6 +547,40 @@ def dispatch(spider, request):
         page = _norm_pg(request.get("page") or 1)
         result = _arity(spider.searchContent, (query, False, page))
         return result if isinstance(result, dict) else {"list": result or []}
+    if action == "proxy":
+        # 宿主收到 /proxy?do=py&... 后回调这里，把参数交给脚本的 localProxy。
+        #
+        # 参数形态按源的实际写法选：TVBox 方言的老源 `localProxy(param)` 收的是
+        # dict（`param.get("vid")` / `param.get("q")`），但 `getProxyUrl()` 拼出来的
+        # 是 query 串。所以这里两种都给：`param` 是解析后的 dict，
+        # `query` 是原始串 —— 按签名挑，取不到再退另一种。
+        raw_query = str(request.get("query") or "")
+        if not raw_query and request.get("param") is not None:
+            raw_query = str(request.get("param"))
+        query = raw_query[1:] if raw_query.startswith("?") else raw_query
+        params = {}
+        for pair in query.split("&"):
+            if not pair:
+                continue
+            key, _, value = pair.partition("=")
+            if not key:
+                continue
+            # 未编码的值也要能取到（脚本常直接拼中文 / 裸 id）。
+            try:
+                from urllib.parse import unquote_plus
+
+                params[unquote_plus(key)] = unquote_plus(value)
+            except Exception:  # noqa: BLE001
+                params[key] = value
+
+        # 参数形态看签名决定，别靠「先试 dict 再试 str」：源在方法体里
+        # 一旦因为类型不符抛异常（真源就是 `param.get(...)` 打 AttributeError），
+        # 试错式的回退会把真实错误吞掉或误判。
+        if _proxy_wants_text(spider):
+            result = _arity(spider.localProxy, ("?" + query,))
+        else:
+            result = _arity(spider.localProxy, (params,))
+        return _proxy_reply(result)
     raise ValueError("不支持的动作：%s" % action)
 
 

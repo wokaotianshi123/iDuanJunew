@@ -4,7 +4,7 @@ use crate::plugin_runtime::LogSink;
 use crate::security::is_safe_playback_url;
 use axum::{
     body::Body,
-    extract::{Path, Query, State},
+    extract::{Path, Query, RawQuery, State},
     http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     response::Response,
     routing::get,
@@ -15,6 +15,7 @@ use flate2::read::{DeflateDecoder, ZlibDecoder};
 use futures_util::StreamExt;
 use parking_lot::RwLock;
 use serde::Deserialize;
+use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::future::Future;
@@ -46,7 +47,168 @@ pub trait TgMediaHandler: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<TgVideoStreamMeta, (StatusCode, String)>> + Send>>;
 }
 
+/// 兼容源自带的 `localProxy` 回调。
+///
+/// TVBox 方言里，脚本可以在 `localProxy(param)` 里自己拼出响应体
+/// （`http://127.0.0.1:<port>/proxy?do=py&siteKey=<key>&...` 由 `getProxyUrl()` 生成）。
+/// 宿主收到这个 HTTP 请求后要回到脚本里问一句「你打算回什么」。
+///
+/// 之前这条通道完全缺失：`proxyUrl` 回调没实现、`/proxy` 路由没注册，
+/// 脚本里 `getProxyUrl()` 拿到空串，凡是依赖它的源都只能算半残。
+/// 现在按 `TgMediaHandler` 的同一套模式接上 —— 代理层不认识 py/js，
+/// 只认这个 trait，具体谁来答由插件运行时注册。
+pub trait LocalProxyHandler: Send + Sync {
+    /// `param` 是脚本约定的整段 query（含前导 `?`，见 TVBox 的 `localProxy(param)`）。
+    /// 返回 `(status, content_type, headers, body)`。
+    fn proxy(
+        &self,
+        kind: String,
+        site_key: String,
+        param: String,
+    ) -> Pin<Box<dyn Future<Output = Result<LocalProxyReply, (StatusCode, String)>> + Send>>;
+}
+
+/// `localProxy` 的回包。`body` 已经是最终字节，宿主不再去拉。
+pub struct LocalProxyReply {
+    pub status: StatusCode,
+    pub content_type: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Bytes,
+}
+
 const HEAD_PREFETCH_BYTES: usize = 4 * 1024 * 1024;
+
+/// 本机代理端口。进程内只有一个 `ProxyServer`，脚本侧的无状态 `proxyUrl`
+/// 回调靠这个全局拿到端口，免得把 `ProxyServer` 一路穿进插件运行时的每个构造点。
+static LOCAL_PROXY_PORT: std::sync::RwLock<Option<u16>> = std::sync::RwLock::new(None);
+
+/// py 侧的 localProxy 接线：`(py 客户端, 脚本路径)`。
+///
+/// 插件运行时在首次拉起 py 宿主时登记一次；`/proxy?do=py` 来了就靠它
+/// 找到「该问哪个进程、哪份脚本」。py 宿主异常重启时会先注销再重新登记。
+static PY_LOCAL_PROXY: std::sync::RwLock<Option<(Arc<crate::compat::py::PyHostClient>, String)>> =
+    std::sync::RwLock::new(None);
+
+pub fn register_py_local_proxy(client: Arc<crate::compat::py::PyHostClient>, path: String) {
+    if let Ok(mut slot) = PY_LOCAL_PROXY.write() {
+        // 同一进程同一脚本反复登记是常态；不同脚本（多站点共用宿主）以最后一次为准，
+        // 因为 py 宿主本身是「按 path 分实例」的，查询时还会再按 siteKey 找一遍。
+        *slot = Some((client, path));
+    }
+}
+
+pub fn unregister_py_local_proxy() {
+    if let Ok(mut slot) = PY_LOCAL_PROXY.write() {
+        *slot = None;
+    }
+}
+
+/// `/proxy?do=py` 的实际答话人。
+pub struct PyLocalProxyHandler;
+
+impl PyLocalProxyHandler {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl LocalProxyHandler for PyLocalProxyHandler {
+    fn proxy(
+        &self,
+        kind: String,
+        site_key: String,
+        param: String,
+    ) -> Pin<Box<dyn Future<Output = Result<LocalProxyReply, (StatusCode, String)>> + Send>> {
+        Box::pin(async move {
+            if kind != "py" {
+                return Err((
+                    StatusCode::NOT_IMPLEMENTED,
+                    format!("不支持的 localProxy 类型：{}", kind),
+                ));
+            }
+            let (client, path) = PY_LOCAL_PROXY
+                .read()
+                .ok()
+                .and_then(|g| g.clone())
+                .ok_or_else(|| {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "py 宿主还没启动，localProxy 不可用".to_string(),
+                    )
+                })?;
+
+            // py 侧 `dispatch` 的 proxy 动作会把 param 原样交给脚本的 localProxy。
+            let reply = tokio::task::spawn_blocking(move || {
+                client.call(
+                    &path,
+                    json!({
+                        "action": "proxy",
+                        "param": param,
+                        "siteKey": site_key,
+                    }),
+                )
+            })
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("localProxy 线程失败：{}", e)))?
+            .map_err(|(_, msg)| (StatusCode::BAD_GATEWAY, msg))?;
+
+            let status_code = reply
+                .get("code")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(200)
+                .clamp(100, 599) as u16;
+            let content_type = reply
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("application/octet-stream")
+                .to_string();
+            let headers: Vec<(String, String)> = reply
+                .get("headers")
+                .and_then(|v| v.as_object())
+                .map(|obj| {
+                    obj.iter()
+                        .map(|(k, v)| {
+                            (
+                                k.clone(),
+                                v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let body = reply
+                .get("b64")
+                .and_then(|v| v.as_str())
+                .map(|s| {
+                    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, s)
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default();
+
+            Ok(LocalProxyReply {
+                status: StatusCode::from_u16(status_code).unwrap_or(StatusCode::OK),
+                content_type,
+                headers,
+                body: Bytes::from(body),
+            })
+        })
+    }
+}
+
+pub fn local_proxy_base() -> Option<u16> {
+    LOCAL_PROXY_PORT.read().ok().and_then(|g| *g)
+}
+
+/// 拼 `getProxyUrl()` 的返回值。结尾带 `&`，脚本直接往后接 `ac=list&...`。
+pub fn local_proxy_url(port: u16, kind: &str, site_key: &str) -> String {
+    let enc = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
+    format!(
+        "http://127.0.0.1:{}/proxy?do={}&siteKey={}&",
+        port,
+        enc(kind),
+        enc(site_key)
+    )
+}
 const FULL_SMALL_MP4_CAP: usize = 12 * 1024 * 1024;
 const IMAGE_CACHE_MAX_BYTES: usize = 96 * 1024 * 1024;
 const IMAGE_CACHE_MAX_ITEMS: usize = 180;
@@ -270,6 +432,7 @@ pub struct ProxyServer {
     client: Arc<RwLock<reqwest::Client>>,
     direct_client: reqwest::Client,
     tg_handler: Arc<RwLock<Option<Arc<dyn TgMediaHandler>>>>,
+    local_proxy_handler: Arc<RwLock<Option<Arc<dyn LocalProxyHandler>>>>,
 }
 
 fn build_proxy_upstream_client() -> Result<reqwest::Client, String> {
@@ -328,6 +491,7 @@ impl ProxyServer {
             client: Arc::new(RwLock::new(client)),
             direct_client,
             tg_handler: Arc::new(RwLock::new(None)),
+            local_proxy_handler: Arc::new(RwLock::new(None)),
         };
 
         let app = Router::new()
@@ -337,6 +501,7 @@ impl ProxyServer {
             .route("/image/{token}", get(handle_image))
             .route("/tg/image/{ticket}", get(handle_tg_image))
             .route("/tg/video/{ticket}", get(handle_tg_video).head(handle_tg_video))
+            .route("/proxy", get(handle_local_proxy).post(handle_local_proxy))
             .route("/health", get(|| async { "ok" }))
             .with_state(server.clone());
 
@@ -386,6 +551,24 @@ impl ProxyServer {
     }
     pub fn set_tg_handler(&self, handler: Arc<dyn TgMediaHandler>) {
         *self.tg_handler.write() = Some(handler);
+    }
+
+    /// 注册兼容源的 `localProxy` 答话人（py / js 插件运行时在启动后调用一次）。
+    pub fn set_local_proxy_handler(&self, handler: Arc<dyn LocalProxyHandler>) {
+        *self.local_proxy_handler.write() = Some(handler);
+        // 脚本侧 `getProxyUrl()` 走的是无状态的全局回调（见 `local_proxy_base`），
+        // 这里顺手把端口记下来，省得那条路径还要把 ProxyServer 传进去。
+        if let Ok(mut slot) = LOCAL_PROXY_PORT.write() {
+            *slot = Some(self.port);
+        }
+    }
+
+    /// `getProxyUrl()` / `base.localProxy.Proxy.getUrl()` 的返回值。
+    ///
+    /// 结尾故意带 `&`：TVBox 脚本的用法是 `getProxyUrl() + "ac=list&..."`，
+    /// 不带分隔符就会拼成 `...siteKey=xac=list`。
+    pub fn local_proxy_url(&self, kind: &str, site_key: &str) -> String {
+        local_proxy_url(self.port, kind, site_key)
     }
 
     pub fn wrap_tg_web_image(&self, raw_url: &str) -> String {
@@ -1860,6 +2043,68 @@ async fn handle_segment(
     builder.body(Body::from_stream(resp.bytes_stream())).unwrap()
 }
 
+async fn handle_local_proxy(
+    State(srv): State<ProxyServer>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let raw = query.unwrap_or_default();
+
+    // do / siteKey 由宿主自己消费，剩下的 query 原样交给脚本 ——
+    // TVBox 的 `localProxy(param)` 期望的就是「?do=py&siteKey=x&其余全给脚本」。
+    let mut kind = "py".to_string();
+    let mut site_key = String::new();
+    let mut rest: Vec<String> = Vec::new();
+    for pair in raw.split('&').filter(|s| !s.is_empty()) {
+        let (k, v) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        match k {
+            "do" => kind = percent_decode(v),
+            "siteKey" => site_key = percent_decode(v),
+            _ => rest.push(pair.to_string()),
+        }
+    }
+    let param = format!("?{}", rest.join("&"));
+
+    let Some(handler) = srv.local_proxy_handler.read().clone() else {
+        return Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .body(Body::from("localProxy handler not initialized"))
+            .unwrap();
+    };
+
+    match handler.proxy(kind, site_key, param).await {
+        Ok(reply) => {
+            let mut builder = Response::builder()
+                .status(reply.status)
+                .header(header::CONTENT_TYPE, reply.content_type);
+            for (k, v) in reply.headers {
+                // Content-Length / Transfer-Encoding 由 axum 自己算，脚本乱设会让响应错位。
+                let lower = k.to_ascii_lowercase();
+                if lower == "content-length" || lower == "transfer-encoding" || lower == "connection" {
+                    continue;
+                }
+                if let Ok(name) = header::HeaderName::from_bytes(k.as_bytes()) {
+                    if let Ok(value) = header::HeaderValue::from_str(&v) {
+                        builder = builder.header(name, value);
+                    }
+                }
+            }
+            builder.body(Body::from(reply.body)).unwrap()
+        }
+        Err((status, msg)) => Response::builder().status(status).body(Body::from(msg)).unwrap(),
+    }
+}
+
+/// `%XX` 解码，非法序列原样保留（query 里本来就可能混着未编码字符）。
+fn percent_decode(raw: &str) -> String {
+    url::form_urlencoded::parse(format!("x={}", raw).as_bytes())
+        .next()
+        .map(|(_, v)| v.into_owned())
+        .unwrap_or_else(|| raw.to_string())
+}
+
 async fn handle_image(State(srv): State<ProxyServer>, Path(token): Path<String>) -> Response {
     match srv.fetch_or_get_image(&token).await {
         Ok((ct, bytes, hit)) => Response::builder()
@@ -2255,6 +2500,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn local_proxy_url_has_trailing_ampersand_for_script_concatenation() {
+        // TVBox 脚本的用法是 `getProxyUrl() + "ac=list&..."`。
+        // 少了结尾的 `&` 就会拼成 `...siteKey=xac=list`，脚本拿到空参数。
+        let url = local_proxy_url(1234, "py", "红果短剧");
+        assert!(url.starts_with("http://127.0.0.1:1234/proxy?do=py&"), "{url}");
+        assert!(url.ends_with('&'), "缺少结尾分隔符：{url}");
+        assert!(!url.contains(' '), "siteKey 没编码：{url}");
+    }
+
+    #[test]
+    fn percent_decode_roundtrips_and_tolerates_raw_text() {
+        assert_eq!(percent_decode("%E7%BA%A2%E6%9E%9C"), "红果");
+        assert_eq!(percent_decode("plain"), "plain");
+        // 没编码的原始中文 / 加号不应该被吃掉。
+        assert_eq!(percent_decode("红果"), "红果");
+    }
+
+    #[test]
     fn test_rewrite_m3u8_handles_fmp4_map_media_and_extensionless_variants() {
         let master = "\
 #EXTM3U
@@ -2306,6 +2569,62 @@ seg001.m4s
         let hit = cache.get("t1").expect("t1 should hit");
         assert_eq!(hit.0, "image/jpeg");
         assert_eq!(hit.1.as_ref(), b"1111");
+    }
+
+    #[tokio::test]
+    async fn local_proxy_route_dispatches_query_to_handler() {
+        // 端到端：真起代理服务、真注册一个 handler、真发 HTTP 打 `/proxy`。
+        // 这条链路之前完全不存在 —— `getProxyUrl()` 回空串，
+        // 凡是依赖 `localProxy` 的源都只能算半残。
+        #[derive(Clone)]
+        struct Echo;
+        impl LocalProxyHandler for Echo {
+            fn proxy(
+                &self,
+                kind: String,
+                site_key: String,
+                param: String,
+            ) -> Pin<Box<dyn Future<Output = Result<LocalProxyReply, (StatusCode, String)>> + Send>>
+            {
+                Box::pin(async move {
+                    // do / siteKey 由宿主摘走，param 里只能剩脚本自己的参数。
+                    assert_eq!(kind, "py");
+                    assert_eq!(site_key, "红果短剧");
+                    Ok(LocalProxyReply {
+                        status: StatusCode::OK,
+                        content_type: "text/plain; charset=utf-8".into(),
+                        headers: vec![("X-From-Script".into(), "1".into())],
+                        body: Bytes::from(param),
+                    })
+                })
+            }
+        }
+
+        let srv = ProxyServer::start().await.expect("proxy start");
+        srv.set_local_proxy_handler(Arc::new(Echo));
+
+        // local_proxy_url 的结尾带 `&`，脚本直接往后接参数。
+        let base = srv.local_proxy_url("py", "红果短剧");
+        let url = format!("{}ac=detail&id=42", base);
+        let resp = reqwest::Client::new()
+            .get(&url)
+            .send()
+            .await
+            .expect("proxy route respond");
+
+        assert_eq!(resp.status(), 200);
+        assert_eq!(
+            resp.headers().get("X-From-Script").and_then(|v| v.to_str().ok()),
+            Some("1"),
+            "脚本设的 header 没透出去"
+        );
+        let body = resp.text().await.unwrap();
+        // 脚本看到的是「去掉 do/siteKey 后的 query」，且带前导 `?`。
+        assert_eq!(body, "?ac=detail&id=42", "param 没按约定交给脚本：{body}");
+
+        // 备注：`local_proxy_base()` 是进程级单例，并行跑测试时会被别的
+        // `ProxyServer::start()` 覆盖，这里不断言它，免得测试互相污染。
+        // 生产只有一个 ProxyServer，那个值是对的。
     }
 
     #[test]

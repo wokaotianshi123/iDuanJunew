@@ -6,11 +6,13 @@
 //! fd 1 指向 stderr，父进程只读协议行，日志从 stderr 单独收集尾部。
 
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -119,20 +121,24 @@ pub fn resolve_tvbox_py(exe_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-/// 一个长驻的 Python 宿主进程。调用方（HostBridgeState）已经串行化，
-/// 所以这里不需要 pending map：写完一条就按顺序读到同一 id 的回包。
+/// 一个长驻的 Python 宿主进程。
+///
+/// 早先所有调用都被 `&mut self` 串行化，`/proxy` 这类从 axum 线程进来的
+/// 请求根本发不出 RPC。现在把「写 stdin」和「读 stdout」拆成两个可共享
+/// 的半边：写侧带锁，读侧由一个专职线程把回包按 id 塞进 `pending`，
+/// 任何线程都能凭 id 等待自己的回包。
 pub struct PyHostClient {
-    child: Child,
-    stdin: ChildStdin,
-    lines: Receiver<String>,
-    next_id: i64,
-    logs: VecDeque<String>,
+    child: Mutex<Child>,
+    stdin: Mutex<ChildStdin>,
+    /// RPC id → 等待者。读线程收到带 id 的回包后填进这里并唤醒。
+    pending: Mutex<HashMap<i64, mpsc::Sender<Value>>>,
+    next_id: AtomicI64,
+    logs: Mutex<VecDeque<String>>,
     /// `_idj_host.call` 的执行器。由 `HostBridgeState` 注入，让 py 源发出的
     /// 请求真正走宿主自己的 HTTP 栈（带域名白名单、cookie jar、代理与超时策略）。
-    ///
-    /// 早先这里是死代码，一律回 `宿主未注册 http`：py 源在桌面上只能拿到
-    /// 纯本地算出来的分类，任何需要联网的列表/详情/播放全部失败。
-    host_exec: Option<HostExec>,
+    host_exec: Mutex<Option<HostExec>>,
+    /// 读线程还活着时为 true；子进程没了要能立刻让所有等待者失败。
+    alive: AtomicBool,
 }
 
 /// `name` + `args_json` → `{"v": ...}` 或 `{"e": "..."}`。
@@ -140,17 +146,20 @@ pub type HostExec = std::sync::Arc<dyn Fn(&str, &str) -> Value + Send + Sync>;
 
 impl PyHostClient {
     /// 注入宿主回调执行器（在 `start` 之后、首次 `call` 之前设一次即可）。
-    pub fn set_host_exec(&mut self, exec: HostExec) {
-        self.host_exec = Some(exec);
+    pub fn set_host_exec(&self, exec: HostExec) {
+        *self.host_exec.lock().unwrap_or_else(|e| e.into_inner()) = Some(exec);
     }
 
     /// 还没注入执行器时需要补一次。
     pub fn needs_host_exec(&self) -> bool {
-        self.host_exec.is_none()
+        self.host_exec
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
     }
 
     /// 启动并做一次 `status` 握手。失败时杀掉子进程，不留僵尸。
-    pub fn start(python: &Path, host_script: &Path, tvbox_py: Option<&Path>) -> Result<Self, (String, String)> {
+    pub fn start(python: &Path, host_script: &Path, tvbox_py: Option<&Path>) -> Result<Arc<Self>, (String, String)> {
         let mut cmd = Command::new(python);
         cmd.arg("-X")
             .arg("utf8")
@@ -189,6 +198,7 @@ impl PyHostClient {
                 }
             }
         });
+
         // stderr 只读尾部，避免脚本把日志打满后管道阻塞。
         if let Some(stderr) = child.stderr.take() {
             std::thread::spawn(move || {
@@ -202,29 +212,124 @@ impl PyHostClient {
                 }
             });
         }
-        let mut client = Self {
-            child,
-            stdin,
-            lines,
-            next_id: 1,
-            logs: VecDeque::with_capacity(LOG_LIMIT),
-            host_exec: None,
-        };
+        let client = Arc::new(Self {
+            child: Mutex::new(child),
+            stdin: Mutex::new(stdin),
+            pending: Mutex::new(HashMap::new()),
+            next_id: AtomicI64::new(1),
+            logs: Mutex::new(VecDeque::with_capacity(LOG_LIMIT)),
+            host_exec: Mutex::new(None),
+            alive: AtomicBool::new(true),
+        });
+        client.spawn_reader(lines);
+        // 这里用 `client.raw_call` 而不是 `Self::raw_call`：握手失败时
+        // 只有 client 手里的 child 能杀掉，丢了就留僵尸。
         let status = client.raw_call("status", json!({}))?;
         if status.get("ok") != Some(&json!(true)) {
             let msg = status
                 .get("error")
                 .and_then(|v| v.as_str())
                 .unwrap_or("Python 宿主握手失败");
-            let _ = client.kill();
+            client.kill();
             return Err(("E_PY_SPAWN".into(), msg.to_string()));
         }
         Ok(client)
     }
 
+    /// 专职读线程：把回包按 id 交给等待者，其它行（host 回调 / 非 JSON）就地处理。
+    ///
+    /// 这一层是 `/proxy` 能工作的关键 —— 代理请求从 axum 线程进来，
+    /// 和插件调用并发向同一个 py 进程发 RPC，回包顺序不可预期，
+    /// 必须靠 id 路由而不是「读完下一条」。
+    fn spawn_reader(self: &Arc<Self>, lines: mpsc::Receiver<String>) {
+        let weak = Arc::downgrade(self);
+        std::thread::spawn(move || {
+            // 用 recv 而不是遍历迭代器：`Receiver` 在这里只被这个线程消费。
+            while let Ok(line) = lines.recv() {
+                let Some(client) = weak.upgrade() else { break };
+                client.handle_line(&line);
+            }
+            if let Some(client) = weak.upgrade() {
+                // 管道断了 = 子进程没了，所有等待者必须立刻失败，不能挂到超时。
+                client.alive.store(false, Ordering::SeqCst);
+                let mut map = client.pending.lock().unwrap_or_else(|e| e.into_inner());
+                for (_, tx) in map.drain() {
+                    let _ = tx.send(json!({ "ok": false, "error": "Python 宿主管道断开" }));
+                }
+            }
+        });
+    }
+
+    fn handle_line(self: &Arc<Self>, line: &str) {
+        if line.trim().is_empty() {
+            return;
+        }
+        let value: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(_) => {
+                self.push_log(line.to_string());
+                return;
+            }
+        };
+        // 脚本通过 _idj_host.call 反向调用宿主（http / inflate / proxyUrl）。
+        if let Some(host_id) = value.get("host") {
+            let name = value.get("call").and_then(|v| v.as_str()).unwrap_or("");
+            let args = value.get("args").and_then(|v| v.as_str()).unwrap_or("{}");
+            let exec = self.host_exec.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let reply = match exec {
+                Some(exec) => {
+                    let result = exec(name, args);
+                    let mut out = serde_json::Map::new();
+                    out.insert("hostResult".into(), host_id.clone());
+                    match result.get("e") {
+                        Some(err) => {
+                            out.insert("ok".into(), json!(false));
+                            out.insert("error".into(), err.clone());
+                        }
+                        None => {
+                            out.insert("ok".into(), json!(true));
+                            out.insert(
+                                "data".into(),
+                                result.get("v").cloned().unwrap_or(Value::Null),
+                            );
+                        }
+                    }
+                    Value::Object(out)
+                }
+                None => json!({
+                    "hostResult": host_id,
+                    "ok": false,
+                    "error": format!("宿主未注册 {}（PyHostClient 未注入 host_exec）", name)
+                }),
+            };
+            let payload = reply.to_string();
+            let mut stdin = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = stdin
+                .write_all(payload.as_bytes())
+                .and_then(|_| stdin.write_all(b"\n"))
+                .and_then(|_| stdin.flush());
+            return;
+        }
+        let Some(id) = value.get("id").and_then(|v| v.as_i64()) else {
+            self.push_log(line.to_string());
+            return;
+        };
+        let tx = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+        if let Some(tx) = tx {
+            let _ = tx.send(value);
+        } else {
+            // 迟到的回包（调用方已超时放弃）：记一笔便于定位。
+            self.push_log(format!("未匹配的回包 id={}", id));
+        }
+    }
+
     /// 调脚本动作。action 见 `idj_py_host.py dispatch`：
-    /// categories / catalog / search / detail / resolve / ping。
-    pub fn call(&mut self, path: &str, request: Value) -> Result<Value, (String, String)> {
+    /// categories / catalog / search / detail / resolve / proxy / ping。
+    pub fn call(&self, path: &str, request: Value) -> Result<Value, (String, String)> {
         let reply = self.raw_call(
             "call",
             json!({ "path": path, "request": request }),
@@ -246,125 +351,95 @@ impl PyHostClient {
     }
 
     pub fn logs(&self) -> String {
-        self.logs.iter().cloned().collect::<Vec<_>>().join("\n")
+        self.logs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
-    fn raw_call(&mut self, method: &str, params: Value) -> Result<Value, (String, String)> {
-        if let Some(status) = self.child.try_wait().ok().flatten() {
-            let logs = self.logs();
-            let _ = self.kill();
+    fn raw_call(&self, method: &str, params: Value) -> Result<Value, (String, String)> {
+        if !self.alive.load(Ordering::SeqCst) {
             return Err((
                 "E_PY_DIED".into(),
-                format!("Python 宿主已退出（code={}）{}", status, tail(&logs, 600)),
+                format!("Python 宿主已退出{}", tail(&self.logs(), 600)),
             ));
         }
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = mpsc::channel();
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, tx);
+
         let payload = json!({ "id": id, "method": method, "params": params }).to_string();
-        if let Err(e) = self.stdin.write_all(payload.as_bytes()).and_then(|_| self.stdin.write_all(b"\n")).and_then(|_| self.stdin.flush()) {
-            let _ = self.kill();
+        let write_result = {
+            let mut stdin = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
+            stdin
+                .write_all(payload.as_bytes())
+                .and_then(|_| stdin.write_all(b"\n"))
+                .and_then(|_| stdin.flush())
+        };
+        if let Err(e) = write_result {
+            self.pending
+                .lock()
+                .unwrap_or_else(|e2| e2.into_inner())
+                .remove(&id);
+            self.kill();
             return Err(("E_PY_IO".into(), format!("写给 Python 宿主失败：{}", e)));
         }
-        loop {
-            let line = match self.lines.recv_timeout(CALL_TIMEOUT) {
-                Ok(line) => line,
-                Err(RecvTimeoutError::Timeout) => {
-                    let logs = self.logs();
-                    let _ = self.kill();
-                    return Err((
-                        "E_PY_TIMEOUT".into(),
-                        format!("Python 宿主 {} 超时（60s）{}", method, tail(&logs, 600)),
-                    ));
-                }
-                Err(RecvTimeoutError::Disconnected) => {
-                    let logs = self.logs();
-                    let _ = self.kill();
+
+        match rx.recv_timeout(CALL_TIMEOUT) {
+            Ok(reply) => {
+                // 读线程已经把它从 pending 里摘走了，这里只管解释结果。
+                if reply.get("error").and_then(|v| v.as_str()) == Some("Python 宿主管道断开") {
                     return Err((
                         "E_PY_DIED".into(),
-                        format!("Python 宿主管道断开{}", tail(&logs, 600)),
+                        format!("Python 宿主管道断开{}", tail(&self.logs(), 600)),
                     ));
                 }
-            };
-            if line.trim().is_empty() {
-                continue;
+                Ok(reply)
             }
-            let value: Value = match serde_json::from_str(&line) {
-                Ok(v) => v,
-                Err(_) => {
-                    self.push_log(line);
-                    continue;
-                }
-            };
-            // 脚本通过 _idj_host.call 反向调用宿主（http / inflate）。
-            // 执行器由 HostBridgeState 注入，走宿主自己的 HTTP 栈，
-            // 这样域名白名单、cookie、代理和超时策略全都跟 idj1 插件一致。
-            if let Some(host_id) = value.get("host") {
-                let name = value.get("call").and_then(|v| v.as_str()).unwrap_or("");
-                let args = value.get("args").and_then(|v| v.as_str()).unwrap_or("{}");
-                let reply = match self.host_exec.clone() {
-                    Some(exec) => {
-                        let result = exec(name, args);
-                        let mut out = serde_json::Map::new();
-                        out.insert("hostResult".into(), host_id.clone());
-                        match result.get("e") {
-                            Some(err) => {
-                                out.insert("ok".into(), json!(false));
-                                out.insert("error".into(), err.clone());
-                            }
-                            None => {
-                                out.insert("ok".into(), json!(true));
-                                out.insert(
-                                    "data".into(),
-                                    result.get("v").cloned().unwrap_or(Value::Null),
-                                );
-                            }
-                        }
-                        Value::Object(out)
-                    }
-                    None => json!({
-                        "hostResult": host_id,
-                        "ok": false,
-                        "error": format!("宿主未注册 {}（PyHostClient 未注入 host_exec）", name)
-                    }),
-                };
-                if self
-                    .stdin
-                    .write_all(reply.to_string().as_bytes())
-                    .and_then(|_| self.stdin.write_all(b"\n"))
-                    .and_then(|_| self.stdin.flush())
-                    .is_err()
-                {
-                    let _ = self.kill();
-                    return Err(("E_PY_IO".into(), "回复 Python 宿主回调失败".into()));
-                }
-                continue;
+            Err(RecvTimeoutError::Timeout) => {
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+                self.kill();
+                Err((
+                    "E_PY_TIMEOUT".into(),
+                    format!("Python 宿主 {} 超时（60s）{}", method, tail(&self.logs(), 600)),
+                ))
             }
-            if value.get("id").and_then(|v| v.as_i64()) != Some(id) {
-                continue;
+            Err(RecvTimeoutError::Disconnected) => {
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+                Err((
+                    "E_PY_DIED".into(),
+                    format!("Python 宿主管道断开{}", tail(&self.logs(), 600)),
+                ))
             }
-            return Ok(value);
         }
     }
 
-    fn push_log(&mut self, line: String) {
-        if self.logs.len() >= LOG_LIMIT {
-            self.logs.pop_front();
+    fn push_log(&self, line: String) {
+        let mut logs = self.logs.lock().unwrap_or_else(|e| e.into_inner());
+        if logs.len() >= LOG_LIMIT {
+            logs.pop_front();
         }
-        self.logs.push_back(line);
+        logs.push_back(line);
     }
 
-    fn kill(&mut self) -> std::io::Result<()> {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        Ok(())
-    }
-}
-
-impl Drop for PyHostClient {
-    fn drop(&mut self) {
-        // 关闭 stdin = 宿主主动收尾（见 idj_py_host.py 的 _reader）。
-        // 再 kill 只为兜底，正常路径靠 EOF 优雅退出。
-        let _ = self.kill();
+    fn kill(&self) {
+        self.alive.store(false, Ordering::SeqCst);
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 

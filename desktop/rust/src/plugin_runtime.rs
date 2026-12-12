@@ -800,7 +800,7 @@ struct HostBridgeState {
     rt_handle: tokio::runtime::Handle,
     log_sink: LogSink,
     /// py: 源的长驻 Python 宿主，首次调用时惰性创建。
-    py: Option<PyHostClient>,
+    py: Option<std::sync::Arc<PyHostClient>>,
 }
 
 impl HostBridgeState {
@@ -843,6 +843,24 @@ impl HostBridgeState {
                 Ok(json!(supported))
             }
             "http.allowed" => Ok(json!(self.policy.allows_url(&s("url")))),
+            "proxyUrl" => {
+                // `getProxyUrl()` / `base.localProxy.Proxy.getUrl()` 的唯一数据来源。
+                // 之前这个回调没实现，脚本拿到的是空串，所有依赖本机代理的源都废掉。
+                let kind = {
+                    let k = s("kind");
+                    if k.is_empty() { "py".to_string() } else { k }
+                };
+                let site_key = {
+                    let k = s("siteKey");
+                    if k.is_empty() { self.plugin.id.clone() } else { k }
+                };
+                match crate::proxy::local_proxy_base() {
+                    Some(port) => Ok(json!(crate::proxy::local_proxy_url(
+                        port, &kind, &site_key
+                    ))),
+                    None => Ok(json!("")),
+                }
+            }
             "http.request" => self.http_request(&a),
             "cookie.get" => self.cookie_get(&a),
             "cookie.set" => {
@@ -1773,15 +1791,19 @@ impl HostBridgeState {
         if self.py.is_none() {
             self.py = Some(PyHostClient::start(&python, &host_script, tvbox.as_deref())?);
         }
-        let client = self.py.as_mut().expect("py client just initialized");
+        let client = self.py.as_ref().expect("py client just initialized").clone();
         if client.needs_host_exec() {
             client.set_host_exec(exec);
         }
+        // 同一个 py 进程还要接 `/proxy?...&do=py` 的 localProxy 回调，
+        // 把地址和脚本路径登记进代理层（重复注册是幂等的）。
+        crate::proxy::register_py_local_proxy(client.clone(), path.to_string());
         match client.call(path, request) {
             Ok(v) => Ok(v),
             Err(err) => {
                 // 进程级错误（崩溃/超时）丢掉旧进程，下次重新拉起。
                 if err.0.starts_with("E_PY_") {
+                    crate::proxy::unregister_py_local_proxy();
                     self.py = None;
                 }
                 Err(err)
