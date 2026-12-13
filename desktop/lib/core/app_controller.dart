@@ -625,6 +625,10 @@ class AppController extends ChangeNotifier {
         await _setMpvProp(platform, 'demuxer-max-back-bytes', '33554432');
         await _setMpvProp(platform, 'demuxer-readahead-secs', '30');
         await _setMpvProp(platform, 'network-timeout', '30');
+        // 注意：不要设置 load-unsafe-playlists=yes。实测它会让 libmpv 把 HLS 当普通
+        // playlist 逐片打开，表现为每隔一个分片的时长（2/4/8 秒）卡一次且 duration=0。
+        // HLS 分片由 lavf 的 hls demuxer 连读，本不需要该选项；"Use --load-unsafe-playlists"
+        // 报错应改在代理层把 playlist 里的相对地址归一化为公网 URL，而不是放开全局开关。
         const lavfReconnect = 'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=3';
         final demuxerOpts = StringBuffer(lavfReconnect);
         final key = cencKey.trim().toLowerCase();
