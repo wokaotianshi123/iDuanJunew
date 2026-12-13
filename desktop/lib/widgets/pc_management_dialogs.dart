@@ -1,11 +1,13 @@
 import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
+import '../core/builtin_subscriptions.dart';
 import '../core/app_controller.dart';
 import '../core/models.dart';
 import '../screens/detail_actor_screens.dart';
 import '../theme/doodle_kit.dart';
 import '../theme/idj_theme.dart';
+import 'builtin_subscription_chips.dart';
 import 'desktop_chrome.dart';
 
 /// Unified Modal for adding Plugins, Subscriptions, Local Bundles/Backups, or MacCMS Sites.
@@ -31,6 +33,9 @@ class _AddPluginOrCmsDialogState extends State<AddPluginOrCmsDialog> {
   final _cmsApiCtrl = TextEditingController();
   bool _cmsAdult = false;
 
+  /// 正在导入的内置订阅地址（用来给对应按钮显示 loading，而不是全部转圈）。
+  String? _activeBuiltin;
+
   @override
   void initState() {
     super.initState();
@@ -52,7 +57,25 @@ class _AddPluginOrCmsDialogState extends State<AddPluginOrCmsDialog> {
       widget.ctrl.showToast('请输入订阅地址或插件链接');
       return;
     }
-    final ok = await widget.ctrl.importUrlSmart(u);
+    _urlCtrl.text = u;
+    await _runUrlImport(u);
+  }
+
+  /// 内置订阅一键导入：直接走和手输地址完全相同的入口，
+  /// 判定/路由/落库都在 Rust 兼容层，前端只是替用户把地址填进去。
+  Future<void> _importBuiltin(BuiltinSubscription sub) async {
+    if (widget.ctrl.importingSource) return;
+    _urlCtrl.text = sub.url;
+    setState(() => _activeBuiltin = sub.url);
+    try {
+      await _runUrlImport(sub.url);
+    } finally {
+      if (mounted) setState(() => _activeBuiltin = null);
+    }
+  }
+
+  Future<void> _runUrlImport(String url) async {
+    final ok = await widget.ctrl.importUrlSmart(url);
     if (ok && mounted) Navigator.of(context).pop(true);
   }
 
@@ -160,6 +183,12 @@ class _AddPluginOrCmsDialogState extends State<AddPluginOrCmsDialog> {
                           leadingIcon: Icons.link_rounded,
                           mono: true,
                           onSubmitted: (_) => _importUrl(),
+                        ),
+                        const SizedBox(height: 14),
+                        BuiltinSubscriptionChips(
+                          busy: widget.ctrl.importingSource,
+                          activeUrl: _activeBuiltin,
+                          onPick: _importBuiltin,
                         ),
                         const SizedBox(height: 18),
                         Row(

@@ -3,11 +3,13 @@ import 'dart:ui';
 import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
 import '../core/app_controller.dart';
+import '../core/builtin_subscriptions.dart';
 import '../core/models.dart';
 import '../theme/doodle_kit.dart';
 import '../theme/idj_theme.dart';
 import '../theme/motion_kit.dart';
 import '../theme/skeleton_kit.dart';
+import '../widgets/builtin_subscription_chips.dart';
 import '../widgets/desktop_chrome.dart';
 import 'detail_actor_screens.dart';
 
@@ -24,6 +26,9 @@ class _HomeScreenState extends State<HomeScreen> {
   final _scrollCtrl = ScrollController();
   int _heroIdx = 0;
   bool _showBackToTop = false;
+
+  /// 正在导入的内置订阅（首页快速面板里那排 chip）。
+  String? _activeBuiltinUrl;
 
   @override
   void initState() {
@@ -61,6 +66,20 @@ class _HomeScreenState extends State<HomeScreen> {
     final path = res?.files.single.path;
     if (path != null) {
       await widget.ctrl.handleDroppedFile(path);
+    }
+  }
+
+  /// 内置订阅一键导入：地址塞回输入框（用户能看到到底导了什么），
+  /// 再走和「立即导入」按钮完全相同的 `importUrlSmart`。
+  Future<void> _importBuiltin(BuiltinSubscription sub) async {
+    if (widget.ctrl.importingSource) return;
+    _quickUrlCtrl.text = sub.url;
+    setState(() => _activeBuiltinUrl = sub.url);
+    try {
+      final ok = await widget.ctrl.importUrlSmart(sub.url);
+      if (ok) _quickUrlCtrl.clear();
+    } finally {
+      if (mounted) setState(() => _activeBuiltinUrl = null);
     }
   }
 
@@ -1057,6 +1076,14 @@ class _HomeScreenState extends State<HomeScreen> {
                       style: TextStyle(color: c.accent, fontSize: 12.5, fontWeight: FontWeight.w600),
                     ),
                   ],
+                  const SizedBox(height: 14),
+                  // 五个内置订阅：点一下就走和手输地址同一条导入链路。
+                  BuiltinSubscriptionChips(
+                    compact: true,
+                    busy: ctrl.importingSource,
+                    activeUrl: _activeBuiltinUrl,
+                    onPick: _importBuiltin,
+                  ),
                   const SizedBox(height: 16),
                   Wrap(
                     spacing: 10,

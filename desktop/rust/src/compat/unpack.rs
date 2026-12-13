@@ -118,7 +118,7 @@ fn unpack_zip(
         }
     }
 
-    if !root_manifest && folder_modules.len() > 1 {
+    if !root_manifest && !folder_modules.is_empty() {
         let mut out = Vec::new();
         for folder in folder_modules {
             let prefix = format!("{}/", folder);
@@ -295,6 +295,23 @@ mod tests {
         let packs = unpack(&bundle, "modules.zip").unwrap();
         assert_eq!(packs.len(), 2, "2 个目录应摊成 2 个源，不是 4 个");
         assert!(packs[0].has_root("manifest.json"));
+    }
+
+    /// GitHub `archive/refs/tags/<tag>.zip` 只有**一层**外层目录，
+    /// 在线仓库（moduleIndex）的模块包全是这个形状。不剥掉外层，
+    /// 包里就找不到根 `manifest.json`，模块会被当成订阅脚本拆。
+    #[test]
+    fn single_wrapped_folder_is_one_module() {
+        let wrapped = make_zip(&[
+            ("beabox-1.0.1/manifest.json", br#"{"id":"beabox","name":"beabox"}"#),
+            ("beabox-1.0.1/main.js", b"var spider = {};"),
+            ("beabox-1.0.1/.github/workflows/module.yml", b"name: build"),
+        ]);
+        let packs = unpack(&wrapped, "v1.0.1.zip").unwrap();
+        assert_eq!(packs.len(), 1, "单层目录要剥成 1 个模块包，不是订阅包");
+        assert!(packs[0].has_root("manifest.json"), "剥完外层，清单应在包根");
+        assert!(packs[0].has_root("main.js"));
+        assert_eq!(packs[0].name_hint, "beabox-1.0.1");
     }
 
     #[test]

@@ -774,6 +774,127 @@ fn xbpq_ids_of(sites: &[Value]) -> Vec<String> {
     ids
 }
 
+/// 批量合集里的一条站点，已规整成「单条规则」形态。
+pub struct XbpqSite {
+    /// 显示名（取不到就退站点根）。
+    pub name: String,
+    /// 站点根，取不到时从规则里的 `主页url` 反推。
+    pub base: String,
+    /// 规则本体 JSON 文本（对象或字符串两种历史写法都归一成对象）。
+    /// **可以合法为空**：`type:"json"` 的苹果 CMS 采集接口没有 XBPQ 规则，
+    /// 站点本身就是 `…/api.php/provide/vod/…` 采集端点，导入端要走
+    /// `maccms_sites` 而不是侧车规则。
+    pub rule: String,
+}
+
+/// 判断站点根是不是苹果 CMS 采集端点（`…/api.php/provide/vod/…` 形态）。
+/// 加速前缀拼接形态（`https://加速域名/https://真实站/api.php/provide/vod/at/xml`）
+/// 也算——`Url::parse` 后整段都在 path 里，字符串判断同样命中。
+pub fn is_collect_endpoint(base: &str) -> bool {
+    let lower = base.to_lowercase();
+    lower.contains("/api.php") || lower.contains("/provide/vod")
+}
+
+/// 从规则文本里抓站点根（`主页url`/`首页url`/`分类url`… 取第一个像 URL 的）。
+///
+/// `compat/sidecar.rs` 里有一份同样语义的 `rule_base`，但那是执行层模块（会
+/// 拉进程、起 HTTP 客户端），纯判定区不能依赖它，否则 `detect` 被单独测试时
+/// 会连带整个执行层一起编译。
+fn rule_site_base(rule: &str) -> String {
+    let Ok(value) = serde_json::from_str::<Value>(rule.trim()) else {
+        return String::new();
+    };
+    let mut objects: Vec<&Value> = Vec::new();
+    match &value {
+        Value::Object(_) => objects.push(&value),
+        Value::Array(items) => objects.extend(items.iter().filter(|v| v.is_object())),
+        _ => {}
+    }
+    for key in ["主页url", "首页url", "请求", "分类url", "分类Url", "搜索url", "base", "baseUrl"] {
+        for obj in &objects {
+            if let Some(raw) = obj.get(key).and_then(|v| v.as_str()) {
+                let trimmed = raw.trim();
+                if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                    let clean = trimmed.split('{').next().unwrap_or(trimmed);
+                    let clean = clean.trim_end_matches('/');
+                    if !clean.is_empty() {
+                        return clean.to_string();
+                    }
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+/// 取 XBPQ 批量合集（`format=duanju-custom-sources` + `sites`）里的站点。
+///
+/// 判定仍然只在 `classify_json` 的 `@J01`；这里只做「拆条」，供导入端把
+/// 一个合集展开成 N 个独立源。**必须先拆再喂侧车**：侧车 `addCustomSource`
+/// 只吃单条规则，整份合集塞进去会报「规则 JSON 无法识别：需包含「主页url」等字段」，
+/// 于是合集里 36 个站一个都进不来。
+///
+/// 两跳分流（这是 `jgcj/hongguo.json` 那种合集能导入的唯一前提）：
+///   * 有 `rule` → XBPQ 规则源，走侧车；
+///   * `rule` 为空且 `url` 是 `…/api.php/provide/vod/…` → 苹果 CMS 采集站，
+///     走 `maccms_sites`。68 条全是这种空 rule 采集接口，早先按「规则为空就丢」
+///     处理，结果整份合集只报「合集里没有可展开的站点」。
+///
+/// id 复用 `xbpq_id_of(base)`，和侧车自己算的 `custom:<sha16>` 同源，
+/// 重复导入同一条站点会覆盖而不是堆出两份。
+pub fn xbpq_sites(text: &str) -> Option<Vec<XbpqSite>> {
+    let parsed = parse_json_loose(text)?;
+    let map = parsed.as_object()?;
+    if map.get("format").and_then(|v| v.as_str()) != Some("duanju-custom-sources") {
+        return None;
+    }
+    let sites = map.get("sites")?.as_array()?;
+    let mut out: Vec<XbpqSite> = Vec::new();
+    for row in sites {
+        let Some(obj) = row.as_object() else {
+            continue;
+        };
+        // `rule` 允许是对象、JSON 字符串，也允许缺失/空串（采集接口形态）。
+        let rule_text = match obj.get("rule") {
+            Some(Value::Object(_)) => serde_json::to_string(obj.get("rule")?).ok()?,
+            Some(Value::String(raw)) => raw.trim().to_string(),
+            _ => String::new(),
+        };
+        let declared = obj
+            .get("url")
+            .or_else(|| obj.get("base"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        // 合集里有的条目只给了规则、没给站点根：从规则里反推，否则这条没法请求。
+        let base = if declared.is_empty() {
+            rule_site_base(&rule_text)
+        } else {
+            declared
+        };
+        if base.is_empty() {
+            continue;
+        }
+        // 没规则的必须是采集端点，否则是一条「既没规则也没站点」的空壳，落了也没用。
+        if rule_text.is_empty() && !is_collect_endpoint(&base) {
+            continue;
+        }
+        let name = obj
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| base.clone());
+        out.push(XbpqSite { name, base, rule: rule_text });
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
 // ---------------------------------------------------------------- 代码分支
 
 fn classify_code(text: &str, file_name: &str) -> Option<DetectResult> {
@@ -1293,5 +1414,52 @@ mod tests {
             );
         }
         println!("compat golden：{checks} 项断言全绿（{} 条用例）", cases.len());
+    }
+
+    /// `jgcj/hongguo.json` 的真实形态：68 条 `type:"json"` 苹果 CMS 采集接口，
+    /// `rule` 全为空串、`url` 全是「加速前缀 + 真实地址」拼接。
+    ///
+    /// 早先按「规则为空就丢弃」处理，`xbpq_sites` 返回 `None`，
+    /// 界面只报「合集里没有可展开的站点」——68 个站一个都进不来。
+    #[test]
+    fn collect_endpoint_rows_survive_empty_rule() {
+        let text = r#"{
+          "format": "duanju-custom-sources",
+          "version": 1,
+          "count": 3,
+          "sites": [
+            {"name":"茅台资源站采集接口","url":"https://cfkua.wokaotianshi.eu.org/https://caiji.maotaizy.cc/api.php/provide/vod/at/xml","rule":"","type":"json"},
+            {"name":"如意资源网采集接口","url":"https://cj.rycjapi.com/api.php/provide/vod/","rule":"","type":"json"},
+            {"name":"空壳站","url":"https://empty.example.com","rule":"","type":"json"}
+          ]
+        }"#;
+        let sites = super::xbpq_sites(text).expect("合集要能拆出站点");
+        assert_eq!(sites.len(), 2, "空 rule 且不是采集端点的「空壳站」要丢掉");
+        assert!(sites[0].rule.is_empty(), "采集接口条目的规则本来就是空的");
+        assert_eq!(sites[0].name, "茅台资源站采集接口");
+        // 加速拼接形态必须整体保留：只取 `scheme://host` 会丢到真实站点的路径。
+        assert!(
+            sites[0].base.contains("/api.php/provide/vod/at/xml"),
+            "拼接形态要整段保留，不能只留加速域名：{}",
+            sites[0].base
+        );
+        assert!(super::is_collect_endpoint(&sites[0].base));
+        assert!(super::is_collect_endpoint(&sites[1].base));
+        assert!(!super::is_collect_endpoint("https://t.8090kaifu.com"));
+    }
+
+    /// 带规则的合集不能因为新分流被误判成采集站。
+    #[test]
+    fn rule_rows_stay_xbpq() {
+        let text = r#"{
+          "format": "duanju-custom-sources",
+          "sites": [
+            {"name":"t8090","url":"https://t.8090kaifu.com","rule":{"主页url":"https://t.8090kaifu.com","分类":"短剧$30"}}
+          ]
+        }"#;
+        let sites = super::xbpq_sites(text).expect("带规则的合集要能拆");
+        assert_eq!(sites.len(), 1);
+        assert!(!sites[0].rule.is_empty(), "规则条目要保留规则本体");
+        assert!(super::xbpq_id_of("https://t.8090kaifu.com").ends_with("733ebd9d1e415937"));
     }
 }

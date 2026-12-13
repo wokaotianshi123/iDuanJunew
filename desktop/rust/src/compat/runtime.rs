@@ -1673,12 +1673,30 @@ module.exports = {
         assert!(!streams.is_empty(), "py 源 play 没有 streams：{:?}", p);
         let url = streams[0]["url"].as_str().unwrap_or("");
         assert!(!url.is_empty(), "py 源播放地址为空");
-        // 真流必须带媒体扩展名或指向宿主本机代理，不能是站点首页。
+        // 真流必须带媒体扩展名、或在查询串里声明了自己是媒体、或指向宿主本机代理，
+        // 不能是站点首页。
+        //
+        // 红果/CDN 现在给的是「无扩展名 + 查询串」形态：
+        //   https://v26-reading-video.qznovelvod.com/…/video/tos/cn/tos-cn-v-6fcc8e/…?
+        //     a=8662&…&mime_type=video_mp4&…
+        // 只认 `.mp4` 会把这种真流判成软失败，所以查询串里的媒体声明也得算数。
         let lower = url.to_ascii_lowercase();
+        let has_ext = [".m3u8", ".mp4", ".m4v", ".flv", ".ts", ".mpd"]
+            .iter()
+            .any(|ext| lower.contains(ext));
+        let declared_media = [
+            "mime_type=video",
+            "mime=video",
+            "format=mp4",
+            "format=m3u8",
+            "type=video",
+            "/video/tos/",
+        ]
+        .iter()
+        .any(|hint| lower.contains(hint));
+        let host_proxy = lower.contains("127.0.0.1") || lower.contains("localhost");
         assert!(
-            [".m3u8", ".mp4", ".m4v", ".flv", ".ts", ".mpd"]
-                .iter()
-                .any(|ext| lower.contains(ext)),
+            has_ext || declared_media || host_proxy,
             "py 源播放地址不像真流（源端软失败没被拦住）：{}",
             url
         );

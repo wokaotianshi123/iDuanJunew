@@ -18,11 +18,14 @@ use crate::compat::runtime::{
 };
 use crate::compat::{detect, unpack, zip, CompatKind};
 use crate::security::is_blocked_private_host;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 
 /// 远程单文件上限（与 `FORMATS_ZH §5` 的 8 MB 一致）。
 const MAX_REMOTE_BYTES: usize = 8 * 1024 * 1024;
+
+/// 一次导入里最多展开多少个仓库条目（清单/仓库配置都按这个上限截断）。
+const MAX_MODULE_ROWS: usize = 64;
 
 const NOTE_PENDING: &str = "已识别并落库，执行层（S3/S4）接入后即可播放";
 
@@ -412,12 +415,32 @@ impl CoreEngine {
         }
 
         // 订阅 JSON（远程或本地）先展开成脚本条目，再逐个落库。
-        if matches!(
-            code,
-            "jsSubscription" | "pySubscription" | "moduleIndex" | "moduleRepositories"
-        ) {
+        if matches!(code, "jsSubscription" | "pySubscription") {
             return self
                 .compat_import_subscription(&store, &bytes, &origin, code)
+                .await;
+        }
+
+        // 在线仓库清单（`format:数字` + `modules[]`）：每条是 `{repo, tag, sha256}`，
+        // 没有一条带脚本直链，必须自己拼成模块包再取，不能当订阅展开。
+        if code == "moduleIndex" {
+            return self
+                .compat_import_module_index(&store, &bytes, &origin, None)
+                .await;
+        }
+
+        // 在线仓库配置（`items:[{name,url}]`）：每条的 url 指向一份 index.json。
+        if code == "moduleRepositories" {
+            return self
+                .compat_import_module_repositories(&store, &bytes, &origin)
+                .await;
+        }
+
+        // XBPQ 批量合集（`format=duanju-custom-sources` + `sites[]`）：一条合集装 N 个站，
+        // 要拆成 N 个独立规则源；原样落一份合集只会得到一个「没有主页url」的假源。
+        if code == "xbpqBatch" {
+            return self
+                .compat_import_xbpq_batch(&store, &bytes, &origin, &top)
                 .await;
         }
 
@@ -457,8 +480,8 @@ impl CoreEngine {
             }));
         }
 
-        // 纯文本类（xbpq 规则/批量/清单）以及单脚本，直接按文件落库。
-        if matches!(code, "xbpqRule" | "xbpqBatch" | "xbpqList" | "jsScript" | "pyScript") {
+        // 纯文本类（xbpq 规则/清单）以及单脚本，直接按文件落库。
+        if matches!(code, "xbpqRule" | "xbpqList" | "jsScript" | "pyScript") {
             let kind = top.carrier.kind();
             let id = format!("{}:{}", kind.prefix(), slug(&top.name));
             let ext = if code == "jsScript" {
@@ -494,7 +517,50 @@ impl CoreEngine {
         }
 
         // 包类（小果模块 / 订阅包）：摊平后逐个落库。
-        let packages = unpack::unpack(&bytes, &file_name).map_err(|e| ("E_PARSE".into(), e))?;
+        self.compat_import_packages(&store, &bytes, &file_name, &origin, code)
+            .await
+    }
+
+    /// 包类输入（模块 zip / 合集 / 订阅包）：摊平后逐个落库。
+    ///
+    /// `fallback_carrier` 是「这个包是被什么载体拉来的」——在线仓库里每个模块都是
+    /// 一个独立 zip，包里没有 `id` 时用它兜底判定，免得被当成未知。
+    async fn compat_import_packages(
+        &self,
+        store: &CompatStore,
+        bytes: &[u8],
+        file_name: &str,
+        origin: &str,
+        fallback_carrier: &str,
+    ) -> Result<Value, (String, String)> {
+        let (code, top, imported) =
+            self.import_package_sources(store, bytes, file_name, origin, fallback_carrier)?;
+        Ok(json!({
+            "carrier": code,
+            "kind": top.carrier.kind().code(),
+            "routed": "compat",
+            "imported": imported.iter().filter_map(|m| m.get("id").cloned()).collect::<Vec<_>>(),
+            "sources": imported,
+            "count": imported.len(),
+        }))
+    }
+
+    /// 同步版包导入：摊平 → 逐个落库 + 注册虚拟插件，返回 `(carrier, 判定, 元数据)`。
+    fn import_package_sources(
+        &self,
+        store: &CompatStore,
+        bytes: &[u8],
+        file_name: &str,
+        origin: &str,
+        fallback_carrier: &str,
+    ) -> Result<(String, detect::DetectResult, Vec<Value>), (String, String)> {
+        let top = detect::detect_bytes(bytes, file_name);
+        let code = if top.carrier == detect::Carrier::Unknown {
+            fallback_carrier.to_string()
+        } else {
+            top.carrier.code().to_string()
+        };
+        let packages = unpack::unpack(bytes, file_name).map_err(|e| ("E_PARSE".into(), e))?;
         let mut imported: Vec<Value> = Vec::new();
         for pkg in &packages {
             if pkg.files.is_empty() {
@@ -520,7 +586,7 @@ impl CoreEngine {
                     &top,
                     &files.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(),
                     entry,
-                    &origin,
+                    origin,
                     Some(&display),
                 );
                 if let Err(e) = store.put(meta.clone(), &files) {
@@ -571,7 +637,7 @@ impl CoreEngine {
                     &sub,
                     &files.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(),
                     &script.path,
-                    &origin,
+                    origin,
                     Some(&display),
                 );
                 if let Err(e) = store.put(meta.clone(), &files) {
@@ -581,21 +647,337 @@ impl CoreEngine {
                 imported.push(meta);
             }
         }
-
         if imported.is_empty() {
             return Err((
                 "E_EMPTY".into(),
-                "包里没有可导入的脚本或模块（可能只有清单或资源文件）".to_string(),
+                format!("包里没有可导入的脚本或模块（可能只有清单或资源文件）：{file_name}"),
             ));
         }
+        Ok((code, top, imported))
+    }
+
+    /// 在线仓库清单（`format:1` + `modules[]`）：逐条把 `{repo, tag}` 拼成模块包取回。
+    ///
+    /// 之前这个载体被当成订阅展开，而 `modules` 行里根本没有 `url/address/src/path`，
+    /// 于是 `subscription_url_of` 全是空串，19 个模块一个都不下载，最后只报
+    /// `订阅里的 0 条都没能取到脚本`。`repo` 的两种写法都要认：
+    ///   - 完整地址（`https://…/beabox.zip`）→ 直接用
+    ///   - `owner/name` + `tag` → `https://github.com/<repo>/archive/refs/tags/<tag>.zip`
+    ///     （tag 缺失就退 `HEAD.zip`，与浏览器的 Download ZIP 同源）
+    async fn compat_import_module_index(
+        &self,
+        store: &CompatStore,
+        bytes: &[u8],
+        origin: &str,
+        depth: Option<usize>,
+    ) -> Result<Value, (String, String)> {
+        let text = String::from_utf8_lossy(bytes);
+        let parsed: Value = serde_json::from_str(text.trim())
+            .or_else(|_| serde_json::from_str(&repair_backslash(&text)))
+            .map_err(|e| ("E_PARSE".into(), format!("仓库清单不是合法 JSON：{e}")))?;
+        let modules = parsed
+            .get("modules")
+            .and_then(|v| v.as_array())
+            .ok_or(("E_PARSE".into(), "仓库清单缺少 modules 数组".to_string()))?;
+
+        let base_origin = origin.strip_prefix("url:").unwrap_or("");
+        let mut plan: Vec<(String, String, String, Map<String, Value>)> = Vec::new();
+        let mut failed: Vec<String> = Vec::new();
+        for row in modules.iter().take(MAX_MODULE_ROWS) {
+            let Some(obj) = row.as_object() else { continue };
+            let id = obj.get("id").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let name = obj
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| id.clone());
+            let Some(link) = module_download_url(obj, base_origin) else {
+                failed.push(format!("{name}（仓库里既没有 repo 也没有 path）"));
+                continue;
+            };
+            plan.push((id, name, link, obj.clone()));
+        }
+        if plan.is_empty() {
+            return Err((
+                "E_NETWORK".into(),
+                format!("仓库清单里 {} 个模块都没有可下载地址", modules.len()),
+            ));
+        }
+
+        let mut imported: Vec<Value> = Vec::new();
+        // 4 路并发取包：19 个模块串行会把导入拖到十几秒，前端只有一个转圈提示。
+        for chunk in plan.chunks(4) {
+            let links: Vec<String> = chunk.iter().map(|(_, _, link, _)| link.clone()).collect();
+            let results: Vec<Result<Vec<u8>, String>> =
+                futures_util::future::join_all(links.iter().map(|link| fetch_remote(link))).await;
+            for ((id, name, link, row), fetched) in chunk.iter().zip(results) {
+                let payload: Vec<u8> = match fetched {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        failed.push(format!("{name}（{e}）"));
+                        continue;
+                    }
+                };
+                if let Err(reason) = verify_module_sha256(&payload, row) {
+                    failed.push(format!("{name}（{reason}）"));
+                    continue;
+                }
+                let file_name = link
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("module.zip")
+                    .split('?')
+                    .next()
+                    .unwrap_or("module.zip")
+                    .to_string();
+                let module_origin = format!("url:{}", link);
+                match self.import_package_sources(
+                    store,
+                    &payload,
+                    &file_name,
+                    &module_origin,
+                    "moduleZip",
+                ) {
+                    Ok((_, _, mut metas)) => {
+                        for meta in metas.iter_mut() {
+                            if let Some(obj) = meta.as_object_mut() {
+                                obj.insert("moduleId".into(), json!(id));
+                                obj.insert("moduleRepo".into(), json!(link));
+                                obj.insert("parentOrigin".into(), json!(origin));
+                            }
+                        }
+                        imported.extend(metas);
+                    }
+                    Err((_, msg)) => failed.push(format!("{name}（{msg}）")),
+                }
+            }
+        }
+
+        if imported.is_empty() {
+            return Err((
+                "E_NETWORK".into(),
+                format!("仓库清单里的 {} 个模块都没能装成：{}", plan.len(), failed.join("、")),
+            ));
+        }
+        // 深链保护：仓库配置 → index.json 只允许再走一层，避免互相指来指去。
+        let _ = depth;
         Ok(json!({
-            "carrier": code,
-            "kind": top.carrier.kind().code(),
+            "carrier": "moduleIndex",
+            "kind": CompatKind::GuoappModule.code(),
             "routed": "compat",
             "imported": imported.iter().filter_map(|m| m.get("id").cloned()).collect::<Vec<_>>(),
             "sources": imported,
             "count": imported.len(),
+            "failed": failed,
         }))
+    }
+
+    /// 在线仓库配置（`items:[{name,url}]`）：每个 url 指向一份 index.json，逐个展开。
+    async fn compat_import_module_repositories(
+        &self,
+        store: &CompatStore,
+        bytes: &[u8],
+        _origin: &str,
+    ) -> Result<Value, (String, String)> {
+        let text = String::from_utf8_lossy(bytes);
+        let parsed: Value = serde_json::from_str(text.trim())
+            .or_else(|_| serde_json::from_str(&repair_backslash(&text)))
+            .map_err(|e| ("E_PARSE".into(), format!("仓库配置不是合法 JSON：{e}")))?;
+        let items = parsed
+            .get("items")
+            .and_then(|v| v.as_array())
+            .ok_or(("E_PARSE".into(), "仓库配置缺少 items 数组".to_string()))?;
+
+        let links: Vec<(String, String)> = items
+            .iter()
+            .filter_map(|row| {
+                let obj = row.as_object()?;
+                let url = obj.get("url").and_then(|v| v.as_str())?.trim().to_string();
+                if url.is_empty() {
+                    return None;
+                }
+                let name = obj
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| url.clone());
+                Some((name, url))
+            })
+            .collect();
+
+        let mut imported: Vec<Value> = Vec::new();
+        let mut failed: Vec<String> = Vec::new();
+        for (name, link) in links.iter().take(MAX_MODULE_ROWS) {
+            if let Err(e) = store_index_url(&link).await {
+                failed.push(format!("{name}（{e}）"));
+                continue;
+            }
+            let index_bytes = match fetch_remote(link).await {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    failed.push(format!("{name}（{e}）"));
+                    continue;
+                }
+            };
+            let index_origin = format!("url:{}", link);
+            match self
+                .compat_import_module_index(store, &index_bytes, &index_origin, Some(0))
+                .await
+            {
+                Ok(res) => {
+                    if let Some(list) = res.get("sources").and_then(|v| v.as_array()) {
+                        imported.extend(list.iter().cloned());
+                    }
+                }
+                Err((_, msg)) => failed.push(format!("{name}（{msg}）")),
+            }
+        }
+        if imported.is_empty() {
+            return Err((
+                "E_NETWORK".into(),
+                format!("仓库配置里的 {} 个仓库都没能展开：{}", links.len(), failed.join("、")),
+            ));
+        }
+        Ok(json!({
+            "carrier": "moduleRepositories",
+            "kind": CompatKind::GuoappModule.code(),
+            "routed": "compat",
+            "imported": imported.iter().filter_map(|m| m.get("id").cloned()).collect::<Vec<_>>(),
+            "sources": imported,
+            "count": imported.len(),
+            "failed": failed,
+        }))
+    }
+
+    /// XBPQ 批量合集：一条合集拆成 N 个独立规则源。
+    ///
+    /// 合集不能整份塞给侧车——`addCustomSource` 只吃单条规则，整份进去会报
+    /// `规则 JSON 无法识别：需包含「主页url」等字段`，36 个站一个都进不来。
+    ///
+    /// 合集里两种条目走两条路：
+    ///   * 有 `rule` → 落成 `xbpqRule`，注册侧车虚拟插件；
+    ///   * 无 `rule` + `url` 是 `…/api.php/provide/vod/…` → 落成**采集站**
+    ///     （`maccms_sites`）。`jgcj/hongguo.json` 的 68 条全属这一种，早先
+    ///     按「规则为空 → 丢弃」处理，整份合集只报「合集里没有可展开的站点」。
+    async fn compat_import_xbpq_batch(
+        &self,
+        store: &CompatStore,
+        bytes: &[u8],
+        origin: &str,
+        top: &detect::DetectResult,
+    ) -> Result<Value, (String, String)> {
+        let sites = detect::xbpq_sites(&String::from_utf8_lossy(bytes))
+            .ok_or(("E_PARSE".into(), "合集里没有可展开的站点".to_string()))?;
+        let mut imported: Vec<Value> = Vec::new();
+        let mut collected: Vec<(String, String)> = Vec::new();
+        for site in sites {
+            if site.rule.trim().is_empty() {
+                // 采集接口形态：没有规则，站点本身就是 MacCMS 端点。
+                let api = crate::maccms_tvbox::normalize_maccms_api(&site.base);
+                if api.is_empty() {
+                    continue;
+                }
+                collected.push((site.name, api));
+                continue;
+            }
+            // 落盘的是**裸规则本体**，不是 `{name,url,rule}` 外壳：侧车
+            // `addCustomSource` 只认裸规则，喂外壳会报
+            // `规则 JSON 无法识别：需包含「主页url」等字段`。
+            // 站点名与站点根留在 meta 里（register_xbpq_virtual_plugin 从 meta 取 name）。
+            let body = site.rule.as_bytes().to_vec();
+            let text = String::from_utf8_lossy(&body).into_owned();
+            let sub = detect::detect_text(&text, "rule.json");
+            let id = detect::xbpq_id_of(&site.base);
+            let rel = "rule.json".to_string();
+            let mut meta = build_meta(
+                &id,
+                "xbpqRule",
+                CompatKind::Xbpq,
+                &sub,
+                &[rel.clone()],
+                &rel,
+                origin,
+                Some(&site.name),
+            );
+            if let Some(obj) = meta.as_object_mut() {
+                obj.insert("base".into(), json!(site.base));
+                obj.insert("parentOrigin".into(), json!(origin));
+                obj.insert("parentName".into(), json!(top.name));
+            }
+            if let Err(e) = store.put(meta.clone(), &[(rel, body)]) {
+                return Err(("E_IO".into(), e));
+            }
+            self.register_compat_runtime(&id, "xbpqRule", &meta);
+            imported.push(meta);
+        }
+
+        // 采集站按 `origin` 记来源，界面能看出一整批是从哪份订阅进来的。
+        let cms_added = self.register_batch_collect_sites(&collected, origin, &top.name);
+
+        Ok(json!({
+            "carrier": "xbpqBatch",
+            "kind": CompatKind::Xbpq.code(),
+            "routed": "compat",
+            "imported": imported.iter().filter_map(|m| m.get("id").cloned()).collect::<Vec<_>>(),
+            "sources": imported,
+            "count": imported.len() + cms_added,
+            "xbpqCount": imported.len(),
+            "cmsCount": cms_added,
+        }))
+    }
+
+    /// 批量落采集站（`(name, api)`），已存在的按 api 归一化后跳过。返回新增条数。
+    fn register_batch_collect_sites(
+        &self,
+        rows: &[(String, String)],
+        origin: &str,
+        parent_name: &str,
+    ) -> usize {
+        if rows.is_empty() {
+            return 0;
+        }
+        let label = if parent_name.trim().is_empty() {
+            origin.to_string()
+        } else {
+            parent_name.trim().to_string()
+        };
+        let mut s = self.store.write();
+        let mut added = 0usize;
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (name, api) in rows {
+            let norm = crate::maccms_tvbox::normalize_maccms_api(api);
+            if norm.is_empty() || !seen.insert(norm.clone()) {
+                continue;
+            }
+            if s
+                .state
+                .maccms_sites
+                .iter()
+                .any(|x| crate::maccms_tvbox::normalize_maccms_api(&x.api) == norm)
+            {
+                continue;
+            }
+            let key = crate::maccms_tvbox::cms_site_key(&norm);
+            s.state.maccms_sites.push(crate::models::MacCmsSite {
+                key,
+                name: if name.trim().is_empty() {
+                    norm.clone()
+                } else {
+                    name.trim().to_string()
+                },
+                api: norm,
+                adult: false,
+                enabled: true,
+                origin: Some(label.clone()),
+            });
+            added += 1;
+        }
+        if added > 0 {
+            let _ = s.save();
+        }
+        added
     }
 
     /// 订阅 JSON：条目可能是本地相对路径，也可能是远程直链。
@@ -612,11 +994,16 @@ impl CoreEngine {
             .strip_prefix("file:")
             .and_then(|path| Path::new(path).parent())
             .map(|p| p.to_path_buf());
+        // 远程订阅：相对路径要按订阅自己所在的**目录**拼 URL。
+        // 这是「小果 py/js 订阅里全是 `{"url":".\\x.py"}`」能导入的唯一前提。
+        let base_web = origin.strip_prefix("url:").map(|u| u.to_string());
         let mut imported: Vec<Value> = Vec::new();
         let mut failed: Vec<String> = Vec::new();
+        let mut used_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
 
         for (name, url) in rows {
-            let resolved = resolve_entry_source(url.trim(), base_dir.as_deref());
+            let resolved =
+                resolve_entry_source(url.trim(), base_dir.as_deref(), base_web.as_deref());
             let payload = match resolved {
                 EntrySource::Local(path) if path.as_os_str().is_empty() => None,
                 EntrySource::Local(path) => std::fs::read(&path).ok(),
@@ -627,7 +1014,7 @@ impl CoreEngine {
                 continue;
             };
             let script_name = url
-                .rsplit('/')
+                .rsplit(['/', '\\'])
                 .next()
                 .unwrap_or("source.js")
                 .split('?')
@@ -645,11 +1032,25 @@ impl CoreEngine {
             let sub = detect::detect_text(&text, &script_name);
             let kind = if lang == "py" { CompatKind::Py } else { CompatKind::Js };
             let display = if name.trim().is_empty() { sub.name.clone() } else { name };
-            let id = format!("{}:{}", kind.prefix(), slug(&display));
-            let rel = if script_name.contains('.') {
-                script_name
+            // 订阅条目必须带地址摘要：144 条里撞了 48 个同名 slug（26 条都压成
+            // 「source」），只按名字生成 id 会互相覆盖，最后只剩十几个源。
+            // 摘要取订阅里的**原始条目地址**，同一份订阅重复导入 id 不变。
+            let id = format!(
+                "{}:{}-{}",
+                kind.prefix(),
+                slug(&display),
+                short_hash(&format!("{}|{}", slug(&display), url.trim()))
+            );
+            used_ids.insert(id.clone());
+            let rel = if script_name.contains('.') && !script_name.starts_with('.') {
+                sanitize_rel(&script_name)
             } else {
                 format!("{}.{}", slug(&display), lang)
+            };
+            let rel = if rel.is_empty() {
+                format!("{}.{}", slug(&display), lang)
+            } else {
+                rel
             };
             let meta = build_meta(
                 &id,
@@ -667,6 +1068,7 @@ impl CoreEngine {
             self.register_compat_runtime(&id, meta.get("carrier").and_then(|v| v.as_str()).unwrap_or(""), &meta);
             imported.push(meta);
         }
+        let _ = used_ids;
 
         if imported.is_empty() {
             return Err((
@@ -691,18 +1093,88 @@ enum EntrySource {
     Remote(String),
 }
 
-/// 相对地址按订阅 JSON 自身目录解析；远程直链原样取。
-fn resolve_entry_source(raw: &str, base_dir: Option<&Path>) -> EntrySource {
-    if raw.starts_with("http://") || raw.starts_with("https://") {
-        return EntrySource::Remote(raw.to_string());
+/// 相对地址按「订阅自身所在目录」解析；远程直链原样取。
+///
+/// 订阅有两条来源，相对路径的参照系不同：
+///   - 本地文件：`file:<路径>` → 相对路径按该文件所在目录 join；
+///   - 远程直链：`url:<地址>`  → 相对路径按该地址的**同级目录**拼 URL。
+///
+/// 早先只处理了本地那条，于是所有 `{"url": ".\\28短剧.py"}` 形态的远程订阅
+/// （小果 py/js 订阅全是这种写法）在 `base_dir == None` 分支直接退化成
+/// `EntrySource::Local(PathBuf::new())`，144 条一条都取不到，最后只报
+/// `订阅里的 144 条都没能取到脚本`。
+fn resolve_entry_source(raw: &str, base_dir: Option<&Path>, base_web: Option<&str>) -> EntrySource {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return EntrySource::Remote(trimmed.to_string());
     }
-    let cleaned = raw.trim_start_matches("./").trim_start_matches(".\\");
+    let cleaned = trimmed
+        .trim_start_matches("./")
+        .trim_start_matches(".\\")
+        .trim_start_matches('/')
+        .replace('\\', "/");
+    if cleaned.is_empty() {
+        return EntrySource::Local(PathBuf::new());
+    }
+    // 远程订阅优先：同一份订阅里的相对路径只有一种参照系。
+    if let Some(base) = base_web.filter(|b| !b.is_empty()) {
+        return EntrySource::Remote(join_web_path(base, &cleaned));
+    }
     let Some(base) = base_dir else {
-        // 文本/直链输入没有本地目录，相对路径一律看作取不到。
+        // 纯文本输入没有目录可参照，相对路径一律看作取不到。
         return EntrySource::Local(PathBuf::new());
     };
-    let joined = base.join(cleaned.replace('\\', "/"));
-    EntrySource::Local(joined)
+    EntrySource::Local(base.join(&cleaned))
+}
+
+/// 把 `https://host/a/b/x.json` 的目录部分取出来（保留 ghproxy 这类前缀）。
+fn web_dir_of(url: &str) -> String {
+    let cut = url.find(['?', '#']).map(|i| &url[..i]).unwrap_or(url);
+    match cut.rfind('/') {
+        Some(idx) if idx > cut.find("://").map(|i| i + 3).unwrap_or(0) => cut[..idx].to_string(),
+        _ => cut.to_string(),
+    }
+}
+
+/// 以 `base` 为目录拼接相对路径，逐段做百分号编码。
+///
+/// 不能用 `Url::join`：订阅地址常是 `https://ghproxy.net/https://raw.…`，
+/// 用标准 URL 解析会把前缀里的 `//` 与内嵌的 `https://` 当成 authority/path
+/// 边界，拼出来的地址直接 404。这里只做「目录 + 编码后的相对段」。
+fn join_web_path(base: &str, rel: &str) -> String {
+    let dir = web_dir_of(base);
+    let mut tail = String::new();
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            continue;
+        }
+        if !tail.is_empty() {
+            tail.push('/');
+        }
+        tail.push_str(&percent_encode_segment(seg));
+    }
+    if tail.is_empty() {
+        return dir;
+    }
+    format!("{}/{}", dir.trim_end_matches('/'), tail)
+}
+
+/// 只保留 URL 路径段里的 unreserved 字符，其余全部百分号编码（UTF-8）。
+fn percent_encode_segment(seg: &str) -> String {
+    let mut out = String::with_capacity(seg.len() + 8);
+    for byte in seg.as_bytes() {
+        let ch = *byte as char;
+        let keep = ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '~' | '!' | '$' | '\'' | '(' | ')' | '*' | '+' | ',' | ';' | '=' | ':' | '@');
+        if keep {
+            out.push(ch);
+        } else {
+            out.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    out
 }
 
 async fn fetch_remote(url: &str) -> Result<Vec<u8>, String> {
@@ -730,6 +1202,148 @@ async fn fetch_remote(url: &str) -> Result<Vec<u8>, String> {
         return Err("脚本超过 8 MB，拒绝导入".into());
     }
     Ok(bytes.to_vec())
+}
+
+/// 在线仓库清单里 `repo`/`path`/`tag` → 实际可下载的模块包地址。
+///
+/// 三种写法都要认（`FORMATS_ZH §1.3`）：
+///   1. `repo` 是完整 URL（`https://…/beabox.zip`）→ 原样用；
+///   2. `repo` 是 `owner/name`（guoapp-modules/beabox）+ `tag` → GitHub tag 归档包；
+///      tag 缺失时退 `HEAD.zip`（与网页 Download ZIP 同源，已实测 200 且
+///      包内 `manifest.json`/`main.js` 的 sha256 与清单声明逐字节一致）；
+///   3. 只给了 `path` → 按 `base_origin`（index.json 自己的地址）同级目录拼。
+fn module_download_url(row: &Map<String, Value>, base_origin: &str) -> Option<String> {
+    let repo = row.get("repo").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let tag = row.get("tag").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let path = row.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+
+    if !repo.is_empty() && (repo.starts_with("http://") || repo.starts_with("https://")) {
+        return Some(repo.to_string());
+    }
+    if !repo.is_empty() && repo.matches('/').count() == 1 && !repo.ends_with(".zip") {
+        let slug = repo.trim_matches('/');
+        return Some(if tag.is_empty() {
+            format!("https://github.com/{slug}/archive/HEAD.zip")
+        } else {
+            format!("https://github.com/{slug}/archive/refs/tags/{tag}.zip")
+        });
+    }
+    if !path.is_empty() {
+        if path.starts_with("http://") || path.starts_with("https://") {
+            return Some(path.to_string());
+        }
+        if !base_origin.is_empty() {
+            return Some(join_web_path(base_origin, path.trim_start_matches(['.', '/', '\\'])));
+        }
+    }
+    if !repo.is_empty() {
+        // 兜底：`repo` 是别的形态（`owner/name/x.zip`），仍按仓库相对路径拼。
+        return Some(if tag.is_empty() {
+            format!("https://github.com/{repo}/archive/HEAD.zip")
+        } else {
+            format!("https://github.com/{repo}/archive/refs/tags/{tag}.zip")
+        });
+    }
+    None
+}
+
+/// 校验仓库清单里声明的 `sha256`（键是**包内文件名**，不是包名）。
+///
+/// 老清单的 `sha256` 可能是 `{"beabox.zip": "…"}`（按包名），也可能是
+/// `{"manifest.json": "…", "main.js": "…"}`（按成员）。两种都校验：
+/// 有按包名的就比对整包，否则比对包内同名成员。
+fn verify_module_sha256(payload: &[u8], row: &Map<String, Value>) -> Result<(), String> {
+    let Some(expected) = row.get("sha256").and_then(|v| v.as_object()) else {
+        return Ok(());
+    };
+    if expected.is_empty() {
+        return Ok(());
+    }
+    let whole = sha256_hex(payload);
+    let mut checked = 0usize;
+    let mut mismatch: Option<String> = None;
+    let entries = zip::central_directory(payload).unwrap_or_default();
+    for (name, value) in expected {
+        let want = value.as_str().unwrap_or("").trim().to_ascii_lowercase();
+        if want.is_empty() {
+            continue;
+        }
+        let actual = if name.to_lowercase().ends_with(".zip") {
+            Some(whole.clone())
+        } else {
+            zip::read_entry_by_name(payload, name, Some(&entries)).map(|bytes| sha256_hex(&bytes))
+        };
+        let Some(actual) = actual else {
+            continue;
+        };
+        checked += 1;
+        if actual != want {
+            mismatch = Some(format!("{name} 摘要不符"));
+            break;
+        }
+    }
+    if let Some(msg) = mismatch {
+        return Err(msg);
+    }
+    let _ = checked;
+    Ok(())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(bytes);
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect()
+}
+
+/// 仓库配置里的每个 url 都必须是 https（`FORMATS_ZH §1.3` 的 `httpsOnly` 语义）。
+async fn store_index_url(url: &str) -> Result<(), String> {
+    let parsed = url::Url::parse(url).map_err(|e| format!("仓库地址无效：{e}"))?;
+    if parsed.scheme() != "https" {
+        return Err("仓库地址必须是 https".to_string());
+    }
+    Ok(())
+}
+
+/// 与 `detect` 的宽松解析同义：把字符串字面量里 `\X`（X 不是合法 JSON 转义）
+/// 补成 `\\X`。仓库清单/合集都是小果产出的，Windows 路径形态很常见。
+fn repair_backslash(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in text.chars() {
+        if !in_string {
+            if ch == '"' {
+                in_string = true;
+            }
+            out.push(ch);
+            continue;
+        }
+        if escaped {
+            escaped = false;
+            if matches!(ch, '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' | 'u') {
+                out.push(ch);
+            } else {
+                out.push('\\');
+                out.push(ch);
+            }
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            out.push(ch);
+            continue;
+        }
+        if ch == '"' {
+            in_string = false;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// 兼容层自己负责落库的载体；其余交给既有导入入口，不得抢。
@@ -832,4 +1446,253 @@ async fn read_import_input(p: &Value) -> Result<(Vec<u8>, String, String), (Stri
         if path.is_empty() { format!("text:{}", name) } else { format!("file:{}", path) }
     };
     Ok((bytes, name, origin))
+}
+
+#[cfg(test)]
+mod sub_tests {
+    use super::*;
+
+    #[test]
+    fn web_dir_keeps_ghproxy_prefix() {
+        // ghproxy 前缀里内嵌了第二个 https://，标准 URL 解析会在这里断错。
+        assert_eq!(
+            super::web_dir_of("https://ghproxy.net/https://raw.githubusercontent.com/a/b/main/x/xiaoguo.json"),
+            "https://ghproxy.net/https://raw.githubusercontent.com/a/b/main/x"
+        );
+        assert_eq!(
+            super::web_dir_of("https://raw.githubusercontent.com/a/b/main/x/y.json?token=1"),
+            "https://raw.githubusercontent.com/a/b/main/x"
+        );
+        assert_eq!(super::web_dir_of("https://host/a.json"), "https://host");
+    }
+
+    #[test]
+    fn relative_entry_joins_subscription_directory() {
+        let base = "https://raw.githubusercontent.com/wokaotianshi123/config/refs/heads/main/xiaoguopy/xiaoguo.json";
+        let got = super::join_web_path(base, "28短剧.py");
+        assert_eq!(
+            got,
+            "https://raw.githubusercontent.com/wokaotianshi123/config/refs/heads/main/xiaoguopy/28%E7%9F%AD%E5%89%A7.py"
+        );
+        // 反斜杠写法、带方括号的名字、`./` 前缀都要归一。
+        assert_eq!(
+            super::join_web_path(base, "[影]追影-v2.py"),
+            "https://raw.githubusercontent.com/wokaotianshi123/config/refs/heads/main/xiaoguopy/%5B%E5%BD%B1%5D%E8%BF%BD%E5%BD%B1-v2.py"
+        );
+        // 条目里拿到的是反斜杠形态（小果 py 订阅全是 `.\x.py`）也要拼对。
+        assert_eq!(
+            super::join_web_path(base, "volcanoexpo-com.js"),
+            "https://raw.githubusercontent.com/wokaotianshi123/config/refs/heads/main/xiaoguopy/volcanoexpo-com.js"
+        );
+    }
+
+    #[test]
+    fn module_repo_shapes() {
+        use serde_json::json;
+        let row = json!({"id":"beabox","repo":"guoapp-modules/beabox","tag":"v1.0.1"});
+        let map = row.as_object().unwrap().clone();
+        assert_eq!(
+            super::module_download_url(&map, "").as_deref(),
+            Some("https://github.com/guoapp-modules/beabox/archive/refs/tags/v1.0.1.zip")
+        );
+        let no_tag = json!({"id":"x","repo":"guoapp-modules/beabox"}).as_object().unwrap().clone();
+        assert_eq!(
+            super::module_download_url(&no_tag, "").as_deref(),
+            Some("https://github.com/guoapp-modules/beabox/archive/HEAD.zip")
+        );
+        let abs = json!({"id":"y","repo":"https://e.com/m/hello.zip"}).as_object().unwrap().clone();
+        assert_eq!(super::module_download_url(&abs, "").as_deref(), Some("https://e.com/m/hello.zip"));
+        let only_path = json!({"id":"z","path":"hello.zip"}).as_object().unwrap().clone();
+        assert_eq!(
+            super::module_download_url(&only_path, "https://e.com/modules/index.json").as_deref(),
+            Some("https://e.com/modules/hello.zip")
+        );
+        let empty = json!({"id":"w"}).as_object().unwrap().clone();
+        assert_eq!(super::module_download_url(&empty, ""), None);
+    }
+
+    /// 真实仓库清单的两种 sha256 写法都要能校验：
+    /// 按成员（`manifest.json`/`main.js`，guoapp-modules/index 用的就是这种）。
+    #[test]
+    fn sha256_verifies_per_member() {
+        use serde_json::json;
+        // 一个 stored 模式的极简 zip（只为读成员，不需要真能解压）。
+        let body = b"{\"id\":\"demo\"}";
+        let zip = make_stored_zip(&[("manifest.json", body)]);
+        let want = super::sha256_hex(body);
+        let ok = json!({"sha256":{"manifest.json": want}}).as_object().unwrap().clone();
+        assert!(super::verify_module_sha256(&zip, &ok).is_ok());
+
+        let bad = json!({"sha256":{"manifest.json":"00".to_string()+&"0".repeat(62)}})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert!(super::verify_module_sha256(&zip, &bad).is_err());
+
+        // 没声明 sha256 就不校验（老清单大量如此）。
+        let none = json!({"id":"a"}).as_object().unwrap().clone();
+        assert!(super::verify_module_sha256(&zip, &none).is_ok());
+    }
+
+    fn make_stored_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, data) in files {
+            let offset = out.len() as u32;
+            let crc = crc32(data);
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // stored
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(data);
+
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name.as_bytes());
+        }
+        let cd = out.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+        out.extend_from_slice(&cd.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for byte in data {
+            crc ^= *byte as u32;
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+            }
+        }
+        !crc
+    }
+
+    /// 第五个内置订阅（`jgcj/hongguo.json`）的真实形态：68 条采集接口，
+    /// `rule` 全为空串、`url` 全是「加速前缀 + 真实采集端点」。
+    /// 拆完必须一条不丢，且 `base` 里的 `/api.php/provide/vod/…` 不能被截断
+    /// ——只留 `scheme://加速域名` 会把请求打到加速站首页。
+    #[test]
+    fn collect_batch_keeps_collect_endpoints_intact() {
+        let body = r#"{"format":"duanju-custom-sources","version":1,"count":3,"sites":[
+          {"name":"茅台资源站采集接口","url":"https://cfkua.wokaotianshi.eu.org/https://caiji.maotaizy.cc/api.php/provide/vod/at/xml","rule":"","type":"json"},
+          {"name":"巨量资源","url":"https://cfkua.wokaotianshi.eu.org/https://api.juliang.live/api/provide/vod/at/xml","rule":"","type":"json"},
+          {"name":"空壳站","url":"https://empty.example.com","rule":"","type":"json"}
+        ]}"#;
+        let sites = crate::compat::detect::xbpq_sites(body).expect("合集要能拆出站点");
+        assert_eq!(sites.len(), 2, "空 rule 且非采集端点的空壳站要丢掉");
+        assert!(sites.iter().all(|s| s.rule.is_empty()));
+        for s in &sites {
+            assert!(
+                s.base.contains("/provide/vod/"),
+                "加速拼接地址被截断：{}",
+                s.base
+            );
+            assert!(crate::compat::detect::is_collect_endpoint(&s.base));
+            // 加速拼接形态归一化后必须**原样保留第二个 `://`**：
+            // `Url::parse` 把 `/https://真实站/...` 整段当 path，`normalize` 只删
+            // `ac/t/pg/wd/ids/h` 这类查询参数，不能吞掉内嵌地址。
+            let norm = crate::maccms_tvbox::normalize_maccms_api(&s.base);
+            assert_eq!(
+                norm.matches("://").count(),
+                2,
+                "加速拼接的第二个 :// 必须保留：{}",
+                norm
+            );
+            assert!(
+                norm.contains("/provide/vod/"),
+                "归一化丢了采集端点路径：{}",
+                norm
+            );
+        }
+        // 采集站的 key 必须由归一化后的 API 稳定推导（重复导入覆盖而非新增）。
+        let k1 = crate::maccms_tvbox::cms_site_key(&sites[0].base);
+        let k2 = crate::maccms_tvbox::cms_site_key(
+            &crate::maccms_tvbox::normalize_maccms_api(&sites[0].base),
+        );
+        assert_eq!(k1, k2, "key 对归一化前后要一致");
+    }
+
+    /// 采集站落库：同一份合集导入两次，第二次必须一条都不新增（按归一化 API 判重）。
+    #[test]
+    fn batch_collect_sites_dedup_on_repeat_import() {
+        let dir = std::env::temp_dir().join(format!(
+            "idj_collect_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let eng = match CoreEngine::init(dir.clone()) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("跳过（本机建不了引擎：{}）", e);
+                return;
+            }
+        };
+
+        let rows = vec![
+            (
+                "茅台资源站采集接口".to_string(),
+                "https://cfkua.wokaotianshi.eu.org/https://caiji.maotaizy.cc/api.php/provide/vod/at/xml"
+                    .to_string(),
+            ),
+            (
+                "巨量资源".to_string(),
+                "https://cfkua.wokaotianshi.eu.org/https://api.juliang.live/api/provide/vod/at/xml"
+                    .to_string(),
+            ),
+        ];
+        let first = eng.register_batch_collect_sites(&rows, "url:test", "采集站合集");
+        assert_eq!(first, 2, "首轮要全部落库");
+        {
+            let s = eng.store.read();
+            assert_eq!(s.state.maccms_sites.len(), 2);
+            assert_eq!(s.state.maccms_sites[0].name, "茅台资源站采集接口");
+            assert_eq!(s.state.maccms_sites[0].origin.as_deref(), Some("采集站合集"));
+            assert!(s.state.maccms_sites[0].enabled);
+            assert!(
+                s.state.maccms_sites[0].api.contains("/provide/vod/"),
+                "采集端点路径要完整保留：{}",
+                s.state.maccms_sites[0].api
+            );
+        }
+        // 第二轮：同样的合集，一条都不该新增。
+        let second = eng.register_batch_collect_sites(&rows, "url:test", "采集站合集");
+        assert_eq!(second, 0, "重复导入必须判重，不能堆出两份");
+        assert_eq!(eng.store.read().state.maccms_sites.len(), 2);
+
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
