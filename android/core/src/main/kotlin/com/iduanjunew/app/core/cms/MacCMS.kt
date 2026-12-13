@@ -192,17 +192,69 @@ object MacCMS {
 
     fun isDirect(u: String): Boolean { val l = u.lowercase(); return (l.startsWith("https://") || l.startsWith("http://")) && (l.contains(".m3u8") || l.contains(".mp4")) }
 
+    // ---- 播放页解析（电影天堂 `/share/<hash>` 这类线路） ----
+    //
+    // 采集站的分集地址有两种：媒体直链，和「播放页」。后者以前被 parseDetail
+    // 整条线路丢掉，于是同一部剧在安卓上只剩 `dyttm3u8` 一条线路，而桌面端
+    // 点 `dytt` 会报「插件 xxx 不存在」。这里补上：抓播放页，把脚本里的
+    // m3u8/mp4 找出来。
+    private val pageHttp = OkHttpClient.Builder()
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
+        .callTimeout(20, TimeUnit.SECONDS)
+        .build()
+
+    private val reMediaTag = Regex("""(?i)\b(?:url|source|src|file|video)\s*[:=]\s*["']([^"']+\.(?:m3u8|mp4)(?:\?[^"']*)?)["']""")
+    private val reMediaAbs = Regex("""["'](https?://[^"'\s]+\.(?:m3u8|mp4)(?:\?[^"'\s]*)?)["']""")
+    private val reMediaRel = Regex("""["'](/[^"'\s]+\.(?:m3u8|mp4)(?:\?[^"'\s]*)?)["']""")
+
+    private fun fetchPageText(url: String, referer: String?): String? {
+        fixture?.invoke(url)?.let { return it }
+        return try {
+            val req = Request.Builder().url(url).header("User-Agent", UA).apply {
+                if (referer != null) header("Referer", referer)
+            }.build()
+            pageHttp.newCall(req).execute().use { r ->
+                if (!r.isSuccessful) return null
+                val bytes = r.body?.bytes() ?: return null
+                String(bytes.copyOf(minOf(bytes.size, 4 shl 20)), Charsets.UTF_8)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** 播放页 → (媒体地址, 用来补 Referer 的页面地址)；解析不出来就原样返回。 */
+    fun resolvePageMedia(url: String): Pair<String, String?> {
+        // 直链不做任何请求：这条分支在切集时每集都会走一次。
+        if (isDirect(url)) return url to null
+        val referer = url.toHttpUrlOrNull()?.let { "${it.scheme}://${it.host}/" }
+        val body = fetchPageText(url, referer) ?: return url to null
+        if (body.trimStart('\uFEFF', ' ', '\r', '\n', '\t').startsWith("#EXTM3U")) return url to null
+        val text = body.replace("\\/", "/")
+        for (re in listOf(reMediaTag, reMediaAbs, reMediaRel)) {
+            val m = re.find(text) ?: continue
+            val raw = m.groupValues[1].trim()
+            val abs = if (raw.startsWith("http://") || raw.startsWith("https://")) raw
+            else url.toHttpUrlOrNull()?.resolve(raw)?.toString() ?: continue
+            return abs to url
+        }
+        return url to null
+    }
+
     fun parseDetail(o: JSONObject, s0: HGSeries, siteName: String = "采集站"): HGSeriesDetail {
         val v = o.optJSONArray("list")?.optJSONObject(0) ?: throw ProviderException.upstream("采集站没有返回详情")
         val title = s(v.opt("vod_name"), 200).ifEmpty { s0.title }
         val tags = listOf(s(v.opt("type_name"), 30)) + s(v.opt("vod_class"), 80).split(",")
         if (ContentFilter.isBlocked(listOf(title) + tags)) throw ProviderException.unsupported("该内容已被过滤")
         val all = lines(s(v.opt("vod_play_from"), 2000), v.optString("vod_play_url", ""))
-        val direct = all.filter { l -> l.eps.any { isDirect(it.second) } }
-        val main = direct.maxByOrNull { it.eps.size } ?: throw ProviderException.unsupported("该资源没有可直接播放的线路（需要解析器的线路暂不支持）")
+        // 不再只留「地址里带 .m3u8/.mp4」的线路：`dytt` 这类分享页线路地址里没有
+        // 扩展名，过滤掉就等于把线路吞了。真正能不能播由 resolve 时的解析决定。
+        val main = all.maxByOrNull { it.eps.size }
+            ?: throw ProviderException.unsupported("该资源没有可播放的线路")
         val eps = main.eps.mapIndexed { i, e ->
             val alts = JSONArray()
-            for (l in direct) if (i < l.eps.size && isDirect(l.eps[i].second)) alts.put(JSONObject().put("n", l.name).put("u", l.eps[i].second))
+            for (l in all) if (i < l.eps.size) alts.put(JSONObject().put("n", l.name).put("u", l.eps[i].second))
             HGEpisode(i + 1, "${s0.seriesId}#$i", 0, e.first.ifEmpty { "第${i + 1}集" }, page = main.name, media = alts.toString())
         }
         val cover = https(s(v.opt("vod_pic"), 2000))
@@ -246,6 +298,25 @@ object MacCMS {
             val sid = ep.vid.substringBefore('#')
             val d = detail(site, sid)
             (d.episodes.firstOrNull { it.vid == ep.vid } ?: d.episodes.firstOrNull { it.ep == ep.ep })?.let { st = streams(it) }
+        }
+        if (st.isEmpty()) throw ProviderException.unsupported("没有可播放的线路")
+        // 播放页线路就地解析成真实 m3u8/mp4：切换线路、切集走的都是这里，
+        // 解析失败就保留原地址（播放器会明确报错，总比整条线路消失好）。
+        st = st.map { s ->
+            if (isDirect(s.url)) s else {
+                val (media, page) = resolvePageMedia(s.url)
+                if (media == s.url) s else {
+                    val hls = media.contains(".m3u8", true)
+                    s.copy(
+                        // 线路名里带着 streams() 拼的格式后缀，解析出什么就改成什么，
+                        // 免得面板上写着「· MP4」实际放的是 HLS。
+                        quality = s.quality?.replace(" · MP4", if (hls) " · HLS" else " · MP4"),
+                        url = media,
+                        kind = if (hls) HGStreamKind.hls else s.kind,
+                        headers = s.headers + (if (page != null) mapOf("Referer" to page) else emptyMap()),
+                    )
+                }
+            }
         }
         val first = st.firstOrNull() ?: throw ProviderException.unsupported("没有可播放的线路")
         return HGResolvedVideo(ep.vid, url = first.url, streams = st)

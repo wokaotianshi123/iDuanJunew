@@ -4,6 +4,8 @@
 /// `pluginId + bookId`), mirroring the mobile shelf keys `web|plugin:<pluginId>|<bookId>`.
 library;
 
+import 'models.dart';
+
 class NovelItem {
   final String id;
   final String pluginId;
@@ -38,7 +40,7 @@ class NovelItem {
         pluginId: (j['pluginId'] ?? '').toString(),
         title: (j['title'] ?? '').toString(),
         author: (j['author'] ?? '').toString(),
-        cover: (j['cover'] ?? '').toString(),
+        cover: normalizeDesktopCoverUrl((j['cover'] ?? '').toString()),
         desc: (j['desc'] ?? '').toString(),
         remarks: (j['remarks'] ?? '').toString(),
         tags: ((j['tags'] as List?) ?? const []).map((e) => e.toString()).toList(),
@@ -101,7 +103,7 @@ class NovelDetail {
         pluginId: (j['pluginId'] ?? '').toString(),
         title: (j['title'] ?? '').toString(),
         author: (j['author'] ?? '').toString(),
-        cover: (j['cover'] ?? '').toString(),
+        cover: normalizeDesktopCoverUrl((j['cover'] ?? '').toString()),
         desc: (j['desc'] ?? '').toString(),
         status: (j['status'] ?? '').toString(),
         wordCount: (j['wordCount'] ?? '').toString(),
@@ -268,7 +270,7 @@ class NovelShelfEntry {
         bookId: (j['bookId'] ?? '').toString(),
         title: (j['title'] ?? '').toString(),
         author: (j['author'] ?? '').toString(),
-        cover: (j['cover'] ?? '').toString(),
+        cover: normalizeDesktopCoverUrl((j['cover'] ?? '').toString()),
         chapterId: (j['chapterId'] ?? '').toString(),
         chapterIndex: (j['chapterIndex'] as num?)?.toInt() ?? 0,
         chapterTitle: (j['chapterTitle'] ?? '').toString(),

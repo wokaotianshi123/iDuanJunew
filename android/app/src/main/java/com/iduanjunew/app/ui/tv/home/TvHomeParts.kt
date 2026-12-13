@@ -12,7 +12,21 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.text.font.FontStyle
+import com.iduanjunew.app.ui.tv.focus.LocalTvClipId
+import com.iduanjunew.app.ui.tv.focus.LocalTvRegistry
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -83,32 +97,59 @@ private suspend fun loadBoard(feed: HomeFeedState, page: TvHomePage, board: TvHo
     BoardCache.seed(board.id, items)
 }
 
-/** 顶栏：片源 Tab（下移固定落到选中的子榜）+ 右侧「频道」按钮。 */
+/** 顶栏（对齐 PC 端 Titlebar）：左上品牌标识 + 中间可横向滚动的胶囊片源栏 + 右侧「频道」按钮。 */
 @Composable
 internal fun HomeTopBar(context: TvHomeContext, state: TvHomeState, hasHero: Boolean, onChannels: () -> Unit) {
-    val downKey = context.tab?.id?.let(::homeBoardKey) ?: HERO_KEY_DETAIL.takeIf { hasHero }
+    val downKey = if (hasHero) HERO_KEY_PLAY else context.tab?.id?.let(::homeBoardKey)
     val nav = downKey?.let { mapOf(TvKey.Direction.Down to it) }.orEmpty()
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(TvDimens.spaceMd)) {
-        Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(TvDimens.spaceMd), verticalAlignment = Alignment.Bottom) {
-            context.entries.forEach { entry ->
-                val key = entry.pages.first().key
-                TvTopTab(homeTabKey(key), entry.label, isSelected = entry.pages.any { it.key == context.page?.key }, onClick = { state.selectPage(key) }, zone = TAB_ZONE, nav = nav)
+    val c = IdjThemeColors
+    val registry = LocalTvRegistry.current
+    val scroll = rememberScrollState()
+    val clipId = remember { android.view.View.generateViewId() }
+    DisposableEffect(clipId) { onDispose { registry.removeClip(clipId) } }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(TvDimens.spaceMd)) {
+        // PC 端同款左上角品牌标
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Box(
+                Modifier
+                    .size(26.dp)
+                    .background(Brush.horizontalGradient(listOf(c.accent, Color(0xFFA8DF28))), RoundedCornerShape(8.dp)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text("i", color = c.onAccent, fontSize = TvDimens.textBody, fontWeight = FontWeight.Black, fontStyle = FontStyle.Italic)
+            }
+            Text("i短剧", color = c.text, fontSize = TvDimens.textTitle, fontWeight = FontWeight.ExtraBold)
+        }
+        Spacer(Modifier.width(4.dp))
+        CompositionLocalProvider(LocalTvClipId provides clipId) {
+            Row(
+                Modifier
+                    .weight(1f)
+                    .onGloballyPositioned { registry.setClip(clipId, it.boundsInRoot()) }
+                    .horizontalScroll(scroll)
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(TvDimens.spaceSm),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                context.entries.forEach { entry ->
+                    val key = entry.pages.first().key
+                    TvTopTab(homeTabKey(key), entry.label, isSelected = entry.pages.any { it.key == context.page?.key }, onClick = { state.selectPage(key) }, zone = TAB_ZONE, nav = nav)
+                }
             }
         }
         TvButton(HOME_CHANNELS_KEY, "频道", onChannels, zone = TAB_ZONE, nav = nav, icon = { TvIconView(TvIcon.Filter, tint = IdjThemeColors.secondary) })
     }
 }
 
-/** 子榜 Chip 行：上移固定回到选中的片源 Tab；有 Hero 时下移进入「查看详情」。 */
+/** 子榜 Chip 行：放在 Hero 舞台下方，上移回到播放主钮或片源栏。 */
 @Composable
 internal fun HomeBoardRow(context: TvHomeContext, state: TvHomeState, selectedTabKey: String, hasHero: Boolean) {
     val page = context.page ?: return
     if (page.tabs.isEmpty()) return
     val nav = buildMap {
-        put(TvKey.Direction.Up, selectedTabKey)
-        if (hasHero) put(TvKey.Direction.Down, HERO_KEY_DETAIL)
+        put(TvKey.Direction.Up, if (hasHero) HERO_KEY_PLAY else selectedTabKey)
     }
-    TvChipRow(Modifier.fillMaxWidth().padding(top = TvDimens.spaceXl)) {
+    TvChipRow(Modifier.fillMaxWidth().padding(top = TvDimens.spaceXs)) {
         page.tabs.forEach { tab -> TvChip(homeBoardKey(tab.id), tab.label, { state.selectTab(tab.id) }, isSelected = tab.id == context.tab?.id, zone = BOARD_ZONE, nav = nav) }
     }
 }
@@ -136,7 +177,7 @@ fun HomeUnsupportedPage(label: String) {
 /** 区块标题：原版 SectionHeader2 的 ✦ 装饰。 */
 @Composable
 fun HomeShelfTitle(title: String) {
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(TvDimens.spaceXs), modifier = Modifier.padding(bottom = TvDimens.spaceSm)) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(TvDimens.spaceXs), modifier = Modifier.padding(top = TvDimens.spaceXl, bottom = TvDimens.spaceXs)) {
         HomeSparkle(IdjThemeColors.accent)
         Text(title, color = IdjThemeColors.text, fontSize = TvDimens.textTitle, fontWeight = FontWeight.ExtraBold)
     }

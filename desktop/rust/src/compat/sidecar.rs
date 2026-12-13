@@ -65,6 +65,50 @@ pub fn rule_base(rule: &str) -> String {
     String::new()
 }
 
+/// 侧车以 `base` 为唯一键（`addCustomSource` 遇到重复网址直接报错），宿主这边
+/// 却按规则 hash 缓存 source id。进程重启、或切换到「侧车已注册但本进程还没
+/// 访问过」的源时，缓存没命中就会重复注册，侧车回
+/// `该网址已存在，请直接编辑或更换`，上层把错误一抛，分类和列表就都不加载了。
+/// 这里在重复错误时把已有源按 base 认领回来，而不是让整个源失效。
+fn find_registered_source(
+    client: &mut SidecarClient,
+    base: &str,
+) -> Result<Option<String>, (String, String)> {
+    if base.trim().is_empty() {
+        return Ok(None);
+    }
+    let reply = client.request(json!({ "action": "customSources" }))?;
+    Ok(registered_id_from_reply(&reply, base))
+}
+
+/// 从侧车 `customSources` 回包里按 base 找已有源 id，兼容 `data.items`
+/// 和顶层 `items` 两种信封形态。
+fn registered_id_from_reply(reply: &Value, base: &str) -> Option<String> {
+    let items = reply
+        .get("data")
+        .and_then(|v| v.get("items"))
+        .and_then(|v| v.as_array())
+        .or_else(|| reply.get("items").and_then(|v| v.as_array()))?;
+    let wanted = normalize_base(base);
+    items.iter().find_map(|item| {
+        let id = item.get("id").and_then(|v| v.as_str())?;
+        let row_base = item.get("base").and_then(|v| v.as_str()).unwrap_or("");
+        (normalize_base(row_base) == wanted).then(|| id.to_string())
+    })
+}
+
+/// 与侧车的 `strings.ToLower(strings.TrimRight(base, "/"))` 对齐。
+fn normalize_base(value: &str) -> String {
+    value.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+fn is_duplicate_source_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    msg.contains("该网址已存在")
+        || msg.contains("已被其他源使用")
+        || lower.contains("already exists")
+}
+
 /// 确保规则已经注册到侧车，返回侧车分配的 source id。
 pub fn ensure_source(
     rt: tokio::runtime::Handle,
@@ -83,13 +127,26 @@ pub fn ensure_source(
         .as_mut()
         .ok_or_else(|| ("E_SIDECAR".into(), "侧车未启动".into()))?;
     let base = rule_base(rule);
-    let reply = client.request(json!({
+    let add = json!({
         "action": "addCustomSource",
         "name": name,
         "base": base,
         "rule": rule,
         "kind": "maccms"
-    }))?;
+    });
+    let reply = match client.request(add) {
+        Ok(reply) => reply,
+        Err(err) if is_duplicate_source_error(&err.1) => {
+            if let Some(id) = find_registered_source(client, &base)? {
+                if let Ok(mut m) = sources.lock() {
+                    m.insert(key.to_string(), id.clone());
+                }
+                return Ok(id);
+            }
+            return Err(err);
+        }
+        Err(err) => return Err(err),
+    };
     // 侧车把结果包在 data 里（`{"ok":true,"data":{"id":...}}`），旧版顶层也认，
     // 两种都试一遍，避免侧车版本差异导致 XBPQ 源注册失败。
     let id = reply
@@ -322,6 +379,39 @@ mod tests {
 
     /// 侧车返回的 `/api/media/...` 必须拼上自己的监听地址，否则播放时会因
     /// 「非公网/受限地址」被丢掉，用户看到的就是 streams 为空。
+    #[test]
+    fn reuses_registered_source_by_base() {
+        let reply = json!({
+            "ok": true,
+            "data": { "items": [
+                { "id": "custom:aaa", "name": "A", "base": "https://www.haoyizl.com" },
+                { "id": "custom:bbb", "name": "B", "base": "https://www.lkakbys.com/" },
+                { "id": "custom:ccc", "name": "C", "base": "https://www.hanjuds.com" }
+            ] }
+        });
+        // 尾部斜杠、大小写差异都要认出来 —— 侧车自己也是这么归一化的。
+        assert_eq!(
+            registered_id_from_reply(&reply, "https://WWW.LKAKbys.com/"),
+            Some("custom:bbb".into())
+        );
+        assert_eq!(
+            registered_id_from_reply(&reply, "https://www.haoyizl.com"),
+            Some("custom:aaa".into())
+        );
+        assert_eq!(
+            registered_id_from_reply(&reply, "https://www.unknown.com"),
+            None
+        );
+        // 兼容旧版侧车把 items 直接放在顶层的回包。
+        let flat = json!({ "ok": true, "items": [
+            { "id": "custom:ddd", "base": "https://m.huisanpay.com" }
+        ] });
+        assert_eq!(
+            registered_id_from_reply(&flat, "https://m.huisanpay.com"),
+            Some("custom:ddd".into())
+        );
+    }
+
     #[test]
     fn absolutizes_sidecar_media_streams() {
         let mut value = json!({

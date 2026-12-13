@@ -58,7 +58,7 @@ extension _PlayerScreenDrawerExt on _PlayerScreenState {
                 radius: 999,
                 focused: on,
                 padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                onTap: () => ctrl.playEpisode(i, ctrl.activeEpisodeIndex),
+                onTap: () => _switchLine(ctrl, i),
                 child: Text(detail.lines[i].name, style: TextStyle(color: on ? c.accent : c.secondary, fontSize: 12)),
               );
             }),
@@ -250,7 +250,7 @@ extension _PlayerScreenDrawerExt on _PlayerScreenState {
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            Text('PC 弹幕字号', style: TextStyle(color: c.secondary, fontSize: 12.5)),
+            Text('弹幕字号', style: TextStyle(color: c.secondary, fontSize: 12.5)),
             Text(
               '${ctrl.settings.danmakuFontSize.round()} px',
               style: IdjFonts.monoStyle(color: c.accent, fontSize: 12, fontWeight: FontWeight.w700),
@@ -258,14 +258,81 @@ extension _PlayerScreenDrawerExt on _PlayerScreenState {
           ],
         ),
         Slider(
-          value: ctrl.settings.danmakuFontSize.clamp(14.0, 30.0),
-          min: 14.0,
-          max: 30.0,
-          divisions: 16,
+          value: ctrl.settings.danmakuFontSize.clamp(kDanmakuMinFontSize, kDanmakuMaxFontSize),
+          min: kDanmakuMinFontSize,
+          max: kDanmakuMaxFontSize,
+          divisions: 40,
           activeColor: c.accent,
-          onChanged: (v) => ctrl.updateSettings(ctrl.settings.copyWith(danmakuFontSize: v)),
+          onChanged: (v) => ctrl.updateSettings(ctrl.settings.copyWith(danmakuFontSize: v.roundToDouble())),
         ),
-        const SizedBox(height: 10),
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          children: kDanmakuFontPresets.map((p) {
+            final on = (ctrl.settings.danmakuFontSize - p.size).abs() < 1.5;
+            return YMControlSurface(
+              radius: 999,
+              height: 26,
+              focused: on,
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              onTap: () => ctrl.updateSettings(ctrl.settings.copyWith(danmakuFontSize: p.size)),
+              child: Center(
+                child: Text(
+                  '${p.label} ${p.size.round()}',
+                  style: TextStyle(
+                    color: on ? c.accent : c.secondary,
+                    fontSize: 11.5,
+                    fontWeight: on ? FontWeight.w700 : FontWeight.w500,
+                  ),
+                ),
+              ),
+            );
+          }).toList(),
+        ),
+        const SizedBox(height: 14),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Text('弹幕速度', style: TextStyle(color: c.secondary, fontSize: 12.5)),
+            Text(
+              danmakuSpeedLabel(ctrl.settings.danmakuSpeed),
+              style: IdjFonts.monoStyle(color: c.accent, fontSize: 12, fontWeight: FontWeight.w700),
+            ),
+          ],
+        ),
+        Slider(
+          value: ctrl.settings.danmakuSpeed.clamp(kDanmakuMinSpeed, kDanmakuMaxSpeed),
+          min: kDanmakuMinSpeed,
+          max: kDanmakuMaxSpeed,
+          divisions: 30,
+          activeColor: c.accent,
+          onChanged: (v) => ctrl.updateSettings(ctrl.settings.copyWith(danmakuSpeed: (v * 20).round() / 20.0)),
+        ),
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          children: kDanmakuSpeedPresets.map((p) {
+            final on = (ctrl.settings.danmakuSpeed - p.speed).abs() < 0.06;
+            return YMControlSurface(
+              radius: 999,
+              height: 26,
+              focused: on,
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              onTap: () => ctrl.updateSettings(ctrl.settings.copyWith(danmakuSpeed: p.speed)),
+              child: Center(
+                child: Text(
+                  p.label,
+                  style: TextStyle(
+                    color: on ? c.accent : c.secondary,
+                    fontSize: 11.5,
+                    fontWeight: on ? FontWeight.w700 : FontWeight.w500,
+                  ),
+                ),
+              ),
+            );
+          }).toList(),
+        ),
+        const SizedBox(height: 14),
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
@@ -289,16 +356,16 @@ extension _PlayerScreenDrawerExt on _PlayerScreenState {
           children: [
             Text('显示区域（顶部占比）', style: TextStyle(color: c.secondary, fontSize: 12.5)),
             Text(
-              '${(ctrl.settings.danmakuTopRatio * 100).round()}%',
+              ctrl.settings.danmakuTopRatio >= 0.98 ? '全屏' : '${(ctrl.settings.danmakuTopRatio * 100).round()}%',
               style: IdjFonts.monoStyle(color: c.text, fontSize: 12),
             ),
           ],
         ),
         Slider(
-          value: ctrl.settings.danmakuTopRatio.clamp(0.15, 0.75),
+          value: ctrl.settings.danmakuTopRatio.clamp(0.15, 1.0),
           min: 0.15,
-          max: 0.75,
-          divisions: 12,
+          max: 1.0,
+          divisions: 17,
           activeColor: c.accent,
           onChanged: (v) => ctrl.updateSettings(ctrl.settings.copyWith(danmakuTopRatio: v)),
         ),
@@ -471,16 +538,21 @@ class _DockPill extends StatelessWidget {
                 const SizedBox(width: 5),
               ],
               Flexible(
-                child: Text(
-                  label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: active ? c.accent : Colors.white,
-                    fontSize: 12.2,
-                    fontWeight: FontWeight.w700,
-                    fontFamily: icon == null ? IdjFonts.mono : null,
-                    fontFamilyFallback: icon == null ? IdjFonts.monoFallback : null,
+                // 带图标的 pill（线路名这种来自源、长度不可控）限宽，
+                // 免得「电影天堂线路二」把整个控制条挤变形。
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(maxWidth: icon != null ? 118 : 220),
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: active ? c.accent : Colors.white,
+                      fontSize: 12.2,
+                      fontWeight: FontWeight.w700,
+                      fontFamily: icon == null ? IdjFonts.mono : null,
+                      fontFamilyFallback: icon == null ? IdjFonts.monoFallback : null,
+                    ),
                   ),
                 ),
               ),

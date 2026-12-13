@@ -8,9 +8,7 @@ pub mod web;
 #[cfg(test)]
 mod tests {
     use super::filter::{evaluate_post, heuristic, suggest_rules};
-    use super::models::{
-        TgButton, TgChannel, TgDeepLink, TgMediaKind, TgPost, TgRule, TgRuleKind,
-    };
+    use super::models::{TgButton, TgChannel, TgDeepLink, TgMediaKind, TgPost, TgRule, TgRuleKind};
     use super::session::{JsonFileSession, MtprotoCredentials};
     use super::web::{parse_channel_page, parse_embed_error, parse_landing_page};
     use grammers_session::Session;
@@ -37,10 +35,7 @@ mod tests {
         assert_eq!(TgChannel::normalize("https://t.me/c/123456789/42"), None);
         assert_eq!(TgChannel::normalize("https://t.me/addstickers/pack"), None);
         assert_eq!(TgChannel::normalize("https://t.me/proxy?server=1.2.3.4"), None);
-        assert_eq!(
-            TgChannel::normalize("https://t.me/FilesBot?start=vid_998"),
-            None
-        );
+        assert_eq!(TgChannel::normalize("https://t.me/FilesBot?start=vid_998"), None);
     }
 
     #[test]
@@ -134,7 +129,10 @@ mod tests {
             })
         );
         // Reserved and non-Telegram external links return None so external escape hatches stay untouched
-        assert_eq!(TgDeepLink::parse("https://t.me/share/url?url=https://x.com"), None);
+        assert_eq!(
+            TgDeepLink::parse("https://t.me/share/url?url=https://x.com"),
+            None
+        );
         assert_eq!(TgDeepLink::parse("https://t.me/addstickers/animals"), None);
         assert_eq!(TgDeepLink::parse("https://example.com/AV16899"), None);
     }
@@ -300,7 +298,10 @@ mod tests {
         let reopened = JsonFileSession::open_or_create(sess_path);
         assert!(reopened.has_auth_key());
         assert_eq!(reopened.home_dc_id().unwrap(), 4);
-        assert_eq!(reopened.dc_option(4).unwrap().unwrap().auth_key, Some([0x5A; 256]));
+        assert_eq!(
+            reopened.dc_option(4).unwrap().unwrap().auth_key,
+            Some([0x5A; 256])
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -53,7 +53,7 @@ fun TvListRow(
     enabled: Boolean = true,
 ) {
     val c = IdjThemeColors
-    val focus = tvFocus(key = key, onClick = onClick, shape = RowShape, zone = zone, enabled = enabled)
+    val focus = tvFocus(key = key, onClick = onClick, shape = RowShape, zone = zone, enabled = enabled, scaleOnFocus = false)
     val bg = if (focus.focused) c.text else Color.Transparent
     val titleColor = when {
         focus.focused -> c.bg
@@ -79,10 +79,12 @@ fun TvListRow(
 /** 分组卡（原型 .list-group）：白 5.5% 底 + 虚线边，内含多行。 */
 @Composable
 fun TvListGroup(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+    val shape = RoundedCornerShape(TvDimens.cardRadius)
     Column(
-        modifier.background(Color.White.copy(alpha = 0.055f), RoundedCornerShape(TvDimens.cardRadius))
-            .border(1.dp, Color.White.copy(alpha = 0.11f), RoundedCornerShape(TvDimens.cardRadius))
-            .padding(TvDimens.spaceXs),
+        modifier.background(Color(0xFF14151B), shape)
+            .border(1.dp, Color.White.copy(alpha = 0.09f), shape)
+            .padding(TvDimens.spaceSm),
+        verticalArrangement = Arrangement.spacedBy(TvDimens.spaceXs),
     ) { content() }
 }
 

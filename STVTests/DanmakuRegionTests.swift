@@ -52,6 +52,33 @@ final class DanmakuRegionTests: XCTestCase {
         XCTAssertEqual(r.rows, 1)
     }
 
+    @MainActor
+    func testDanmakuExpandedFontScaleAndSevenSpeeds() {
+        let s = DanmakuSettings.shared
+        let prevScale = s.fontScale
+        let prevSpeed = s.speed
+        defer {
+            s.fontScale = prevScale
+            s.speed = prevSpeed
+        }
+
+        XCTAssertEqual(DanmakuSettings.Speed.allCases.count, 7)
+        XCTAssertEqual(DanmakuSettings.Speed(rawValue: "ultraSlow")?.duration, 16.0)
+        XCTAssertEqual(DanmakuSettings.Speed(rawValue: "medium")?.duration, 8.5)
+        XCTAssertEqual(DanmakuSettings.Speed(rawValue: "turbo")?.duration, 3.8)
+        // Legacy 5 rawValues remain valid for persisted settings & WebDAV backups.
+        for legacy in ["verySlow", "slow", "medium", "fast", "veryFast"] {
+            XCTAssertNotNil(DanmakuSettings.Speed(rawValue: legacy))
+        }
+
+        s.fontScale = 2.40
+        XCTAssertEqual(s.fontPoints, DanmakuSettings.baseFontPoints * 2.40, accuracy: 0.01)
+        s.fontScale = 9.0
+        XCTAssertEqual(s.fontPoints, DanmakuSettings.baseFontPoints * CGFloat(DanmakuSettings.maxFontScale), accuracy: 0.01)
+        s.fontScale = 0.1
+        XCTAssertEqual(s.fontPoints, DanmakuSettings.baseFontPoints * CGFloat(DanmakuSettings.minFontScale), accuracy: 0.01)
+    }
+
     func testPluginDanmakuSupportsHongguoXmlAndTupleFormats() {
         let hg = PluginDanmaku.parseAnyPayload([
             "items": [

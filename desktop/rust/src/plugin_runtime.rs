@@ -767,11 +767,6 @@ delete globalThis.__host;
 
 const DEFAULT_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15";
 
-/// `host.parseHtml` 的输入上限，与 guoappxp 侧车 `moduleHTMLBytes` 一致（8 MB）。
-/// 整树要序列化成 JSON 再进 QuickJS，不设上限的话一个超长页面就能把 64 MB 的
-/// 沙箱内存顶爆。
-const MAX_MODULE_HTML_BYTES: usize = 8 << 20;
-
 pub type LogSink = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
 
 /// 兼容源转译出的虚拟插件 id 前缀（`app.idj.compat.<hex>`）。
@@ -902,24 +897,6 @@ impl HostBridgeState {
                 Ok(json!(supported))
             }
             "http.allowed" => Ok(json!(self.policy.allows_url(&s("url")))),
-            "proxyUrl" => {
-                // `getProxyUrl()` / `base.localProxy.Proxy.getUrl()` 的唯一数据来源。
-                // 之前这个回调没实现，脚本拿到的是空串，所有依赖本机代理的源都废掉。
-                let kind = {
-                    let k = s("kind");
-                    if k.is_empty() { "py".to_string() } else { k }
-                };
-                let site_key = {
-                    let k = s("siteKey");
-                    if k.is_empty() { self.plugin.id.clone() } else { k }
-                };
-                match crate::proxy::local_proxy_base() {
-                    Some(port) => Ok(json!(crate::proxy::local_proxy_url(
-                        port, &kind, &site_key
-                    ))),
-                    None => Ok(json!("")),
-                }
-            }
             "http.request" => self.http_request(&a),
             "cookie.get" => self.cookie_get(&a),
             "cookie.set" => {
@@ -927,15 +904,6 @@ impl HostBridgeState {
                 Ok(Value::Null)
             }
             "html.parse" => Ok(json!(self.html.parse(&s("text")))),
-            // 小果模块方言的整树入口：和 `html.parse`（返回句柄 id）不是一回事，
-            // 模块要的是能直接读 `tag/attrs/children` 的对象树。
-            "html.tree" => {
-                let text = s("text");
-                if text.len() > MAX_MODULE_HTML_BYTES {
-                    return Err(("E_PARSE".into(), "网页内容过大".into()));
-                }
-                Ok(crate::html_host::tree(&text))
-            }
             "html.select" => {
                 let id = a.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
                 let first = a.get("first").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -2092,6 +2060,10 @@ fn current_exe_dir() -> PathBuf {
 }
 
 /// Converts `export default { ... }` single-file idj1 script into an evaluable expression returning the default object.
+///
+/// 兼容层（`compat::runtime`）把「小果模块」转成 `module.exports = {...}` 的 CommonJS 形态再交给这里，
+/// 所以必须在包装层提供 `module` / `exports` shim —— 上游 1.0.28 去掉了这两个全局对象，
+/// 少了它们，模块类源（a123、guoapp 模块）会在 `module is not defined` 处直接失败。
 fn wrap_idj1_script(script: &str) -> String {
     let rewritten = script.replace("export default", "const __idj_export =");
     format!(
@@ -2200,7 +2172,12 @@ pub async fn invoke_idj1(
                     if (typeof fn !== 'function') {{
                       throw host.error('E_UNSUPPORTED', '插件未实现 ' + {method});
                     }}
-                    const res = await fn({arg});
+                    // 必须用 `fn.call(mod, ...)`：部分源（如多多红果）在 home/detail
+                    // 里通过 `this.category(...)` / `this.detail(...)` 复用自身方法。
+                    // 直接 `fn(arg)` 会让 strict 模式下 `this === undefined`，一进来就
+                    // 抛 `cannot read property of undefined`，表现为「打开源就报错、
+                    // 分类列表全空」。
+                    const res = await fn.call(mod, {arg});
                     globalThis.__idj_out = JSON.stringify(res === undefined ? null : res);
                   }} catch (e) {{
                     globalThis.__idj_fail = JSON.stringify({{
@@ -2270,45 +2247,4 @@ fn extract_js_error<'js>(ctx: &rquickjs::Ctx<'js>, err: rquickjs::Error) -> (Str
         return (code, msg);
     }
     ("E_INTERNAL".to_string(), format!("{}", err))
-}
-
-#[cfg(test)]
-mod fetch_contract_tests {
-    use super::*;
-
-    #[test]
-    fn connection_errors_degrade_but_source_bugs_propagate() {
-        // 连接层失败：模块方言要求 host.fetch 回响应对象而不是抛。
-        assert!(fetch_error_is_degradable("E_NETWORK", "dns error"));
-        assert!(fetch_error_is_degradable("E_TIMEOUT", "timed out"));
-        // 源自己的错：越权域名、参数错、限流。这些静默成 status=0 会让
-        // 「源写错了」看起来像「网络偶发失败」，必须抛。
-        assert!(!fetch_error_is_degradable("E_PERMISSION", "域名未授权"));
-        assert!(!fetch_error_is_degradable("E_PARSE", "地址无效"));
-        assert!(!fetch_error_is_degradable("E_RATE_LIMIT", "超过 60 次"));
-        assert!(!fetch_error_is_degradable("E_INTERNAL", "boom"));
-    }
-
-    #[test]
-    fn degraded_response_keeps_status_numeric_and_carries_error() {
-        let resp = fetch_degraded_response(
-            &json!({ "url": "http://probe.invalid/probe" }),
-            false,
-            "网络请求失败：dns error",
-        );
-        // status 必须是数字：模块拿它做 `status < 200`，undefined 会让
-        // 失败被当成成功。
-        assert_eq!(resp["status"].as_i64(), Some(0), "status 必须是数字 0");
-        assert_eq!(resp["blocked"], json!(false), "blocked 必须是布尔");
-        assert_eq!(resp["body"].as_str(), Some(""), "body 必须是空字符串");
-        assert_eq!(
-            resp["url"].as_str(),
-            Some("http://probe.invalid/probe"),
-            "url 要原样带回去，源侧靠它判断是哪个请求失败"
-        );
-        assert!(
-            resp["error"].as_str().map(str::is_empty) == Some(false),
-            "必须带 error，否则源侧完全看不到原因"
-        );
-    }
 }

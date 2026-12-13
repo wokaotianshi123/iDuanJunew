@@ -31,19 +31,19 @@ struct ProfileView: View {
                 .padding(.horizontal, layout.tier == .compact ? 20 : layout.pagePadding)
 
                 if layout.tier == .expanded {
-                    HStack(alignment: .top, spacing: 24) {
+                    HStack(alignment: .top, spacing: 20) {
                         VStack(alignment: .leading, spacing: 22) {
                             PluginAccountsSection(message: $message, loginPluginID: $loginPluginID)
                             ProfileLibrary(compactGrid: true)
+                            ProfileLinks(refreshTick: refreshTick)
+                            versionFooter
                         }
-                        .frame(minWidth: 330, idealWidth: 390, maxWidth: 430)
+                        .frame(maxWidth: .infinity, alignment: .leading)
 
                         VStack(alignment: .leading, spacing: 22) {
                             ProfileAppearanceSection()
-                            ProfileLinks(refreshTick: refreshTick)
                             updateSection
                             backupAndMaintenance
-                            versionFooter
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }

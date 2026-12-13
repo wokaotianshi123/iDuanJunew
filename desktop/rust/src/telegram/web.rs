@@ -13,32 +13,26 @@ pub const TG_WEB_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) App
 
 static BG_URL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"background-image:\s*url\(['"]?([^'")]+)['"]?\)"#).unwrap());
-static DATA_BEFORE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"data-before="(\d+)""#).unwrap());
+static DATA_BEFORE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"data-before="(\d+)""#).unwrap());
 static LINK_BEFORE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"<link[^>]+rel="prev"[^>]+before=(\d+)"#).unwrap());
 
 static SEL_MSG_WRAP: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("div.tgme_widget_message_wrap").unwrap());
-static SEL_DATA_POST: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("[data-post]").unwrap());
+static SEL_DATA_POST: LazyLock<Selector> = LazyLock::new(|| Selector::parse("[data-post]").unwrap());
 static SEL_AUTHOR: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse(".tgme_widget_message_from_author").unwrap());
 static SEL_FWD: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse(".tgme_widget_message_forwarded_from_name").unwrap());
-static SEL_TIME: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("time[datetime]").unwrap());
+static SEL_TIME: LazyLock<Selector> = LazyLock::new(|| Selector::parse("time[datetime]").unwrap());
 static SEL_VIEWS: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse(".tgme_widget_message_views").unwrap());
-static SEL_MSG_TEXT: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("div.js-message_text").unwrap());
+static SEL_MSG_TEXT: LazyLock<Selector> = LazyLock::new(|| Selector::parse("div.js-message_text").unwrap());
 static SEL_MEDIA_A: LazyLock<Selector> = LazyLock::new(|| {
     Selector::parse("a.tgme_widget_message_photo_wrap, a.tgme_widget_message_video_player").unwrap()
 });
-static SEL_VIDEO_SRC: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("video[src]").unwrap());
-static SEL_VIDEO_LOOP: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("video[loop]").unwrap());
+static SEL_VIDEO_SRC: LazyLock<Selector> = LazyLock::new(|| Selector::parse("video[src]").unwrap());
+static SEL_VIDEO_LOOP: LazyLock<Selector> = LazyLock::new(|| Selector::parse("video[loop]").unwrap());
 static SEL_VIDEO_DUR: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse(".message_video_duration").unwrap());
 static SEL_VIDEO_GIF: LazyLock<Selector> =
@@ -51,12 +45,10 @@ static SEL_LINK_PREVIEW: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("a.tgme_widget_message_link_preview[href]").unwrap());
 static SEL_LP_SITE: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse(".link_preview_site_name").unwrap());
-static SEL_LP_TITLE: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse(".link_preview_title").unwrap());
+static SEL_LP_TITLE: LazyLock<Selector> = LazyLock::new(|| Selector::parse(".link_preview_title").unwrap());
 static SEL_LP_DESC: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse(".link_preview_description").unwrap());
-static SEL_LP_IMG: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("i[style]").unwrap());
+static SEL_LP_IMG: LazyLock<Selector> = LazyLock::new(|| Selector::parse("i[style]").unwrap());
 static SEL_NOT_SUPPORTED: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse(".message_media_not_supported_label").unwrap());
 
@@ -66,19 +58,15 @@ static SEL_CH_USER: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse(".tgme_channel_info_header_username a").unwrap());
 static SEL_CH_COUNTER: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse(".tgme_channel_info_counter").unwrap());
-static SEL_COUNTER_TYPE: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse(".counter_type").unwrap());
-static SEL_COUNTER_VAL: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse(".counter_value").unwrap());
+static SEL_COUNTER_TYPE: LazyLock<Selector> = LazyLock::new(|| Selector::parse(".counter_type").unwrap());
+static SEL_COUNTER_VAL: LazyLock<Selector> = LazyLock::new(|| Selector::parse(".counter_value").unwrap());
 static SEL_CH_PHOTO: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("i.tgme_page_photo_image img").unwrap());
 static SEL_CH_DESC: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse(".tgme_channel_info_description").unwrap());
 
-static SEL_LANDING_TITLE: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse(".tgme_page_title").unwrap());
-static SEL_LANDING_EXTRA: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse(".tgme_page_extra").unwrap());
+static SEL_LANDING_TITLE: LazyLock<Selector> = LazyLock::new(|| Selector::parse(".tgme_page_title").unwrap());
+static SEL_LANDING_EXTRA: LazyLock<Selector> = LazyLock::new(|| Selector::parse(".tgme_page_extra").unwrap());
 static SEL_LANDING_DESC: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse(".tgme_page_description").unwrap());
 static SEL_LANDING_PHOTO: LazyLock<Selector> =
@@ -99,9 +87,7 @@ pub enum TgWebError {
 impl TgWebError {
     pub fn message(&self) -> String {
         match self {
-            TgWebError::PreviewDisabled {
-                channel, reason, ..
-            } => format!(
+            TgWebError::PreviewDisabled { channel, reason, .. } => format!(
                 "@{} 的网页预览不可用（{}）。可登录 TG API 后直接浏览。",
                 channel, reason
             ),
@@ -363,10 +349,7 @@ pub fn parse_embed_error(html: &str) -> Option<String> {
     if low.contains("pornographic") {
         return Some("Telegram 因敏感/成人内容限制了该频道的网页显示".to_string());
     }
-    if low.contains("not found")
-        || low.contains("isn't accessible")
-        || low.contains("isn’t accessible")
-    {
+    if low.contains("not found") || low.contains("isn't accessible") || low.contains("isn’t accessible") {
         return None;
     }
     Some(err)
@@ -380,8 +363,8 @@ fn parse_single_post(wrap: ElementRef<'_>, base_url: &str) -> Option<TgPost> {
     let mut post = TgPost::empty(ch_raw.trim(), msg_id);
 
     let msg_class = msg_el.value().attr("class").unwrap_or("");
-    post.is_service = msg_class.contains("service_message")
-        || wrap.html().contains("tgme_widget_message_service");
+    post.is_service =
+        msg_class.contains("service_message") || wrap.html().contains("tgme_widget_message_service");
 
     post.author = wrap
         .select(&SEL_AUTHOR)

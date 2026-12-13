@@ -3,34 +3,54 @@ import AVFoundation
 import UIKit
 
 /// Persisted danmaku preferences synced across iOS & Android:
-/// area (1/4 · 1/3 · 半屏 · 3/4 · 全屏), opacity, fontScale, 5-step speed, avoidSubtitle, merge, likesPriority, blockColor, blockWords.
+/// area (1/4 · 1/3 · 半屏 · 3/4 · 全屏), opacity, fontScale (60%–240%), 7-step speed, avoidSubtitle, merge, likesPriority, blockColor, blockWords.
 @MainActor
 final class DanmakuSettings: ObservableObject {
     static let shared = DanmakuSettings()
 
     enum Speed: String, CaseIterable, Identifiable {
-        case verySlow, slow, medium, fast, veryFast
+        case ultraSlow, verySlow, slow, medium, fast, veryFast, turbo
         var id: String { rawValue }
         var label: String {
             switch self {
+            case .ultraSlow: "超慢"
             case .verySlow: "极慢"
             case .slow: "较慢"
             case .medium: "适中"
             case .fast: "较快"
             case .veryFast: "极快"
+            case .turbo: "飞速"
             }
         }
         /// Seconds to cross the screen.
         var duration: Double {
             switch self {
+            case .ultraSlow: 16.0
             case .verySlow: 12.5
             case .slow: 10.5
             case .medium: 8.5
             case .fast: 6.5
             case .veryFast: 5.0
+            case .turbo: 3.8
             }
         }
+        var durationLabel: String {
+            duration.truncatingRemainder(dividingBy: 1) == 0
+                ? String(format: "%.0fs", duration)
+                : String(format: "%.1fs", duration)
+        }
     }
+
+    static let minFontScale: Double = 0.60
+    static let maxFontScale: Double = 2.40
+    static let fontScalePresets: [(label: String, scale: Double)] = [
+        ("小", 0.80),
+        ("标准", 1.00),
+        ("大", 1.30),
+        ("特大", 1.65),
+        ("超大", 2.00),
+        ("巨幕", 2.40),
+    ]
 
     /// Legacy discrete size enum kept for backward compatibility.
     enum Size: String, CaseIterable, Identifiable {
@@ -88,8 +108,8 @@ final class DanmakuSettings: ObservableObject {
     /// Live status of the current episode (not persisted).
     @Published var status = ""
 
-    var fontPoints: CGFloat { Self.baseFontPoints * CGFloat(min(1.40, max(0.65, fontScale))) }
-    var summary: String { "\(area.areaLabel) · \(speed.label)" }
+    var fontPoints: CGFloat { Self.baseFontPoints * CGFloat(min(Self.maxFontScale, max(Self.minFontScale, fontScale))) }
+    var summary: String { "\(area.areaLabel) · \(Int(fontPoints.rounded()))pt · \(speed.label)" }
 
     private var suppressSave = false
     private let d = UserDefaults.standard
@@ -110,7 +130,7 @@ final class DanmakuSettings: ObservableObject {
         blockColor = d.object(forKey: "stv.dm.blockColor") as? Bool ?? false
         opacity = min(1.0, max(0.20, d.object(forKey: "stv.dm.opacity") as? Double ?? 0.85))
         if let savedScale = d.object(forKey: "stv.dm.fontScale") as? Double {
-            fontScale = min(1.40, max(0.65, savedScale))
+            fontScale = min(Self.maxFontScale, max(Self.minFontScale, savedScale))
         } else if let legacySize = Size(rawValue: d.string(forKey: "stv.dm.size") ?? "") {
             fontScale = legacySize.scale
         } else {
@@ -213,7 +233,7 @@ enum DanmakuRegion {
 /// Lane scheduler (port of hongguo-open-player prioritizeDanmakuItems): collision-free tracks,
 /// higher-liked comments evict lower-liked blockers when every lane is busy.
 enum DanmakuLayout {
-    struct Placed: Identifiable {
+    struct Placed: Identifiable, Sendable {
         let item: HGDanmaku
         let text: String
         let badge: String
@@ -288,21 +308,24 @@ enum DanmakuLayout {
 
 private struct DanmakuPreviewSample {
     let text: String
-    let color: Color
+    let uiColor: UIColor
+    let colorKey: UInt32
     let phaseOffset: Double
 }
 
 private let previewSamples: [DanmakuPreviewSample] = [
-    .init(text: "前方高能！名场面来了", color: .white, phaseOffset: 0.14),
-    .init(text: "这段演技太绝了", color: .white, phaseOffset: 0.34),
-    .init(text: "彩色弹幕效果预览", color: Color(red: 1.0, green: 0.784, blue: 0.341), phaseOffset: 0.52),
-    .init(text: "节奏好紧凑根本停不下来", color: .white, phaseOffset: 0.70),
-    .init(text: "字号与透明度实时预览", color: .white, phaseOffset: 0.86),
+    .init(text: "前方高能！名场面来了", uiColor: .white, colorKey: 0xFFFFFF, phaseOffset: 0.14),
+    .init(text: "这段演技太绝了", uiColor: .white, colorKey: 0xFFFFFF, phaseOffset: 0.34),
+    .init(text: "彩色弹幕效果预览", uiColor: UIColor(red: 1.0, green: 0.784, blue: 0.341, alpha: 1), colorKey: 0xFFC857, phaseOffset: 0.52),
+    .init(text: "节奏好紧凑根本停不下来", uiColor: .white, colorKey: 0xFFFFFF, phaseOffset: 0.70),
+    .init(text: "字号与透明度实时预览", uiColor: .white, colorKey: 0xFFFFFF, phaseOffset: 0.86),
 ]
 
 /// Scrolling bullet-comment layer synced to playback time, with live preview & area guide when `previewActive` is true.
+/// Backed by a native `CADisplayLink` (ProMotion 60/120Hz) + pooled `CALayer` + pre-rasterized `CGImage` sprite cache
+/// so active scrolling does zero SwiftUI diffing and zero per-frame CoreText shaping.
 struct DanmakuOverlay: View {
-    @ObservedObject var co: PlaybackCoordinator
+    let co: PlaybackCoordinator
     let seriesId: String
     let vid: String
     /// 弹幕 file delivered by the source (TVBox); nil = 红果 comments.
@@ -316,52 +339,47 @@ struct DanmakuOverlay: View {
     /// Lane count already bounded by area / bottom controls / subtitle guard.
     var laneCount: Int = 4
     var previewActive: Bool = false
+    /// Explicit pause signal from parent player state (paused / buffering / PiP).
+    var playbackPaused: Bool = false
 
     @Environment(\.scenePhase) private var scenePhase
     @ObservedObject private var settings = DanmakuSettings.shared
     @State private var raw: [HGDanmaku] = []
     @State private var placed: [DanmakuLayout.Placed] = []
-    @State private var parsedColors: [Color] = []
+    @State private var parsedColors: [UIColor] = []
+    @State private var colorKeys: [UInt32] = []
+    @State private var layoutGeneration = 0
     @State private var key = ""
-    /// Bumped on foreground/PiP resume & play transitions to recreate `TimelineView`'s internal display link
-    /// if SwiftUI wedged it during a background-to-foreground PiP stop transition (without re-fetching danmaku).
-    @State private var timelineEpoch = 0
+    @State private var layoutTask: Task<Void, Never>?
 
     var body: some View {
-        let shouldPause = !previewActive && (co.paused || co.waitingForMedia || co.pipActive || placed.isEmpty || scenePhase != .active)
+        let shouldPause = !previewActive && (playbackPaused || placed.isEmpty || scenePhase != .active)
         GeometryReader { geo in
             let size = geo.size
-            TimelineView(.animation(minimumInterval: 1.0 / 60, paused: shouldPause)) { timeline in
-                let nowDate = timeline.date
-                Canvas { ctx, canvas in
-                    draw(&ctx, canvas, nowDate: nowDate)
-                }
-            }
-            .id(timelineEpoch)
-            .onAppear { relayout(size, layoutKey(size)) }
-            .compatOnChange(of: layoutKey(size)) { k in relayout(size, k) }
+            DanmakuStageRepresentable(
+                co: co,
+                placed: placed,
+                parsedColors: parsedColors,
+                colorKeys: colorKeys,
+                layoutGeneration: layoutGeneration,
+                fontPoints: font,
+                laneTop: topInset,
+                laneHeight: laneHeight,
+                rows: rows,
+                duration: settings.speed.duration,
+                opacity: settings.opacity,
+                blockColor: settings.blockColor,
+                previewActive: previewActive,
+                areaLabel: settings.area.areaLabel,
+                paused: shouldPause
+            )
+            .onAppear { scheduleRelayout(size, layoutKey(size)) }
+            .compatOnChange(of: layoutKey(size)) { k in scheduleRelayout(size, k) }
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
         .task(id: vid) { await load() }
-        .compatOnChange(of: scenePhase) { phase in
-            if phase == .active { timelineEpoch &+= 1 }
-        }
-        .compatOnChange(of: co.pipActive) { active in
-            if !active { timelineEpoch &+= 1 }
-        }
-        .compatOnChange(of: co.restoringPiP) { restoring in
-            if !restoring { timelineEpoch &+= 1 }
-        }
-        .compatOnChange(of: co.paused) { paused in
-            if !paused { timelineEpoch &+= 1 }
-        }
-        .compatOnChange(of: co.waitingForMedia) { waiting in
-            if !waiting { timelineEpoch &+= 1 }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
-            timelineEpoch &+= 1
-        }
+        .onDisappear { layoutTask?.cancel(); layoutTask = nil }
     }
 
     private var font: CGFloat { settings.fontPoints }
@@ -374,40 +392,132 @@ struct DanmakuOverlay: View {
         "\(vid)|\(raw.count)|\(Int(size.width))|\(rows)|\(settings.speed.rawValue)|\(Int((settings.fontScale * 100).rounded()))|\(settings.merge)|\(settings.likesPriority)|\(settings.blockWords.joined(separator: "\u{1F}"))"
     }
 
-    private func relayout(_ size: CGSize, _ k: String) {
+    private func scheduleRelayout(_ size: CGSize, _ k: String) {
         guard size.width > 0, k != key else { return }
         key = k
+        layoutTask?.cancel()
+        layoutTask = nil
+
+        let items = raw
+        if items.isEmpty {
+            placed = []
+            parsedColors = []
+            colorKeys = []
+            layoutGeneration &+= 1
+            return
+        }
+
         let words = settings.blockWords
+        let merge = settings.merge
+        let likesPriority = settings.likesPriority
+        let targetRows = rows
+        let screenW = size.width
+        let targetFont = font
+        let targetDur = settings.speed.duration
+
+        // Small lists lay out instantaneously; large episodes run off MainActor so slider drags never drop frames.
+        if items.count <= 300 {
+            let result = Self.computeLayout(
+                items: items,
+                words: words,
+                merge: merge,
+                rows: targetRows,
+                screen: screenW,
+                font: targetFont,
+                duration: targetDur,
+                likesPriority: likesPriority
+            )
+            applyLayout(result, rawCount: items.count, merge: merge)
+            return
+        }
+
+        layoutTask = Task.detached(priority: .userInitiated) {
+            let result = Self.computeLayout(
+                items: items,
+                words: words,
+                merge: merge,
+                rows: targetRows,
+                screen: screenW,
+                font: targetFont,
+                duration: targetDur,
+                likesPriority: likesPriority
+            )
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard key == k else { return }
+                applyLayout(result, rawCount: items.count, merge: merge)
+            }
+        }
+    }
+
+    private nonisolated static func computeLayout(
+        items: [HGDanmaku],
+        words: [String],
+        merge: Bool,
+        rows: Int,
+        screen: CGFloat,
+        font: CGFloat,
+        duration: Double,
+        likesPriority: Bool
+    ) -> (placed: [DanmakuLayout.Placed], colorHex: [UInt32], mergedCount: Int) {
         let filtered: [HGDanmaku]
         if words.isEmpty {
-            filtered = raw
+            filtered = items
         } else {
-            filtered = raw.filter { item in
+            filtered = items.filter { item in
                 let display = DanmakuText.display(item.text)
                 return !words.contains { kw in
                     item.text.localizedCaseInsensitiveContains(kw) || display.localizedCaseInsensitiveContains(kw)
                 }
             }
         }
-        let src = settings.merge ? DanmakuMerger.merge(filtered) : filtered
+        let src = merge ? DanmakuMerger.merge(filtered) : filtered
         let nextPlaced = DanmakuLayout.layout(
             src,
             rows: rows,
-            screen: size.width,
+            screen: screen,
             font: font,
-            duration: settings.speed.duration,
-            likesPriority: settings.likesPriority
+            duration: duration,
+            likesPriority: likesPriority
         )
-        placed = nextPlaced
-        parsedColors = nextPlaced.map { Color(hex: $0.item.color) ?? .white }
-        if !raw.isEmpty {
-            settings.status = settings.merge ? "本集 \(raw.count) 条 · 合并后 \(src.count) 条 · 上屏 \(nextPlaced.count) 条"
-                                             : "本集 \(raw.count) 条 · 上屏 \(nextPlaced.count) 条"
+        let keys = nextPlaced.map { parseHexRGB($0.item.color) }
+        return (nextPlaced, keys, src.count)
+    }
+
+    private func applyLayout(
+        _ result: (placed: [DanmakuLayout.Placed], colorHex: [UInt32], mergedCount: Int),
+        rawCount: Int,
+        merge: Bool
+    ) {
+        placed = result.placed
+        colorKeys = result.colorHex
+        layoutGeneration &+= 1
+        parsedColors = result.colorHex.map { rgb in
+            if rgb == 0xFFFFFF { return .white }
+            return UIColor(
+                red: CGFloat((rgb >> 16) & 0xFF) / 255,
+                green: CGFloat((rgb >> 8) & 0xFF) / 255,
+                blue: CGFloat(rgb & 0xFF) / 255,
+                alpha: 1
+            )
+        }
+        if rawCount > 0 {
+            settings.status = merge
+                ? "本集 \(rawCount) 条 · 合并后 \(result.mergedCount) 条 · 上屏 \(result.placed.count) 条"
+                : "本集 \(rawCount) 条 · 上屏 \(result.placed.count) 条"
         }
     }
 
+    private nonisolated static func parseHexRGB(_ hex: String) -> UInt32 {
+        var s = hex
+        if s.hasPrefix("#") { s.removeFirst() }
+        guard s.count == 6, let v = UInt32(s, radix: 16) else { return 0xFFFFFF }
+        return v
+    }
+
     private func load() async {
-        raw = []; placed = []; parsedColors = []; key = ""
+        layoutTask?.cancel(); layoutTask = nil
+        raw = []; placed = []; parsedColors = []; colorKeys = []; layoutGeneration &+= 1; key = ""
         let r: HGDanmakuResult
         if let source {
             settings.status = "弹幕加载中…"
@@ -429,101 +539,613 @@ struct DanmakuOverlay: View {
         raw = r.items
         settings.status = r.items.isEmpty ? r.notice : (r.notice.isEmpty ? "本集 \(r.items.count) 条" : r.notice)
     }
+}
 
-    private func draw(_ ctx: inout GraphicsContext, _ size: CGSize, nowDate: Date) {
-        let dur = settings.speed.duration
-        let W = size.width
-        let blockColor = settings.blockColor
+/// Bridges SwiftUI `DanmakuOverlay` to `DanmakuStageView` (CADisplayLink + pooled CALayers + CGImage sprite cache).
+private struct DanmakuStageRepresentable: UIViewRepresentable {
+    let co: PlaybackCoordinator
+    let placed: [DanmakuLayout.Placed]
+    let parsedColors: [UIColor]
+    let colorKeys: [UInt32]
+    let layoutGeneration: Int
+    let fontPoints: CGFloat
+    let laneTop: CGFloat
+    let laneHeight: CGFloat
+    let rows: Int
+    let duration: Double
+    let opacity: Double
+    let blockColor: Bool
+    let previewActive: Bool
+    let areaLabel: String
+    let paused: Bool
 
-        if previewActive {
-            let areaH = CGFloat(rows) * laneHeight
-            let areaRect = CGRect(x: 0, y: topInset, width: W, height: areaH)
-            ctx.fill(Path(areaRect), with: .color(.white.opacity(0.06)))
+    func makeUIView(context: Context) -> DanmakuStageView {
+        let view = DanmakuStageView()
+        view.configure(
+            co: co,
+            placed: placed,
+            parsedColors: parsedColors,
+            colorKeys: colorKeys,
+            layoutGeneration: layoutGeneration,
+            fontPoints: fontPoints,
+            laneTop: laneTop,
+            laneHeight: laneHeight,
+            rows: rows,
+            duration: duration,
+            opacity: opacity,
+            blockColor: blockColor,
+            previewActive: previewActive,
+            areaLabel: areaLabel,
+            paused: paused
+        )
+        return view
+    }
+
+    func updateUIView(_ uiView: DanmakuStageView, context: Context) {
+        uiView.configure(
+            co: co,
+            placed: placed,
+            parsedColors: parsedColors,
+            colorKeys: colorKeys,
+            layoutGeneration: layoutGeneration,
+            fontPoints: fontPoints,
+            laneTop: laneTop,
+            laneHeight: laneHeight,
+            rows: rows,
+            duration: duration,
+            opacity: opacity,
+            blockColor: blockColor,
+            previewActive: previewActive,
+            areaLabel: areaLabel,
+            paused: paused
+        )
+    }
+
+    static func dismantleUIView(_ uiView: DanmakuStageView, coordinator: ()) {
+        uiView.teardown()
+    }
+}
+
+/// High-FPS CoreAnimation danmaku stage.
+/// Renders each comment string ONCE into a `@scale` CGImage sprite (text + crisp dark shadow + optional ×N badge)
+/// and animates pooled CALayers on the CoreAnimation render server at 60/120Hz ProMotion.
+@MainActor
+private final class DanmakuStageView: UIView {
+    private struct SpriteKey: Hashable {
+        let text: String
+        let badge: String
+        let bold: Bool
+        let colorKey: UInt32
+    }
+
+    private struct Sprite {
+        let image: CGImage
+        let size: CGSize
+    }
+
+    private static let maxSprites = 220
+    private static let badgeWarmColor = UIColor(STVTheme.accentWarm)
+    private static let disabledActions: [String: CAAction] = [
+        "position": NSNull(),
+        "bounds": NSNull(),
+        "frame": NSNull(),
+        "contents": NSNull(),
+        "opacity": NSNull(),
+        "hidden": NSNull(),
+        "path": NSNull(),
+    ]
+
+    private weak var co: PlaybackCoordinator?
+    private var placed: [DanmakuLayout.Placed] = []
+    private var parsedColors: [UIColor] = []
+    private var colorKeys: [UInt32] = []
+    private var layoutGeneration: Int = -1
+    private var fontPoints: CGFloat = 16
+    private var laneTop: CGFloat = 96
+    private var laneHeight: CGFloat = 24.8
+    private var rows: Int = 4
+    private var duration: Double = 8.5
+    private var opacity: Double = 0.85
+    private var blockColor: Bool = false
+    private var previewActive: Bool = false
+    private var areaLabel: String = "1/3屏"
+    private var paused: Bool = true
+    private var appActive: Bool = true
+
+    private let previewBgLayer = CALayer()
+    private let contentLayer = CALayer()
+    private let previewDashLayer = CAShapeLayer()
+    private let previewPillLayer = CALayer()
+
+    private var activeLayers: [Int: CALayer] = [:]
+    private var previewLayers: [CALayer] = []
+    private var layerPool: [CALayer] = []
+
+    private var spriteCache: [SpriteKey: Sprite] = [:]
+    private var spriteOrder: [SpriteKey] = []
+    private var cachedFontBucket: Int = -1
+    private var cachedScale: CGFloat = 0
+    private var cachedPillLabel: String = ""
+
+    private var displayLink: CADisplayLink?
+    private var previewPhase: Double = 0
+    private var lastPreviewTs: CFTimeInterval = 0
+    private var observers: [NSObjectProtocol] = []
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        backgroundColor = .clear
+        layer.masksToBounds = true
+
+        previewBgLayer.actions = Self.disabledActions
+        previewBgLayer.backgroundColor = UIColor.white.withAlphaComponent(0.06).cgColor
+        previewBgLayer.isHidden = true
+        layer.addSublayer(previewBgLayer)
+
+        contentLayer.actions = Self.disabledActions
+        layer.addSublayer(contentLayer)
+
+        previewDashLayer.actions = Self.disabledActions
+        previewDashLayer.strokeColor = UIColor.white.withAlphaComponent(0.45).cgColor
+        previewDashLayer.fillColor = nil
+        previewDashLayer.lineWidth = 1.2
+        previewDashLayer.lineDashPattern = [6, 4]
+        previewDashLayer.isHidden = true
+        layer.addSublayer(previewDashLayer)
+
+        previewPillLayer.actions = Self.disabledActions
+        previewPillLayer.anchorPoint = .zero
+        previewPillLayer.isHidden = true
+        layer.addSublayer(previewPillLayer)
+
+        let nc = NotificationCenter.default
+        observers.append(nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.appActive = true
+                self?.syncDisplayLinkState()
+                self?.renderFrame(nowTimestamp: CACurrentMediaTime())
+            }
+        })
+        observers.append(nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.appActive = false
+                self?.syncDisplayLinkState()
+            }
+        })
+        observers.append(nc.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.clearSpriteCache()
+            }
+        })
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil {
+            ensureDisplayLink()
+            syncDisplayLinkState()
+            renderFrame(nowTimestamp: CACurrentMediaTime())
+        } else {
+            displayLink?.isPaused = true
+        }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        contentLayer.frame = bounds
+        CATransaction.commit()
+        renderFrame(nowTimestamp: CACurrentMediaTime())
+    }
+
+    func teardown() {
+        displayLink?.invalidate()
+        displayLink = nil
+        for obs in observers { NotificationCenter.default.removeObserver(obs) }
+        observers.removeAll()
+        recycleAllActiveLayers()
+        clearPreviewLayers()
+        clearSpriteCache()
+    }
+
+    func configure(
+        co: PlaybackCoordinator,
+        placed: [DanmakuLayout.Placed],
+        parsedColors: [UIColor],
+        colorKeys: [UInt32],
+        layoutGeneration: Int,
+        fontPoints: CGFloat,
+        laneTop: CGFloat,
+        laneHeight: CGFloat,
+        rows: Int,
+        duration: Double,
+        opacity: Double,
+        blockColor: Bool,
+        previewActive: Bool,
+        areaLabel: String,
+        paused: Bool
+    ) {
+        let placedChanged = self.layoutGeneration != layoutGeneration
+        let fontBucket = Int((fontPoints * 2).rounded())
+        let scale = window?.screen.scale ?? traitCollection.displayScale.nonZeroOrDefault
+        let styleInvalidated = fontBucket != cachedFontBucket || abs(scale - cachedScale) > 0.01 || self.blockColor != blockColor
+
+        self.co = co
+        self.placed = placed
+        self.parsedColors = parsedColors
+        self.colorKeys = colorKeys
+        self.layoutGeneration = layoutGeneration
+        self.fontPoints = fontPoints
+        self.laneTop = laneTop
+        self.laneHeight = laneHeight
+        self.rows = max(1, rows)
+        self.duration = max(1.0, duration)
+        self.opacity = opacity
+        self.blockColor = blockColor
+        self.previewActive = previewActive
+        self.areaLabel = areaLabel
+        self.paused = paused
+
+        if styleInvalidated {
+            cachedFontBucket = fontBucket
+            cachedScale = scale
+            clearSpriteCache()
+            recycleAllActiveLayers()
+            clearPreviewLayers()
+        } else if placedChanged {
+            recycleAllActiveLayers()
         }
 
-        var contentCtx = ctx
-        contentCtx.opacity = settings.opacity
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        contentLayer.opacity = Float(min(1.0, max(0.0, opacity)))
+        CATransaction.commit()
 
-        let t = co.playhead
-        if t.isFinite, !placed.isEmpty {
-            var lo = 0, hi = placed.count
-            while lo < hi {
-                let m = (lo + hi) / 2
-                if placed[m].item.time < t - dur { lo = m + 1 } else { hi = m }
+        ensureDisplayLink()
+        syncDisplayLinkState()
+        renderFrame(nowTimestamp: CACurrentMediaTime())
+    }
+
+    private func ensureDisplayLink() {
+        guard displayLink == nil, window != nil else { return }
+        let link = CADisplayLink(target: self, selector: #selector(handleDisplayLink(_:)))
+        if #available(iOS 15.0, *) {
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        }
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+    }
+
+    private func syncDisplayLinkState() {
+        guard let link = displayLink else { return }
+        let shouldRun = window != nil && appActive && (previewActive || (!paused && !placed.isEmpty))
+        let nextPaused = !shouldRun
+        if link.isPaused != nextPaused {
+            link.isPaused = nextPaused
+            if !nextPaused {
+                lastPreviewTs = CACurrentMediaTime()
             }
-            var i = lo
-            while i < placed.count {
-                let idx = i
-                let p = placed[idx]
-                if p.item.time > t { break }
-                i += 1
-                let elapsed = t - p.item.time
-                guard elapsed >= 0, elapsed < dur, p.lane < rows else { continue }
-                let y = topInset + laneHeight / 2 + CGFloat(p.lane) * laneHeight
-                let x = W - CGFloat(elapsed / dur) * (W + p.width)
-                let merged = p.item.count > 1
-                let weight: Font.Weight = (merged || p.item.likes >= 50) ? .bold : .semibold
-                let color = blockColor ? Color.white : (idx < parsedColors.count ? parsedColors[idx] : .white)
-                var text = contentCtx.resolve(Text(p.text).font(.system(size: font, weight: weight)))
-                text.shading = .color(.black.opacity(0.78))
-                contentCtx.draw(text, at: CGPoint(x: x + 0.9, y: y + 0.9), anchor: .leading)
-                text.shading = .color(color)
-                contentCtx.draw(text, at: CGPoint(x: x, y: y), anchor: .leading)
-                if merged {
-                    let tw = text.measure(in: CGSize(width: 2000, height: 100)).width
-                    var badge = contentCtx.resolve(Text(p.badge).font(.system(size: font * 0.8, weight: .heavy)))
-                    badge.shading = .color(.black.opacity(0.78))
-                    contentCtx.draw(badge, at: CGPoint(x: x + tw + 4.8, y: y + 0.8), anchor: .leading)
-                    badge.shading = .color(STVTheme.accentWarm)
-                    contentCtx.draw(badge, at: CGPoint(x: x + tw + 4, y: y), anchor: .leading)
+        }
+    }
+
+    @objc private func handleDisplayLink(_ link: CADisplayLink) {
+        renderFrame(nowTimestamp: link.timestamp)
+    }
+
+    private func renderFrame(nowTimestamp: CFTimeInterval) {
+        let W = bounds.width
+        let H = bounds.height
+        guard W > 1, H > 1 else { return }
+
+        let scale = window?.screen.scale ?? traitCollection.displayScale.nonZeroOrDefault
+        if abs(scale - cachedScale) > 0.01 {
+            cachedScale = scale
+            clearSpriteCache()
+            recycleAllActiveLayers()
+            clearPreviewLayers()
+        }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
+        // 1) Active episode danmaku comments
+        var seenIndices = Set<Int>()
+        if let co, !placed.isEmpty {
+            let t = co.playhead
+            if t.isFinite {
+                let dur = duration
+                var lo = 0, hi = placed.count
+                while lo < hi {
+                    let m = (lo + hi) >> 1
+                    if placed[m].item.time < t - dur { lo = m + 1 } else { hi = m }
+                }
+                var i = lo
+                while i < placed.count {
+                    let idx = i
+                    let p = placed[idx]
+                    if p.item.time > t { break }
+                    i += 1
+                    let elapsed = t - p.item.time
+                    guard elapsed >= 0, elapsed < dur, p.lane < rows else { continue }
+
+                    let merged = p.item.count > 1
+                    let bold = merged || p.item.likes >= 50
+                    let colorKey: UInt32 = blockColor ? 0xFFFFFF : (idx < colorKeys.count ? colorKeys[idx] : 0xFFFFFF)
+                    let uiColor: UIColor = blockColor ? .white : (idx < parsedColors.count ? parsedColors[idx] : .white)
+
+                    let layer: CALayer
+                    let spriteW: CGFloat
+                    let spriteH: CGFloat
+                    if let existing = activeLayers[idx] {
+                        layer = existing
+                        spriteW = existing.bounds.width
+                        spriteH = existing.bounds.height
+                    } else {
+                        let sprite = spriteFor(text: p.text, badge: p.badge, bold: bold, colorKey: colorKey, color: uiColor, scale: scale)
+                        layer = borrowLayer()
+                        layer.contentsScale = scale
+                        layer.contents = sprite.image
+                        layer.bounds = CGRect(origin: .zero, size: sprite.size)
+                        layer.isHidden = false
+                        activeLayers[idx] = layer
+                        spriteW = sprite.size.width
+                        spriteH = sprite.size.height
+                    }
+
+                    let travelW = max(p.width, spriteW)
+                    let x = W - CGFloat(elapsed / dur) * (W + travelW)
+                    let centerY = laneTop + laneHeight * 0.5 + CGFloat(p.lane) * laneHeight
+                    layer.position = CGPoint(x: x, y: centerY - spriteH * 0.5)
+                    seenIndices.insert(idx)
                 }
             }
         }
 
-        if previewActive {
-            let phase = (nowDate.timeIntervalSinceReferenceDate / dur).truncatingRemainder(dividingBy: 1.0)
-            let previewLanes = [
-                0,
-                min(rows - 1, max(0, rows / 4)),
-                min(rows - 1, max(0, rows / 2)),
-                min(rows - 1, max(0, (3 * rows) / 4)),
-                max(0, rows - 1),
-            ]
-            for (idx, sample) in previewSamples.enumerated() {
-                let progress = CGFloat((phase + sample.phaseOffset).truncatingRemainder(dividingBy: 1.0))
-                let color = blockColor ? Color.white : sample.color
-                var resolved = contentCtx.resolve(Text(sample.text).font(.system(size: font, weight: .semibold)))
-                let tw = resolved.measure(in: CGSize(width: 2000, height: 100)).width
-                let x = W - progress * (W + tw)
-                let y = topInset + laneHeight / 2 + CGFloat(previewLanes[idx]) * laneHeight
-                resolved.shading = .color(.black.opacity(0.78))
-                contentCtx.draw(resolved, at: CGPoint(x: x + 0.9, y: y + 0.9), anchor: .leading)
-                resolved.shading = .color(color)
-                contentCtx.draw(resolved, at: CGPoint(x: x, y: y), anchor: .leading)
+        // Recycle any comment layers that have scrolled off-screen or outside current time window (e.g. after seek).
+        if activeLayers.count != seenIndices.count {
+            let stale = activeLayers.keys.filter { !seenIndices.contains($0) }
+            for idx in stale {
+                if let layer = activeLayers.removeValue(forKey: idx) {
+                    recycleLayer(layer)
+                }
             }
+        }
 
-            let areaBottomY = topInset + CGFloat(rows) * laneHeight
-            var linePath = Path()
-            linePath.move(to: CGPoint(x: 0, y: areaBottomY))
-            linePath.addLine(to: CGPoint(x: W, y: areaBottomY))
-            ctx.stroke(linePath, with: .color(.white.opacity(0.45)), style: StrokeStyle(lineWidth: 1.2, dash: [6, 4]))
+        // 2) Live preview overlay & sample comments (when danmaku settings sheet is open)
+        if previewActive {
+            let dt = lastPreviewTs > 0 ? min(0.1, max(0, nowTimestamp - lastPreviewTs)) : 0
+            lastPreviewTs = nowTimestamp
+            previewPhase = (previewPhase + dt / duration).truncatingRemainder(dividingBy: 1.0)
 
-            let guideStr = "弹幕显示区域 · \(settings.area.areaLabel)"
-            let resolvedGuide = ctx.resolve(Text(guideStr).font(.system(size: 11, weight: .medium)).foregroundColor(.white.opacity(0.92)))
-            let gSize = resolvedGuide.measure(in: CGSize(width: 400, height: 40))
-            let padH: CGFloat = 10, padV: CGFloat = 4
-            let pillW = gSize.width + padH * 2
-            let pillH = gSize.height + padV * 2
-            let pillX = (W - pillW) / 2
-            let maxPillY = max(topInset + 2, size.height - pillH - 4)
-            let pillY = min(maxPillY, max(topInset + 2, areaBottomY - pillH / 2))
-            let pillRect = CGRect(x: pillX, y: pillY, width: pillW, height: pillH)
-            let pillPath = Path(roundedRect: pillRect, cornerRadius: pillH / 2)
-            ctx.fill(pillPath, with: .color(Color(red: 0.078, green: 0.086, blue: 0.106).opacity(0.78)))
-            ctx.stroke(pillPath, with: .color(.white.opacity(0.35)), lineWidth: 0.8)
-            ctx.draw(resolvedGuide, at: CGPoint(x: pillRect.midX, y: pillRect.midY), anchor: .center)
+            let areaH = CGFloat(rows) * laneHeight
+            let areaBottomY = laneTop + areaH
+
+            previewBgLayer.isHidden = false
+            previewBgLayer.frame = CGRect(x: 0, y: laneTop, width: W, height: areaH)
+
+            let dashPath = UIBezierPath()
+            dashPath.move(to: CGPoint(x: 0, y: areaBottomY))
+            dashPath.addLine(to: CGPoint(x: W, y: areaBottomY))
+            previewDashLayer.path = dashPath.cgPath
+            previewDashLayer.frame = bounds
+            previewDashLayer.isHidden = false
+
+            updatePreviewPill(width: W, height: H, areaBottomY: areaBottomY, scale: scale)
+            updatePreviewSamples(width: W, scale: scale)
+        } else {
+            lastPreviewTs = 0
+            if !previewBgLayer.isHidden { previewBgLayer.isHidden = true }
+            if !previewDashLayer.isHidden { previewDashLayer.isHidden = true }
+            if !previewPillLayer.isHidden { previewPillLayer.isHidden = true }
+            if !previewLayers.isEmpty { clearPreviewLayers() }
         }
     }
+
+    private func updatePreviewSamples(width W: CGFloat, scale: CGFloat) {
+        let previewLanes = [
+            0,
+            min(rows - 1, max(0, rows / 4)),
+            min(rows - 1, max(0, rows / 2)),
+            min(rows - 1, max(0, (3 * rows) / 4)),
+            max(0, rows - 1),
+        ]
+        while previewLayers.count < previewSamples.count {
+            let layer = borrowLayer()
+            previewLayers.append(layer)
+        }
+        for (idx, sample) in previewSamples.enumerated() {
+            let layer = previewLayers[idx]
+            let colorKey: UInt32 = blockColor ? 0xFFFFFF : sample.colorKey
+            let color: UIColor = blockColor ? .white : sample.uiColor
+            let sprite = spriteFor(text: sample.text, badge: "", bold: false, colorKey: colorKey, color: color, scale: scale)
+            if layer.contents == nil || layer.bounds.size != sprite.size {
+                layer.contentsScale = scale
+                layer.contents = sprite.image
+                layer.bounds = CGRect(origin: .zero, size: sprite.size)
+            }
+            layer.isHidden = false
+            let progress = CGFloat((previewPhase + sample.phaseOffset).truncatingRemainder(dividingBy: 1.0))
+            let x = W - progress * (W + sprite.size.width)
+            let centerY = laneTop + laneHeight * 0.5 + CGFloat(previewLanes[idx]) * laneHeight
+            layer.position = CGPoint(x: x, y: centerY - sprite.size.height * 0.5)
+        }
+    }
+
+    private func updatePreviewPill(width W: CGFloat, height H: CGFloat, areaBottomY: CGFloat, scale: CGFloat) {
+        let guideStr = "弹幕显示区域 · \(areaLabel)"
+        if cachedPillLabel != guideStr || previewPillLayer.contents == nil {
+            cachedPillLabel = guideStr
+            let pill = renderGuidePill(guideStr, scale: scale)
+            previewPillLayer.contentsScale = scale
+            previewPillLayer.contents = pill.image
+            previewPillLayer.bounds = CGRect(origin: .zero, size: pill.size)
+        }
+        let pillW = previewPillLayer.bounds.width
+        let pillH = previewPillLayer.bounds.height
+        let pillX = (W - pillW) * 0.5
+        let maxPillY = max(laneTop + 2, H - pillH - 4)
+        let pillY = min(maxPillY, max(laneTop + 2, areaBottomY - pillH * 0.5))
+        previewPillLayer.position = CGPoint(x: pillX, y: pillY)
+        previewPillLayer.isHidden = false
+    }
+
+    private func borrowLayer() -> CALayer {
+        if let reused = layerPool.popLast() {
+            return reused
+        }
+        let layer = CALayer()
+        layer.actions = Self.disabledActions
+        layer.anchorPoint = .zero
+        layer.isOpaque = false
+        layer.allowsEdgeAntialiasing = false
+        layer.isHidden = true
+        contentLayer.addSublayer(layer)
+        return layer
+    }
+
+    private func recycleLayer(_ layer: CALayer) {
+        layer.isHidden = true
+        if layerPool.count < 96 {
+            layerPool.append(layer)
+        } else {
+            layer.contents = nil
+            layer.removeFromSuperlayer()
+        }
+    }
+
+    private func recycleAllActiveLayers() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (_, layer) in activeLayers {
+            layer.contents = nil
+            recycleLayer(layer)
+        }
+        activeLayers.removeAll(keepingCapacity: true)
+        CATransaction.commit()
+    }
+
+    private func clearPreviewLayers() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for layer in previewLayers {
+            layer.contents = nil
+            recycleLayer(layer)
+        }
+        previewLayers.removeAll(keepingCapacity: true)
+        CATransaction.commit()
+    }
+
+    private func clearSpriteCache() {
+        spriteCache.removeAll(keepingCapacity: true)
+        spriteOrder.removeAll(keepingCapacity: true)
+    }
+
+    private func spriteFor(
+        text: String,
+        badge: String,
+        bold: Bool,
+        colorKey: UInt32,
+        color: UIColor,
+        scale: CGFloat
+    ) -> Sprite {
+        let key = SpriteKey(text: text, badge: badge, bold: bold, colorKey: colorKey)
+        if let hit = spriteCache[key] {
+            return hit
+        }
+
+        let mainFont = UIFont.systemFont(ofSize: fontPoints, weight: bold ? .bold : .semibold)
+        let shadow = NSShadow()
+        shadow.shadowColor = UIColor.black.withAlphaComponent(0.84)
+        shadow.shadowOffset = CGSize(width: 0.9, height: 0.9)
+        shadow.shadowBlurRadius = max(1.2, fontPoints * 0.08)
+
+        let mainAttrs: [NSAttributedString.Key: Any] = [
+            .font: mainFont,
+            .foregroundColor: color,
+            .shadow: shadow,
+        ]
+        let mainStr = NSAttributedString(string: text, attributes: mainAttrs)
+        let mainSize = mainStr.size()
+
+        var badgeStr: NSAttributedString?
+        var badgeSize: CGSize = .zero
+        let badgeGap: CGFloat = badge.isEmpty ? 0 : 4
+        if !badge.isEmpty {
+            let badgeFont = UIFont.systemFont(ofSize: fontPoints * 0.8, weight: .heavy)
+            let bAttrs: [NSAttributedString.Key: Any] = [
+                .font: badgeFont,
+                .foregroundColor: Self.badgeWarmColor,
+                .shadow: shadow,
+            ]
+            let bs = NSAttributedString(string: badge, attributes: bAttrs)
+            badgeStr = bs
+            badgeSize = bs.size()
+        }
+
+        let pad: CGFloat = max(2, ceil(fontPoints * 0.12))
+        let totalW = ceil(mainSize.width + badgeGap + badgeSize.width + pad * 2)
+        let totalH = ceil(max(mainSize.height, badgeSize.height) + pad * 2)
+        let renderSize = CGSize(width: max(2, totalW), height: max(2, totalH))
+
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = scale
+        fmt.opaque = false
+        let renderer = UIGraphicsImageRenderer(size: renderSize, format: fmt)
+        let uiImage = renderer.image { _ in
+            let mainY = (renderSize.height - mainSize.height) * 0.5
+            mainStr.draw(at: CGPoint(x: pad, y: mainY))
+            if let badgeStr {
+                let badgeY = (renderSize.height - badgeSize.height) * 0.5
+                badgeStr.draw(at: CGPoint(x: pad + mainSize.width + badgeGap, y: badgeY))
+            }
+        }
+
+        let sprite = Sprite(image: uiImage.cgImage!, size: renderSize)
+        if spriteOrder.count >= Self.maxSprites, let evicted = spriteOrder.first {
+            spriteOrder.removeFirst()
+            spriteCache.removeValue(forKey: evicted)
+        }
+        spriteCache[key] = sprite
+        spriteOrder.append(key)
+        return sprite
+    }
+
+    private func renderGuidePill(_ text: String, scale: CGFloat) -> Sprite {
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.systemFont(ofSize: 11, weight: .medium),
+            .foregroundColor: UIColor.white.withAlphaComponent(0.92),
+        ]
+        let attrStr = NSAttributedString(string: text, attributes: attrs)
+        let textSize = attrStr.size()
+        let padH: CGFloat = 10, padV: CGFloat = 4
+        let size = CGSize(width: ceil(textSize.width + padH * 2), height: ceil(textSize.height + padV * 2))
+
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = scale
+        fmt.opaque = false
+        let renderer = UIGraphicsImageRenderer(size: size, format: fmt)
+        let img = renderer.image { _ in
+            let rect = CGRect(origin: .zero, size: size).insetBy(dx: 0.4, dy: 0.4)
+            let path = UIBezierPath(roundedRect: rect, cornerRadius: rect.height * 0.5)
+            UIColor(red: 0.078, green: 0.086, blue: 0.106, alpha: 0.78).setFill()
+            path.fill()
+            UIColor.white.withAlphaComponent(0.35).setStroke()
+            path.lineWidth = 0.8
+            path.stroke()
+            attrStr.draw(at: CGPoint(x: (size.width - textSize.width) * 0.5, y: (size.height - textSize.height) * 0.5))
+        }
+        return Sprite(image: img.cgImage!, size: size)
+    }
+}
+
+private extension CGFloat {
+    var nonZeroOrDefault: CGFloat { self > 0 ? self : 2.0 }
 }
 
 /// Comments from an idj1 third-party or official plugin:
@@ -963,17 +1585,45 @@ struct DanmakuSettingsSheet: View {
                     .tint(STVTheme.accent)
             }
 
-            // Font scale continuous slider
-            VStack(alignment: .leading, spacing: 6) {
-                sectionRow("弹幕字号", value: "\(Int((settings.fontScale * 100).rounded()))%", color: STVTheme.accent)
-                Slider(value: $settings.fontScale, in: 0.65...1.40)
+            // Font scale continuous slider + quick presets (up to 240% / 38pt for iPad & TV casting)
+            VStack(alignment: .leading, spacing: 8) {
+                sectionRow(
+                    "弹幕字号",
+                    value: "\(Int((settings.fontScale * 100).rounded()))% · \(Int(settings.fontPoints.rounded()))pt",
+                    color: STVTheme.accent
+                )
+                Slider(value: $settings.fontScale, in: DanmakuSettings.minFontScale...DanmakuSettings.maxFontScale)
                     .tint(STVTheme.accent)
+                HStack(spacing: 6) {
+                    ForEach(DanmakuSettings.fontScalePresets, id: \.label) { preset in
+                        let on = abs(settings.fontScale - preset.scale) < 0.05
+                        Button {
+                            UISelectionFeedbackGenerator().selectionChanged()
+                            settings.fontScale = preset.scale
+                        } label: {
+                            Text(preset.label)
+                                .font(.system(size: 11.5, weight: on ? .semibold : .regular))
+                                .foregroundStyle(on ? STVTheme.accent : .white.opacity(0.84))
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 30)
+                                .background(
+                                    on ? STVTheme.accent.opacity(0.18) : Color.white.opacity(0.08),
+                                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .strokeBorder(on ? STVTheme.accent.opacity(0.58) : Color.white.opacity(0.12), lineWidth: 0.8)
+                                )
+                        }
+                        .buttonStyle(PressScale())
+                    }
+                }
             }
 
-            // Speed (5 steps)
+            // Speed (7 steps: 超慢 16s … 飞速 3.8s)
             VStack(alignment: .leading, spacing: 8) {
-                sectionRow("弹幕速度", value: settings.speed.label, color: STVTheme.accent)
-                HStack(spacing: 6) {
+                sectionRow("弹幕速度", value: "\(settings.speed.label) · \(settings.speed.durationLabel)", color: STVTheme.accent)
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 68), spacing: 6)], spacing: 6) {
                     ForEach(DanmakuSettings.Speed.allCases) { item in
                         let on = settings.speed == item
                         Button {
@@ -986,7 +1636,7 @@ struct DanmakuSettingsSheet: View {
                                 .font(.system(size: 12, weight: on ? .semibold : .regular))
                                 .foregroundStyle(on ? STVTheme.accent : .white.opacity(0.84))
                                 .frame(maxWidth: .infinity)
-                                .frame(height: 34)
+                                .frame(height: 32)
                                 .background(
                                     on ? STVTheme.accent.opacity(0.18) : Color.white.opacity(0.08),
                                     in: RoundedRectangle(cornerRadius: 10, style: .continuous)

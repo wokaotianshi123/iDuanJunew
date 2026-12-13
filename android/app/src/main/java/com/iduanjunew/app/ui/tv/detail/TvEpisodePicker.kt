@@ -140,7 +140,7 @@ private fun EpisodeCells(keyPrefix: String, eps: List<HGEpisode>, state: TvEpiso
 /** 单集格：当前集带 accent 底与右上角圆点，聚焦时白底深字。 */
 @Composable
 private fun EpisodeCell(key: String, number: Int, isCurrent: Boolean, zone: String, modifier: Modifier, onClick: () -> Unit) {
-    val focus = tvFocus(key = key, onClick = onClick, modifier = modifier, shape = CellShape, zone = zone)
+    val focus = tvFocus(key = key, onClick = onClick, modifier = modifier, shape = CellShape, zone = zone, scaleOnFocus = false)
     val colors = cellColors(focus.focused, isCurrent)
     val cellModifier = focus.modifier.height(CELL_HEIGHT_DP.dp).background(colors.first, CellShape)
         .then(colors.third?.let { Modifier.border(TvDimens.focusRing, it, CellShape) } ?: Modifier)

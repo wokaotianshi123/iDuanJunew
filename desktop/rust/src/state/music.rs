@@ -215,6 +215,53 @@ impl CoreEngine {
         Ok(json!({ "charts": all }))
     }
 
+    fn parse_idj1_playlists(&self, raw: &Value, pl: &InstalledPlugin, limit: usize) -> Vec<MusicPlaylist> {
+        let arr = raw
+            .get("items")
+            .and_then(|v| v.as_array())
+            .or_else(|| raw.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut list = Vec::new();
+        for item in arr.iter().take(limit) {
+            let rid = str_field(item.get("id"));
+            let name = str_field(item.get("name"));
+            if rid.is_empty() || name.is_empty() {
+                continue;
+            }
+            let tracks = self.parse_idj1_tracks(item.get("tracks"), pl, 200);
+            let cnt = item
+                .get("trackCount")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(tracks.len());
+            let play_count_text = str_field(item.get("playCountText"));
+            let subtitle = opt_str_field(item.get("subtitle")).unwrap_or_else(|| {
+                if play_count_text.is_empty() {
+                    pl.manifest.name.clone()
+                } else {
+                    format!("{} · {}", pl.manifest.name, play_count_text)
+                }
+            });
+            list.push(MusicPlaylist {
+                id: rid,
+                plugin_id: pl.id.clone(),
+                plugin_name: pl.manifest.name.clone(),
+                name,
+                subtitle,
+                cover: self.proxy_image_if_needed(pl, &str_field(item.get("cover")), None, None),
+                track_count: cnt,
+                play_count_text,
+                is_subscribed: item
+                    .get("isSubscribed")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                tracks,
+            });
+        }
+        list
+    }
+
     pub(super) async fn music_playlists(&self, filter_pid: Option<&str>) -> Result<Value, (String, String)> {
         let targets = self.enabled_idj1_music_plugins("playlists", filter_pid);
         let futs = targets.into_iter().map(|pl| async move {
@@ -234,49 +281,7 @@ impl CoreEngine {
                 return (Vec::new(), false);
             };
             let personalized = raw.get("personalized").and_then(|v| v.as_bool()).unwrap_or(false);
-            let arr = raw
-                .get("items")
-                .and_then(|v| v.as_array())
-                .or_else(|| raw.as_array())
-                .cloned()
-                .unwrap_or_default();
-            let mut list = Vec::new();
-            for item in arr.iter().take(12) {
-                let rid = str_field(item.get("id"));
-                let name = str_field(item.get("name"));
-                if rid.is_empty() || name.is_empty() {
-                    continue;
-                }
-                let tracks = self.parse_idj1_tracks(item.get("tracks"), &pl, 200);
-                let cnt = item
-                    .get("trackCount")
-                    .and_then(|v| v.as_u64())
-                    .map(|n| n as usize)
-                    .unwrap_or(tracks.len());
-                let play_count_text = str_field(item.get("playCountText"));
-                let subtitle = opt_str_field(item.get("subtitle")).unwrap_or_else(|| {
-                    if play_count_text.is_empty() {
-                        pl.manifest.name.clone()
-                    } else {
-                        format!("{} · {}", pl.manifest.name, play_count_text)
-                    }
-                });
-                list.push(MusicPlaylist {
-                    id: rid,
-                    plugin_id: pl.id.clone(),
-                    plugin_name: pl.manifest.name.clone(),
-                    name,
-                    subtitle,
-                    cover: self.proxy_image_if_needed(&pl, &str_field(item.get("cover")), None, None),
-                    track_count: cnt,
-                    play_count_text,
-                    is_subscribed: item
-                        .get("isSubscribed")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false),
-                    tracks,
-                });
-            }
+            let list = self.parse_idj1_playlists(&raw, &pl, 12);
             (list, personalized)
         });
         let res = join_all(futs).await;
@@ -287,6 +292,55 @@ impl CoreEngine {
             personalized |= p;
         }
         Ok(json!({ "playlists": playlists, "personalized": personalized }))
+    }
+
+    pub(super) async fn music_search_playlists(
+        &self,
+        query: &str,
+        filter_pid: Option<&str>,
+        limit: usize,
+    ) -> Result<Value, (String, String)> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(json!({ "playlists": [], "onlineSources": 0 }));
+        }
+        let per_limit = limit.clamp(4, 30);
+        let targets = self.enabled_idj1_music_plugins("searchPlaylists", filter_pid);
+        let online_sources = targets.len();
+        let q_owned = q.to_string();
+        let futs = targets.into_iter().map(|pl| {
+            let kw = q_owned.clone();
+            async move {
+                let Ok((_, script, dir)) = self.load_plugin_bundle(&pl.id) else {
+                    return Vec::new();
+                };
+                let Ok(raw) = invoke_idj1(
+                    pl.clone(),
+                    script,
+                    dir,
+                    "searchPlaylists".into(),
+                    json!({ "keyword": kw, "page": 1, "limit": per_limit }),
+                    self.log_sink(),
+                )
+                .await
+                else {
+                    return Vec::new();
+                };
+                self.parse_idj1_playlists(&raw, &pl, per_limit)
+            }
+        });
+        let batches = join_all(futs).await;
+        let mut playlists = Vec::new();
+        let mut seen = HashSet::new();
+        for batch in batches {
+            for pl in batch {
+                let key = format!("{}:{}", pl.plugin_id, pl.id);
+                if seen.insert(key) {
+                    playlists.push(pl);
+                }
+            }
+        }
+        Ok(json!({ "playlists": playlists, "onlineSources": online_sources }))
     }
 
     pub(super) async fn music_playlist_detail(&self, pid: &str, id: &str) -> Result<Value, (String, String)> {
@@ -440,13 +494,36 @@ impl CoreEngine {
         )
         .await?;
         let songs = self.parse_idj1_tracks(raw.get("hotSongs").or_else(|| raw.get("tracks")), &plugin, 100);
+        let artist_cover = self.proxy_image_if_needed(&plugin, &str_field(raw.get("cover")), None, None);
+        let albums = match raw.get("albums").and_then(|v| v.as_array()) {
+            Some(arr) => Value::Array(
+                arr.iter()
+                    .map(|item| {
+                        if let Some(obj) = item.as_object() {
+                            let mut cloned = obj.clone();
+                            let raw_c = str_field(cloned.get("cover"));
+                            if !raw_c.is_empty() {
+                                cloned.insert(
+                                    "cover".to_string(),
+                                    Value::String(self.proxy_image_if_needed(&plugin, &raw_c, None, None)),
+                                );
+                            }
+                            Value::Object(cloned)
+                        } else {
+                            item.clone()
+                        }
+                    })
+                    .collect(),
+            ),
+            None => json!([]),
+        };
         Ok(json!({
             "id": opt_str_field(raw.get("id")).unwrap_or_else(|| id.to_string()),
             "name": opt_str_field(raw.get("name")).unwrap_or_else(|| name.to_string()),
-            "cover": str_field(raw.get("cover")),
+            "cover": artist_cover,
             "bio": str_field(raw.get("bio")),
             "hotSongs": songs,
-            "albums": raw.get("albums").cloned().unwrap_or(json!([]))
+            "albums": albums
         }))
     }
 
@@ -468,11 +545,12 @@ impl CoreEngine {
         )
         .await?;
         let tracks = self.parse_idj1_tracks(raw.get("tracks").or_else(|| raw.get("items")), &plugin, 200);
+        let album_cover = self.proxy_image_if_needed(&plugin, &str_field(raw.get("cover")), None, None);
         Ok(json!({
             "id": opt_str_field(raw.get("id")).unwrap_or_else(|| id.to_string()),
             "name": opt_str_field(raw.get("name")).unwrap_or_else(|| name.to_string()),
             "artist": opt_str_field(raw.get("artist")).unwrap_or_else(|| artist.to_string()),
-            "cover": str_field(raw.get("cover")),
+            "cover": album_cover,
             "releaseDate": str_field(raw.get("releaseDate")),
             "description": str_field(raw.get("description")),
             "tracks": tracks
@@ -881,7 +959,8 @@ impl CoreEngine {
                 quality: opt_str_field(track.get("qualityLabel")).unwrap_or(quality),
                 entitlement: opt_str_field(track.get("entitlement")).unwrap_or_else(|| "full".into()),
                 actual_source: str_field(track.get("platform")),
-                cover: opt_str_field(track.get("cover")),
+                cover: opt_str_field(track.get("cover"))
+                    .map(|c| self.proxy_plain_external_image_if_needed(&c)),
                 album: opt_str_field(track.get("album")),
             }));
         }
@@ -966,7 +1045,8 @@ impl CoreEngine {
                             quality: format!("{} · {}", quality, src.name),
                             entitlement: "full".into(),
                             actual_source: src.name,
-                            cover: opt_str_field(res.get("artwork").or_else(|| res.get("cover"))),
+                            cover: opt_str_field(res.get("artwork").or_else(|| res.get("cover")))
+                                .map(|c| self.proxy_plain_external_image_if_needed(&c)),
                             album: opt_str_field(res.get("album")),
                         }));
                     }
@@ -1175,7 +1255,8 @@ impl CoreEngine {
                                     quality: format!("{} · {}", quality, mf.name),
                                     entitlement: "full".into(),
                                     actual_source: mf.name,
-                                    cover: opt_str_field(res.get("artwork").or_else(|| res.get("cover"))),
+                                    cover: opt_str_field(res.get("artwork").or_else(|| res.get("cover")))
+                                        .map(|c| self.proxy_plain_external_image_if_needed(&c)),
                                     album: opt_str_field(res.get("album")),
                                 }));
                             }

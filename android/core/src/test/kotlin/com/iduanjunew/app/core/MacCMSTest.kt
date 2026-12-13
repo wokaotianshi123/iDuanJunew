@@ -35,11 +35,16 @@ class MacCMSTest {
             .put("vod_play_from", "share$$\$m3u8a$$\$mp4b")
             .put("vod_play_url", "第1集\$https://share.example.com/p/1#第2集\$https://share.example.com/p/2$$\$第1集\$https://cdn.example.com/1/index.m3u8#第2集\$https://cdn.example.com/2/index.m3u8$$\$第1集\$http://v.example.com/1.mp4")))
         val d = MacCMS.parseDetail(detail, HGSeries(seriesId = "cms:abc:7"))
-        assertEquals("longest direct line wins", 2, d.episodes.size)
-        assertEquals("m3u8a", d.episodes.first().page)
+        // 所有线路都要保留（包括地址里没有扩展名的分享页线路），否则安卓上
+        // 只剩 m3u8 那条，换成 dytt 就整条线路消失。
+        assertEquals("longest line wins", 2, d.episodes.size)
+        assertEquals("share", d.episodes.first().page)
         val st = MacCMS.streams(d.episodes[0])
-        assertEquals(listOf("https://cdn.example.com/1/index.m3u8", "https://v.example.com/1.mp4"), st.map { it.url })
-        assertEquals(HGStreamKind.hls, st.first().kind)
+        assertEquals(
+            listOf("https://share.example.com/p/1", "https://cdn.example.com/1/index.m3u8", "https://v.example.com/1.mp4"),
+            st.map { it.url },
+        )
+        assertEquals(HGStreamKind.hls, st[1].kind)
         val lines = MacCMS.lines("a$$\$b", "x\$u1#y\$u2$$\$z\$u3")
         assertEquals(listOf("a", "b"), lines.map { it.name })
         assertEquals(listOf("u1", "u2"), lines[0].eps.map { it.second })
@@ -60,6 +65,23 @@ class MacCMSTest {
             val doc200 = MacCMS.fetch("https://example.com/api.php/provide/vod/", mapOf("ac" to "list"))
             assertEquals(listOf("连续剧"), MacCMS.parseCategories(doc200).map { it.name })
         } finally { MacCMS.fixture = null }
+    }
+
+    @Test fun sharePageResolvesToMediaUrl() {
+        val page = "https://vip.example.com/share/4109b56fc8a5b7cea5555b5edb8bfdc0"
+        val html = """<html><head><script>
+            const vid = "4109b56fc8a5b7cea5555b5edb8bfdc0";
+            const url = "/20250606/93131_4109b56f/index.m3u8?sign=43b7b8e7bc00d21d8f81f4d5489e5e60";
+        </script></head></html>"""
+        try {
+            MacCMS.fixture = { if (it == page) html else null }
+            val (media, referer) = MacCMS.resolvePageMedia(page)
+            assertEquals("https://vip.example.com/20250606/93131_4109b56f/index.m3u8?sign=43b7b8e7bc00d21d8f81f4d5489e5e60", media)
+            assertEquals(page, referer)
+        } finally { MacCMS.fixture = null }
+        // 直链不会被改写
+        val direct = "https://cdn.example.com/a/index.m3u8"
+        assertEquals(direct, MacCMS.resolvePageMedia(direct).first)
     }
 
     @Test fun minorsFilter() {

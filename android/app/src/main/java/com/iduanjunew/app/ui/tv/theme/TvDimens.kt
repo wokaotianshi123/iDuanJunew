@@ -13,18 +13,18 @@ object TvDimens {
 
     val safeX = 48.dp
     val safeY = 27.dp
-    val pageBottom = 28.dp
+    val pageBottom = 48.dp
 
     val railLeft = 18.dp
     val railWidth = 60.dp
     val railItemWidth = 48.dp
     val contentLeft = 96.dp
 
-    val posterWidth = 104.dp
-    val posterRadius = 10.dp
-    val wideCardWidth = 192.dp
+    val posterWidth = 114.dp
+    val posterRadius = 12.dp
+    val wideCardWidth = 216.dp
     val cardRadius = 14.dp
-    val heroRadius = 16.dp
+    val heroRadius = 18.dp
     val sheetRadius = 18.dp
     val cellRadius = 8.dp
     val tagRadius = 4.dp
@@ -35,8 +35,8 @@ object TvDimens {
     val iconSize = 16.dp
     val controlIconSize = 18.dp
 
-    val focusRing = 3.dp
-    const val FOCUS_SCALE = 1.08f
+    val focusRing = 2.5.dp
+    const val FOCUS_SCALE = 1.05f
 
     val textDisplay = 28.sp
     val textHero = 22.sp

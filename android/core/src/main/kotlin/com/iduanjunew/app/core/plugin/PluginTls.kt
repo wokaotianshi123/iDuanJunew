@@ -15,7 +15,7 @@ import javax.net.ssl.X509TrustManager
 /** 为通过插件网络授权的 HTTPS 请求补充 ISRG Root X1。 */
 internal object PluginTls {
     private const val HTTPS_PORT = 443
-    private const val ROOT_RESOURCE = "/com/iduanjunew/app/core/plugin/isrg-root-x1.pem"
+    private const val ROOT_RESOURCE = "/app/iduanju/core/plugin/isrg-root-x1.pem"
     // Official Let's Encrypt root, https://letsencrypt.org/certs/isrgrootx1.der (SHA-256 of DER).
     private const val ROOT_SHA256 = "96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6"
 

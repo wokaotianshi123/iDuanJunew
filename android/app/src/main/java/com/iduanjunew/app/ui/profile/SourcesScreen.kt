@@ -59,6 +59,7 @@ fun SourcesScreen(onBack: () -> Unit) {
     }
     var autoNext by remember { mutableStateOf(PlayerPrefs.getAutoNext(ctx)) }
     var autoContinueNextDrama by remember { mutableStateOf(PlayerPrefs.getAutoContinueNextDrama(ctx)) }
+    var backgroundPlay by remember { mutableStateOf(PlayerPrefs.getBackgroundPlay(ctx)) }
     var danmakuOn by remember { mutableStateOf(PlayerPrefs.getDanmaku(ctx)) }
     var message by remember { mutableStateOf<String?>(null) }
     var tvboxResidueBytes by remember { mutableLongStateOf(0L) }
@@ -150,6 +151,11 @@ fun SourcesScreen(onBack: () -> Unit) {
                 PlayerPrefs.setAutoContinueNextDrama(ctx, it)
             }
             RowDivider()
+            SwitchRow("后台播放（熄屏听剧）", ProfileIcons.play, "切到后台或锁屏时保持音频继续播放", backgroundPlay) {
+                backgroundPlay = it
+                PlayerPrefs.setBackgroundPlay(ctx, it)
+            }
+            RowDivider()
             SwitchRow("去广告", ProfileIcons.adblock, "去掉 HLS 片源里插播的广告片段（adjump、异域名短片段、重复片段）", adStrip) {
                 adStrip = it; com.iduanjunew.app.core.hls.HLSAdFilter.enabled = it
                 ia.settings.adStripEnabled = it
@@ -190,7 +196,7 @@ fun SourcesScreen(onBack: () -> Unit) {
             Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("弹幕滚动速度", color = c.text, fontSize = 16.sp, modifier = Modifier.weight(1f))
-                    Text(DanmakuPrefs.speedLabel, color = c.accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    Text("${DanmakuPrefs.speedLabel} · ${DanmakuPrefs.speedDurationLabel}", color = c.accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 }
                 Spacer(Modifier.height(8.dp))
                 PreferencePillRow(
@@ -215,18 +221,24 @@ fun SourcesScreen(onBack: () -> Unit) {
                 )
             }
             RowDivider()
-            Column(Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 6.dp)) {
+            Column(Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 10.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("弹幕字号缩放", color = c.text, fontSize = 16.sp, modifier = Modifier.weight(1f))
-                    Text("${DanmakuPrefs.fontSp.roundToInt()} sp", color = c.secondary, fontSize = 14.sp)
+                    Text("${DanmakuPrefs.fontPercent}% · ${DanmakuPrefs.fontSp.roundToInt()} sp", color = c.secondary, fontSize = 14.sp)
                 }
                 GlassSlider(
                     value = DanmakuPrefs.fontScale,
                     onValueChange = { DanmakuPrefs.fontScale = it },
-                    valueRange = 0.65f..1.40f,
-                    steps = 14,
+                    valueRange = DanmakuPrefs.MIN_FONT_SCALE..DanmakuPrefs.MAX_FONT_SCALE,
+                    steps = 37,
                     label = "弹幕字号缩放",
-                    valueText = { "${(DanmakuPrefs.BASE_FONT_SP * it).roundToInt()} sp" },
+                    valueText = { "${(it * 100f).roundToInt()}% · ${(DanmakuPrefs.BASE_FONT_SP * it).roundToInt()} sp" },
+                )
+                Spacer(Modifier.height(6.dp))
+                PreferencePillRow(
+                    labels = DanmakuPrefs.FONT_PRESETS.map { it.first },
+                    selectedIndex = DanmakuPrefs.FONT_PRESETS.indexOfFirst { kotlin.math.abs(DanmakuPrefs.fontScale - it.second) < 0.05f },
+                    onSelect = { idx -> DanmakuPrefs.fontScale = DanmakuPrefs.FONT_PRESETS[idx].second },
                 )
             }
             RowDivider()
@@ -252,30 +264,42 @@ private fun PreferencePillRow(
     onSelect: (Int) -> Unit,
 ) {
     val c = IdjThemeColors
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        labels.forEachIndexed { idx, label ->
-            val on = idx == selectedIndex
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .height(34.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(if (on) c.accentSoft else c.glass)
-                    .border(
-                        width = if (on) 1.dp else 0.6.dp,
-                        color = if (on) c.accent.copy(alpha = 0.65f) else c.hairline,
-                        shape = RoundedCornerShape(10.dp),
-                    )
-                    .clickable { if (!on) onSelect(idx) },
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    label,
-                    color = if (on) c.accent else c.secondary,
-                    fontSize = 12.sp,
-                    fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
-                    maxLines = 1,
-                )
+    val rows = remember(labels) {
+        if (labels.size <= 6) listOf(labels.indices.toList())
+        else {
+            val split = (labels.size + 1) / 2
+            listOf((0 until split).toList(), (split until labels.size).toList())
+        }
+    }
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        rows.forEach { rowIndices ->
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                rowIndices.forEach { idx ->
+                    val label = labels[idx]
+                    val on = idx == selectedIndex
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(34.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (on) c.accentSoft else c.glass)
+                            .border(
+                                width = if (on) 1.dp else 0.6.dp,
+                                color = if (on) c.accent.copy(alpha = 0.65f) else c.hairline,
+                                shape = RoundedCornerShape(10.dp),
+                            )
+                            .clickable { if (!on) onSelect(idx) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            label,
+                            color = if (on) c.accent else c.secondary,
+                            fontSize = 12.sp,
+                            fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
+                            maxLines = 1,
+                        )
+                    }
+                }
             }
         }
     }

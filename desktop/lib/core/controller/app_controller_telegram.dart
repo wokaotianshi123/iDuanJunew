@@ -317,9 +317,9 @@ extension AppControllerTelegramExt on AppController {
     try {
       final res = await core!.invoke('tg.channel.update', {
         'username': username,
-        if (title != null) 'title': title,
-        if (isAdult != null) 'isAdult': isAdult,
-        if (adBlock != null) 'adBlock': adBlock,
+        'title': ?title,
+        'isAdult': ?isAdult,
+        'adBlock': ?adBlock,
       }) as Map<String, dynamic>;
       if (_disposed) return;
       if (res['channels'] is List) {
@@ -411,9 +411,9 @@ extension AppControllerTelegramExt on AppController {
     if (core == null) return '核心尚未就绪';
     try {
       final res = await core!.invoke('tg.filter.config', {
-        if (filterMode != null) 'filterMode': filterMode,
-        if (heuristics != null) 'heuristics': heuristics,
-        if (baseUrl != null) 'baseUrl': baseUrl,
+        'filterMode': ?filterMode,
+        'heuristics': ?heuristics,
+        'baseUrl': ?baseUrl,
       }) as Map<String, dynamic>;
       if (_disposed) return null;
       tgFilterMode = (res['filterMode'] ?? tgFilterMode).toString();
@@ -683,12 +683,12 @@ extension AppControllerTelegramExt on AppController {
         res = await core!.invoke('tg.search', {
           'channel': session.username,
           'query': q,
-          if (cursor != null) 'before': cursor,
+          'before': ?cursor,
         }) as Map<String, dynamic>;
       } else {
         res = await core!.invoke('tg.feed.load', {
           'channel': session.username,
-          if (cursor != null) 'before': cursor,
+          'before': ?cursor,
         }) as Map<String, dynamic>;
       }
 

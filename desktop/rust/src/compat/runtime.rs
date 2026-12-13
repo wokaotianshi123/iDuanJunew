@@ -27,7 +27,7 @@ pub const VIRTUAL_ID_PREFIX: &str = "app.idj.compat";
 /// 源按新适配器重注册一遍（一次性开销，之后启动不再做）。
 ///
 /// **改动任何 `*_source_to_idj1` 的行为时必须 +1。**
-pub const ADAPTER_VERSION: u32 = 2;
+pub const ADAPTER_VERSION: u32 = 3;
 
 pub fn virtual_plugin_id(compat_id: &str) -> String {
     use sha2::{Digest, Sha256};
@@ -257,6 +257,39 @@ const __idj_export = {
     if (key) stream.key = String(key);
     if (raw && raw.danmakuId) stream.danmakuId = String(raw.danmakuId);
     return { streams: [stream] };
+  },
+  // 弹幕：CatPawOpen 源把弹幕标识（红果是 `hongguo:<剧id>:<视频id>`）放在
+  // `play()` 的 `danmakuId` 里，真正的取数接口是 `spider.danmaku(id, startMs, durationMs)`。
+  //
+  // 官方接口一次只吐一个 30 秒窗口（`nextMs` 指向下一段），所以要在这里循环
+  // 拉完整集：短剧一集 1~3 分钟，也就是 2~6 次请求；上限 240 段（约 2 小时）
+  // 只是防死循环，正常情况下远远用不到。
+  danmaku: async function (args) {
+    const a = args || {};
+    const id = String(a.danmakuId || a.episodeId || a.id || '');
+    if (!id || typeof __spider['danmaku'] !== 'function') return { items: [] };
+    const end = Math.max(0, Number(a.durationMs) || 24 * 60 * 60 * 1000);
+    const out = [];
+    let start = 0;
+    for (let guard = 0; guard < 240 && start < end; guard++) {
+      let page;
+      try { page = await __call('danmaku', [id, start, end]); } catch (e) { break; }
+      const list = Array.isArray(page) ? page : (page && Array.isArray(page.items) ? page.items : []);
+      for (const it of list) {
+        if (!it) continue;
+        const text = it.text != null ? it.text : it.content;
+        if (text == null || String(text).trim() === '') continue;
+        // 源给毫秒；host 侧 DanmakuItem.time 要秒。
+        const ms = it.timeMs != null ? Number(it.timeMs) : Number(it.time);
+        const time = Number.isFinite(ms) ? ms / 1000 : 0;
+        out.push({ time: time, text: String(text), color: it.color ? String(it.color) : '#FFFFFF' });
+      }
+      const next = Number(page && page.nextMs);
+      if (!Number.isFinite(next) || next <= start) break;
+      start = next;
+    }
+    out.sort((x, y) => x.time - y.time);
+    return { items: out };
   }
 };
 "#;
@@ -325,7 +358,10 @@ pub fn virtual_plugin_archive_with(
             "entry": "main.js",
             "description": description,
             "permissions": { "http": http, "storage": true },
-            "capabilities": ["home", "category", "detail", "play", "search"]
+            // `danmaku` 必须声明：宿主只对声明了该能力的插件在 `play()` 之后
+            // 追问一次弹幕；漏掉它，包装层的 `danmaku` 永远没人调用，
+            // 官方免费短剧就只能「有弹幕按钮、没有弹幕」。
+            "capabilities": ["home", "category", "detail", "play", "search", "danmaku"]
         },
         "files": { "main.js": script }
     });
@@ -824,6 +860,75 @@ var spider = {
         let d = detail.data.unwrap();
         assert_eq!(d["title"], "演示片");
         assert_eq!(d["lines"][0]["episodes"].as_array().unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 官方免费短剧的弹幕链路：`play()` 回 `danmakuId`，宿主按 `danmaku`
+    /// 能力追问一次，包装层再按 30 秒窗口循环拉完整集。
+    ///
+    /// 之前 `capabilities` 里没有 `danmaku`，宿主从不追问；就算追问了，参数
+    /// 里也只有普通分集 id，源会以「弹幕分集或时间范围无效」拒答。这里用一个
+    /// 最小 spider 把两件事都钉住：能力声明 + `danmakuId` 透传 + 窗口翻页。
+    #[test]
+    fn catpaw_danmaku_is_fetched_through_capability() {
+        use crate::CoreEngine;
+        use serde_json::json;
+
+        let catpaw = r#"
+var meta = { id: 'demo-danmaku', name: '弹幕演示', version: '1.0.0' };
+var spider = {
+  home: function () { return [{ type_id: '1', type_name: '电影' }]; },
+  category: function (tid, pg) {
+    return { list: [{ vod_id: 'v1', vod_name: '演示片', vod_play_from: 'l1',
+                      vod_play_url: '第1集$https://example.com/1.m3u8' }], page: pg, pagecount: 1 };
+  },
+  detail: function (id) {
+    return { list: [{ vod_id: id, vod_name: '演示片', vod_play_from: 'l1',
+                      vod_play_url: '第1集$https://example.com/1.m3u8' }] };
+  },
+  play: function (flag, id) {
+    return { parse: 0, url: 'https://example.com/1.m3u8', danmakuId: 'demo:112233445566:778899001122' };
+  },
+  danmaku: function (id, startMs, durationMs) {
+    if (String(id) !== 'demo:112233445566:778899001122') {
+      throw new Error('弹幕分集或时间范围无效');
+    }
+    if (startMs >= 60000) return { items: [], nextMs: startMs };
+    const items = startMs === 0
+      ? [{ id: 'c1', timeMs: 1000, text: '第一条弹幕' }, { id: 'c2', timeMs: 2000, text: '第二条弹幕' }]
+      : [{ id: 'c3', timeMs: 31000, text: '第二窗口弹幕' }];
+    return { items: items, nextMs: Math.min(startMs + 30000, durationMs) };
+  }
+};
+"#;
+        let script = js_source_to_idj1(catpaw);
+        let archive = virtual_plugin_archive_with(
+            "js:demo-danmaku",
+            "弹幕演示",
+            &script,
+            &["example.com".to_string()],
+            &json!({}),
+        );
+        let vpid = virtual_plugin_id("js:demo-danmaku");
+        let tmp = std::env::temp_dir().join(format!("idj_compat_dm_{}", uuid::Uuid::new_v4().simple()));
+        let eng = CoreEngine::init(tmp.clone()).unwrap();
+        let install = eng.invoke("plugin.install_text", json!({ "text": archive }));
+        assert!(install.ok, "install failed: {:?}", install.error);
+
+        let play = eng.invoke(
+            "plugin.play",
+            // 分集 id 故意不用直链：直链会命中宿主那条「看起来就是媒体」的快捷
+            // 通道，绕过源、也就不会回弹幕——真实源的分集 id 正是这种普通串。
+            json!({ "pluginId": vpid, "id": "v1", "episodeId": "v1:1", "line": "l1" }),
+        );
+        assert!(play.ok, "play failed: {:?}", play.error);
+        let data = play.data.unwrap();
+        let items = data["danmaku"].as_array().cloned().unwrap_or_default();
+        assert_eq!(items.len(), 3, "弹幕条数不对：{:?}", data["danmaku"]);
+        assert_eq!(items[0]["text"], "第一条弹幕");
+        assert!((items[0]["time"].as_f64().unwrap() - 1.0).abs() < 0.001, "时间要换算成秒");
+        assert_eq!(items[2]["text"], "第二窗口弹幕");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -103,74 +103,8 @@ done < <(find "$APP_BUNDLE/Contents" \( -type f -o -type L \) \( -name '*.dylib'
 mkdir -p "$APP_BUNDLE/Contents/Frameworks"
 cp "$ROOT/rust/target/release/libidj_core.dylib" "$APP_BUNDLE/Contents/Frameworks/libidj_core.dylib"
 install_name_tool -id "@rpath/libidj_core.dylib" "$APP_BUNDLE/Contents/Frameworks/libidj_core.dylib" || true
-
-# py 沙箱的宿主运行时。没有它 py 源只能报 unsupported —— 合法状态，但要人明确选择：
-#   IDJ_PYTHON=0 desktop/scripts/build_macos.sh
-if [[ "${IDJ_PYTHON:-1}" == "0" ]]; then
-  echo "==> IDJ_PYTHON=0：本次构建不含 Python 运行时，py 源将报 unsupported"
-  rm -rf "$APP_BUNDLE/Contents/Resources/python"
-else
-  echo "==> Staging Python runtime (bin/python3 + idj_py_host.py)..."
-  (cd "$ROOT/.." && scripts/fetch-desktop-python.sh)
-  PY_SRC="$ROOT/../third_party/python-desktop"
-  PY_DST="$APP_BUNDLE/Contents/Resources/python"
-  [[ -x "$PY_SRC/bin/python3" ]] || { echo "ERROR: bundled Python runtime not found at $PY_SRC/bin/python3" >&2; exit 1; }
-  rm -rf "$PY_DST"
-  mkdir -p "$APP_BUNDLE/Contents/Resources"
-  cp -R "$PY_SRC" "$PY_DST"
-  for f in bin/python3 bin/python313.zip bin/idj_py_host.py BUNDLE.json; do
-    [[ -f "$PY_DST/$f" ]] || { echo "ERROR: bundled Python runtime is incomplete, missing $f" >&2; exit 1; }
-  done
-  # TVBox py 脚本库 + requests/lxml/Crypto shim：py 源 `import requests` 靠它。
-  SHIM_SRC="$ROOT/../shared/tvbox/py"
-  SHIM_DST="$APP_BUNDLE/Contents/Resources/tvbox-py"
-  [[ -d "$SHIM_SRC/ios_site" ]] || { echo "ERROR: TVBox py shim not found at $SHIM_SRC/ios_site" >&2; exit 1; }
-  rm -rf "$SHIM_DST"
-  cp -R "$SHIM_SRC" "$SHIM_DST"
-  for f in base/spider.py ios_site/requests/__init__.py ios_site/Crypto/Cipher/__init__.py; do
-    [[ -f "$SHIM_DST/$f" ]] || { echo "ERROR: bundled Python shim is incomplete, missing $f" >&2; exit 1; }
-  done
-fi
-
-# XBPQ 源的原生执行层：guoappxp Go 侧车，单文件可执行程序。
-# 没有它，XBPQ 规则/订阅导入后能落库，但播放时报 E_SIDECAR_MISSING。
-#   IDJ_COMPAT_SIDECAR_SKIP=1 desktop/scripts/build_macos.sh   # 明确出精简包
-if [[ "${IDJ_COMPAT_SIDECAR_SKIP:-0}" == "1" ]]; then
-  echo "==> IDJ_COMPAT_SIDECAR_SKIP=1：本次构建不含 XBPQ 侧车，XBPQ 源将报 E_SIDECAR_MISSING"
-  rm -rf "$APP_BUNDLE/Contents/Resources/guoapp-compat"
-else
-  echo "==> Building guoappxp compat sidecar (idj-guoa-compat)..."
-  (cd "$ROOT/.." && scripts/fetch-compat-sidecar.sh)
-  SIDECAR_SRC="$ROOT/../third_party/guoapp-compat/idj-guoa-compat"
-  [[ -f "$SIDECAR_SRC" ]] || { echo "ERROR: compat sidecar not found at $SIDECAR_SRC" >&2; exit 1; }
-  SIDECAR_DST="$APP_BUNDLE/Contents/Resources/guoapp-compat"
-  rm -rf "$SIDECAR_DST"
-  mkdir -p "$SIDECAR_DST"
-  cp "$SIDECAR_SRC" "$SIDECAR_DST/idj-guoa-compat"
-  chmod +x "$SIDECAR_DST/idj-guoa-compat"
-fi
-
-# 签名顺序：内层二进制 → 整个 bundle。开着 Hardened Runtime 就有 Library Validation，
-# bin/python3 dlopen 自己目录下的 .so 时，那些 .so 必须是同一个 Team ID 签的，
-# 所以每个 .so/.dylib 都要单独签，不能只靠最后的 --deep（Apple 也明确不建议 --deep）。
-SIGN_IDENTITY="${IDJ_CODESIGN_IDENTITY:--}"
-if [[ -d "$APP_BUNDLE/Contents/Resources/python" ]]; then
-  find "$APP_BUNDLE/Contents/Resources/python" \( -name '*.so' -o -name '*.dylib' -o -name '*.so.*' \) -print0 |
-    while IFS= read -r -d '' _lib; do
-      codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$_lib" 2>/dev/null ||
-        codesign --force --sign "$SIGN_IDENTITY" "$_lib"
-    done
-  codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP_BUNDLE/Contents/Resources/python/bin/python3" 2>/dev/null ||
-    codesign --force --sign "$SIGN_IDENTITY" "$APP_BUNDLE/Contents/Resources/python/bin/python3"
-fi
-codesign --force --sign "$SIGN_IDENTITY" "$APP_BUNDLE/Contents/Frameworks/libidj_core.dylib" || true
-# 侧车是子进程，Hardened Runtime 下同样要签，否则 spawn 直接被拦。
-if [[ -f "$APP_BUNDLE/Contents/Resources/guoapp-compat/idj-guoa-compat" ]]; then
-  codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" \
-    "$APP_BUNDLE/Contents/Resources/guoapp-compat/idj-guoa-compat" 2>/dev/null ||
-    codesign --force --sign "$SIGN_IDENTITY" "$APP_BUNDLE/Contents/Resources/guoapp-compat/idj-guoa-compat"
-fi
-codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE" || true
+codesign --force --sign - "$APP_BUNDLE/Contents/Frameworks/libidj_core.dylib" || true
+codesign --force --deep --sign - "$APP_BUNDLE" || true
 echo "==> Built macOS bundle cleanly: $APP_BUNDLE"
 
 if [[ "$MAKE_DMG" -eq 1 ]]; then

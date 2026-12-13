@@ -618,7 +618,7 @@ private fun AppearanceRows() {
         GlassAlert(
             onDismissRequest = { confirmTvSwitch = false },
             title = "切换为电视版界面？",
-            message = "将进入横屏遥控器布局。在触屏手机/平板上可随时点击右上角「返回手机版」，或在「我的」页一键切回。",
+            message = "将进入横屏遥控器布局。随时可在左侧栏「我的 → 切换为触屏手机/平板界面」一键切回。",
             actions = listOf(
                 DialogAction("进入电视版", ButtonTone.Primary) {
                     confirmTvSwitch = false

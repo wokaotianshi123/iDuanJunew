@@ -137,9 +137,18 @@ extension PlaybackCoordinator {
         backgrounded = true
         save(force: true)
         LibraryStore.shared.flush()
+        let allowBackgroundAudio = UserDefaults.standard.bool(forKey: "stv.player.backgroundPlay")
         if !pipActive && !continuePiP && pip?.isPictureInPictureActive != true && !paused {
-            setPaused(true)
-            pausedByBackground = true
+            if allowBackgroundAudio {
+                pausedByBackground = false
+                try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+                try? AVAudioSession.sharedInstance().setActive(true)
+                engine.setBackgroundAudioOnly(true)
+                setPrefetchPaused(true)
+            } else {
+                setPaused(true)
+                pausedByBackground = true
+            }
         } else {
             pausedByBackground = false
             if !pipActive && !continuePiP { setPrefetchPaused(true) }
@@ -150,6 +159,7 @@ extension PlaybackCoordinator {
     func willEnterForeground() {
         LocalHLSProxy.shared.ensureListeningAsync()
         if series.source.isTVBox { TVBoxRuntime.ensureProxyAliveAsync() }
+        engine.setBackgroundAudioOnly(false)
         if pip?.isPictureInPictureActive == true || pipActive {
             pausedByBackground = false
             continuePiP = false
@@ -169,7 +179,10 @@ extension PlaybackCoordinator {
         backgrounded = false
         audioSessionActive = false
         continuePiP = false
-        if !pipActive { engine.setPiPActive(false) }
+        if !pipActive {
+            engine.setPiPActive(false)
+            engine.setBackgroundAudioOnly(false)
+        }
         if readyIndex != nil { startTimer() }
         if pip?.isPictureInPictureActive == true {
             restoringPiP = true

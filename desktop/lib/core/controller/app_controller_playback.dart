@@ -334,7 +334,6 @@ extension AppControllerPlaybackExt on AppController {
         final stream = activePlayResult!.streams.first;
         _activeStreamUrl = stream.playableUrl;
         _activeStreamHeaders = stream.headers;
-        _activeStreamKey = stream.key;
         _interruptMusicForVideo();
         if (floatingVideoActive && Platform.isMacOS) {
           _openingVideo = false;
@@ -355,12 +354,6 @@ extension AppControllerPlaybackExt on AppController {
           });
           _schedulePrebufferNextEpisodes(gen);
         } else {
-          // 到这里才拿到这一集的 `key`，所以要**在 open 之前**再下发一次 lavf 选项：
-          // 上面那次只负责 stop/reset，那时还不知道本集是否加密。
-          await _configureMpvProperties(
-            useHardware: forceSoftware ? false : settings.hardwareDecode,
-            cencKey: stream.key,
-          );
           _awaitingOpenResult = true;
           _pendingOpenError = null;
           await videoPlayer.open(_buildVideoMedia(stream.playableUrl, stream.headers));
@@ -410,7 +403,7 @@ extension AppControllerPlaybackExt on AppController {
       usingSoftwareFallback = forceSoftware;
       notifyListeners();
       await videoPlayer.stop();
-      await _configureMpvProperties(useHardware: forceSoftware ? false : settings.hardwareDecode, cencKey: _activeStreamKey);
+      await _configureMpvProperties(useHardware: forceSoftware ? false : settings.hardwareDecode);
       _awaitingOpenResult = true;
       await videoPlayer.open(_buildVideoMedia(_activeStreamUrl!, _activeStreamHeaders));
       await videoPlayer.setRate(effectiveVideoRate);
@@ -494,18 +487,9 @@ extension AppControllerPlaybackExt on AppController {
     final s = streams[index];
     _activeStreamUrl = s.playableUrl;
     _activeStreamHeaders = s.headers;
-    _activeStreamKey = s.key;
     notifyListeners();
     try {
       await videoPlayer.stop();
-      // 切清晰度也要重下发 lavf 选项：同一 Player 实例上 `demuxer-lavf-o` 是粘的，
-      // 上一档是加密源、这一档是明文源（或反过来）时不重设就会沿用上一档的
-      // `decryption_key`，表现为「切到 720p 花屏」或「切到明文章源直接打不开」。
-      await _configureMpvProperties(
-        useHardware: usingSoftwareFallback ? false : settings.hardwareDecode,
-        cencKey: s.key,
-      );
-      if (_disposed || gen != _playGen) return;
       _awaitingOpenResult = true;
       await videoPlayer.open(_buildVideoMedia(s.playableUrl, s.headers));
       if (_disposed || gen != _playGen) return;
@@ -551,11 +535,7 @@ extension AppControllerPlaybackExt on AppController {
     activeTab = NavTab.player;
     _activeStreamUrl = Uri.file(path).toString();
     _activeStreamHeaders = const {};
-    _activeStreamKey = '';
     _interruptMusicForVideo();
-    // 本地文件必须显式重设一次：上一条剧集的 `decryption_key` 还在 mpv 里，
-    // 不覆盖的话明文本地文件会被 lavf 当成加密流去解，直接报错。
-    await _configureMpvProperties(useHardware: settings.hardwareDecode);
     await videoPlayer.open(Media(path));
     await videoPlayer.setRate(playbackSpeed);
     _openingVideo = false;
@@ -617,9 +597,6 @@ extension AppControllerPlaybackExt on AppController {
     activeTab = NavTab.player;
     _activeStreamUrl = playUrl;
     _activeStreamHeaders = block.headers;
-    // 正文内嵌视频块没有 CENC 这一说，显式清空，避免把上一条加密剧集的密钥
-    // 粘到这条明片源上（mpv 的 demuxer-lavf-o 在实例内是粘的）。
-    _activeStreamKey = '';
     _interruptMusicForVideo();
     notifyListeners();
     try {
@@ -672,13 +649,9 @@ extension AppControllerPlaybackExt on AppController {
     }
     _activeStreamUrl = playUrl;
     _activeStreamHeaders = const {};
-    // 直播是明文（或走 m3u8 自带密钥），清掉上一集的 CENC 密钥，否则 lavf 会
-    // 拿剧集的 `decryption_key` 去解直播，直接 open 失败。
-    _activeStreamKey = '';
     _interruptMusicForVideo();
     _awaitingOpenResult = true;
     _pendingOpenError = null;
-    await _configureMpvProperties(useHardware: settings.hardwareDecode);
     await videoPlayer.open(Media(playUrl));
     if (_disposed || gen != _playGen) return;
     await videoPlayer.setRate(1.0);

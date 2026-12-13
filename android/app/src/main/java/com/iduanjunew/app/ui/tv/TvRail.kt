@@ -1,27 +1,27 @@
 package com.iduanjunew.app.ui.tv
 
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.ui.graphics.compositeOver
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.foundation.background
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.rememberUpdatedState
@@ -36,6 +36,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.iduanjunew.app.ui.theme.IdjThemeColors
 import com.iduanjunew.app.ui.tv.components.TvIcon
 import com.iduanjunew.app.ui.tv.components.TvIconView
@@ -73,11 +74,9 @@ fun TvRail(currentTab: String, onSelect: (String) -> Unit) {
     SideEffect { registry.zoneMemory[RAIL_ZONE] = railKey(currentTab) }
     RailPendingFocus(registry, currentTab)
     CompositionLocalProvider(LocalTvFocusScope provides pageScope, LocalTvCatchAll provides RAIL_CATCH_ALL) {
-        Column(
-            Modifier.fillMaxHeight().verticalScroll(rememberScrollState()).padding(start = TvDimens.railLeft, top = TvDimens.safeY, bottom = TvDimens.safeY),
-            verticalArrangement = Arrangement.Center,
-        ) {
-            RailBody(currentTab, latestOnSelect)
+        val railFocused by remember(registry) { derivedStateOf { registry.current?.zone == RAIL_ZONE } }
+        Box(Modifier.padding(start = 16.dp)) {
+            RailBody(currentTab, railFocused, latestOnSelect)
         }
     }
 }
@@ -104,28 +103,30 @@ private fun RailPendingFocus(registry: TvFocusRegistry, route: String) {
 }
 
 @Composable
-private fun RailBody(currentTab: String, onSelect: (String) -> Unit) {
-    val c = IdjThemeColors
-    val shape = RoundedCornerShape(50)
+private fun RailBody(currentTab: String, expanded: Boolean, onSelect: (String) -> Unit) {
+    val shape = RoundedCornerShape(26.dp)
+    val railWidth by animateDpAsState(if (expanded) 138.dp else 56.dp, tween(160), label = "railWidth")
     Column(
-        Modifier.width(TvDimens.railWidth).background(Color(0xE60E0E12), shape)
-            .padding(vertical = TvDimens.spaceLg),
+        Modifier
+            .width(railWidth)
+            .background(Color(0xE0111218), shape)
+            .border(1.dp, Color.White.copy(alpha = 0.14f), shape)
+            .padding(horizontal = 6.dp, vertical = 10.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(TvDimens.spaceLg),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Box(Modifier.size(26.dp).background(Brush.horizontalGradient(listOf(c.accent, Color(0xFFA8DF28))), CircleShape), contentAlignment = Alignment.Center) {
-            Text("i", color = c.onAccent, fontSize = TvDimens.textTitle, fontWeight = FontWeight.ExtraBold, fontStyle = FontStyle.Italic)
-        }
-        Column(verticalArrangement = Arrangement.spacedBy(TvDimens.spaceXs)) {
-            RailTabs.forEach { tab -> RailItem(tab, isCurrent = tab.route == currentTab, onSelect = onSelect) }
+        RailTabs.forEach { tab ->
+            RailItem(tab, isCurrent = tab.route == currentTab, expanded = expanded, onSelect = onSelect)
         }
     }
 }
 
 @Composable
-private fun RailItem(tab: RailTab, isCurrent: Boolean, onSelect: (String) -> Unit) {
+private fun RailItem(tab: RailTab, isCurrent: Boolean, expanded: Boolean, onSelect: (String) -> Unit) {
     val key = railKey(tab.route)
+    val c = IdjThemeColors
     val registry = LocalTvRegistry.current
+    val itemShape = RoundedCornerShape(16.dp)
     val focus = tvFocus(
         key = key,
         onClick = {
@@ -136,29 +137,55 @@ private fun RailItem(tab: RailTab, isCurrent: Boolean, onSelect: (String) -> Uni
                 onSelect(tab.route)
             }
         },
-        shape = RoundedCornerShape(TvDimens.cardRadius),
+        shape = itemShape,
         zone = RAIL_ZONE, showFocusRing = false, scaleOnFocus = false,
     )
     LaunchedEffect(focus.focused) {
         if (focus.focused && !isCurrent) onSelect(tab.route)
     }
-    val background by animateColorAsState(railBackground(focus.focused, isCurrent), tween(105), label = "railBackground")
-    // Switch foreground polarity against the actual animated background, not the target focus state.
-    val bright = background.compositeOver(Color(0xFF0E0E12)).luminance() > 0.18f
-    val tint = railTint(bright, isCurrent, transitioning = bright != focus.focused || background != railBackground(focus.focused, isCurrent))
-    Column(
-        focus.modifier.width(TvDimens.railItemWidth).padding(vertical = TvDimens.spaceSm).background(background, RoundedCornerShape(TvDimens.cardRadius)),
-        horizontalAlignment = Alignment.CenterHorizontally,
+    val background by animateColorAsState(railBackground(focus.focused, isCurrent), tween(120), label = "railBackground")
+    val borderColor by animateColorAsState(
+        when {
+            focus.focused -> c.accent
+            isCurrent -> c.accent.copy(alpha = 0.38f)
+            else -> Color.Transparent
+        },
+        tween(120),
+        label = "railBorder",
+    )
+    val tint = when {
+        focus.focused -> c.onAccent
+        isCurrent -> c.accent
+        else -> c.text.copy(alpha = 0.64f)
+    }
+    Row(
+        focus.modifier
+            .fillMaxWidth()
+            .height(44.dp)
+            .background(background, itemShape)
+            .border(1.dp, borderColor, itemShape)
+            .padding(horizontal = if (expanded) 12.dp else 0.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = if (expanded) Arrangement.Start else Arrangement.Center,
     ) {
-        TvIconView(tab.icon, tint = tint, size = 18.dp)
-        Spacer(Modifier.height(2.dp))
-        Text(tab.label, color = tint, fontSize = TvDimens.textSmall, fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal)
+        TvIconView(tab.icon, tint = tint, size = 19.dp)
+        if (expanded) {
+            Spacer(Modifier.width(10.dp))
+            Text(
+                tab.label,
+                color = tint,
+                fontSize = 13.sp,
+                fontWeight = if (isCurrent || focus.focused) FontWeight.Bold else FontWeight.Medium,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
     }
 }
 
 @Composable
 private fun railBackground(isFocused: Boolean, isCurrent: Boolean): Color = when {
-    isFocused -> IdjThemeColors.text
+    isFocused -> IdjThemeColors.accent
     isCurrent -> Color.White.copy(alpha = 0.11f)
     else -> Color.Transparent
 }
@@ -179,11 +206,12 @@ fun railKey(route: String): String = "rail:" + route.removePrefix("tv-")
 fun TvKeyHint() {
     val c = IdjThemeColors
     Column(
-        Modifier.padding(start = TvDimens.railLeft, bottom = TvDimens.spaceMd).width(TvDimens.railWidth),
-        horizontalAlignment = Alignment.CenterHorizontally,
+        Modifier.padding(start = TvDimens.railLeft, bottom = TvDimens.spaceSm),
+        horizontalAlignment = Alignment.Start,
+        verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        listOf("方向键 移动", "OK 确认", "返回 逐级返回").forEach {
-            Text(it, color = c.text.copy(alpha = 0.64f), fontSize = TvDimens.textSmall, maxLines = 1)
+        listOf("方向 移动", "OK 确认", "返回 上级").forEach {
+            Text(it, color = c.text.copy(alpha = 0.56f), fontSize = 10.sp, lineHeight = 13.sp, maxLines = 1, softWrap = false)
         }
     }
 }

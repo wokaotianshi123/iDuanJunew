@@ -32,7 +32,10 @@ use url::Url;
 mod accounts;
 mod compat;
 mod helpers;
-mod media;
+// `pub(crate)`：采集站的播放分支（`maccms_tvbox::maccms_play`）要复用
+// `looks_like_direct_media_url` 判断「直链 vs 播放页」，不想把同一份扩展名
+// 清单抄两遍。
+pub(crate) mod media;
 mod music;
 mod plugins;
 mod telegram;
@@ -61,6 +64,8 @@ impl CoreEngine {
             &store.state.settings.proxy_url,
             true,
         );
+        // 去广告开关是进程级的（代理服务自己拿不到 store），启动时灌一次。
+        crate::proxy::set_ad_block(store.state.settings.ad_block);
         let plugins_dir = store.plugins_dir.clone();
         let logs = Arc::new(RwLock::new(VecDeque::with_capacity(400)));
         let proxy_log_sink: LogSink = {
@@ -79,16 +84,13 @@ impl CoreEngine {
             })
         };
         let proxy = rt.block_on(ProxyServer::start_with_logs(Some(proxy_log_sink.clone())))?;
-        let tg = TgMtprotoManager::new(
-            store.data_dir.clone(),
-            proxy.port,
-            Some(proxy_log_sink),
-        );
+        let tg = TgMtprotoManager::new(store.data_dir.clone(), proxy.port, Some(proxy_log_sink));
         proxy.set_tg_handler(tg.clone());
-        // 兼容源 `localProxy` 的答话人（`/proxy?do=py`）。
-        // 这里只装一个「转给当前 py 宿主」的 handler；具体宿主要等某个 py 源
-        // 第一次被调用时才拉起来，所以注册表是空的也得先把路由立好。
-        proxy.set_local_proxy_handler(std::sync::Arc::new(crate::proxy::PyLocalProxyHandler::new()));
+        // 兼容源 localProxy：py / js 源通过 `getProxyUrl()` 拿到的地址最终打到这里。
+        // 少了这一步，桌面端 py 源（%短剧.py 等）的取流会 503。
+        proxy.set_local_proxy_handler(std::sync::Arc::new(
+            crate::proxy::PyLocalProxyHandler::new(),
+        ));
         tg.maybe_auto_restore(&rt);
         let engine = Self {
             rt,
@@ -216,18 +218,6 @@ impl CoreEngine {
             "proxy.clear_cache" => {
                 self.proxy.clear_prefetch_caches();
                 Ok(json!(true))
-            }
-            "proxy.local_url" => {
-                // 脚本侧 `getProxyUrl()` 的等价物，方便 UI / 外部调试拿地址。
-                let kind = {
-                    let k = str_p("kind");
-                    if k.is_empty() { "py".to_string() } else { k }
-                };
-                let site_key = str_p("siteKey");
-                Ok(json!({
-                    "url": self.proxy.local_proxy_url(&kind, &site_key),
-                    "port": self.proxy.port,
-                }))
             }
             "proxy.last_error" => {
                 let target = str_p("url");
@@ -438,10 +428,7 @@ impl CoreEngine {
             "app.install_windows_release" => {
                 let asset_url = str_p("assetUrl");
                 let asset_name = str_p("assetName");
-                let sha256 = p
-                    .get("sha256")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
+                let sha256 = p.get("sha256").and_then(|v| v.as_str()).map(|s| s.to_string());
                 let mirror = self.store.read().state.settings.update_mirror_prefix.clone();
                 let path = download_and_launch_windows_installer(
                     &asset_url,
@@ -481,6 +468,8 @@ impl CoreEngine {
                 let webdav_cleared = s.state.settings.webdav.is_some() && next.webdav.is_none();
                 s.state.settings = next.clone();
                 s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                // 代理侧是独立服务，只能靠这个进程级开关感知「去广告」的变化。
+                crate::proxy::set_ad_block(next.ad_block);
                 if webdav_cleared {
                     delete_base(&s.data_dir).map_err(|e| ("E_IO".into(), e))?;
                 }
@@ -1192,6 +1181,17 @@ impl CoreEngine {
                 let pid = str_p("pluginId");
                 self.music_playlists(if pid.is_empty() { None } else { Some(pid.as_str()) })
                     .await
+            }
+            "music.search_playlists" => {
+                let query = str_p("query");
+                let pid = str_p("pluginId");
+                let limit = p.get("limit").and_then(|v| v.as_u64()).unwrap_or(18) as usize;
+                self.music_search_playlists(
+                    &query,
+                    if pid.is_empty() { None } else { Some(pid.as_str()) },
+                    limit,
+                )
+                .await
             }
             "music.playlist_detail" => {
                 let pid = str_p("pluginId");

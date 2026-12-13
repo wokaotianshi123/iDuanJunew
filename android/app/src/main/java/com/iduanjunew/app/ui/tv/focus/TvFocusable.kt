@@ -64,6 +64,7 @@ fun tvFocus(
     retainFocusWhenDisabled: Boolean = false,
     showFocusRing: Boolean = true,
     scaleOnFocus: Boolean = true,
+    focusScale: Float = TvDimens.FOCUS_SCALE,
 ): TvFocusState {
     val registry = LocalTvRegistry.current
     val scope = LocalTvFocusScope.current
@@ -99,7 +100,7 @@ fun tvFocus(
     }
     val isFocused by focusState
     val legacy = android.os.Build.VERSION.SDK_INT <= android.os.Build.VERSION_CODES.M
-    val scale = if (legacy || !scaleOnFocus) 1f else animateFloatAsState(if (isFocused) TvDimens.FOCUS_SCALE else 1f, tween(105), label = "tvFocusScale").value
+    val scale = if (legacy || !scaleOnFocus) 1f else animateFloatAsState(if (isFocused) focusScale else 1f, tween(105), label = "tvFocusScale").value
     val ringAlpha = if (!showFocusRing) 0f else if (legacy) {
         if (isFocused) 1f else 0f
     } else animateFloatAsState(if (isFocused) 1f else 0f, tween(105), label = "tvFocusRing").value

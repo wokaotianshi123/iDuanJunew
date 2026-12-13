@@ -887,7 +887,7 @@ actor MusicProviderHub {
             source: .netease,
             name: chartName,
             updateFrequency: freq,
-            updatedLabel: "今日更新 · \(freq)",
+            updatedLabel: freq == "每天更新" ? "每日实时更新" : "今日更新 · \(freq)",
             coverURLs: covers,
             previewTracks: Array(tracks.prefix(3)),
             tracks: tracks
@@ -1050,7 +1050,7 @@ actor MusicProviderHub {
             source: .kugou,
             name: name,
             updateFrequency: freq,
-            updatedLabel: "今日更新 · \(freq)",
+            updatedLabel: freq == "每天更新" ? "每日实时更新" : "今日更新 · \(freq)",
             coverURLs: tracks.prefix(3).map(\.coverURL).filter { !$0.isEmpty },
             previewTracks: Array(tracks.prefix(3)),
             tracks: tracks

@@ -264,9 +264,7 @@ impl TgMtprotoManager {
         let runner_task = tokio::spawn(async move {
             runner.run().await;
         });
-        let updates_task = tokio::spawn(async move {
-            while updates_rx.recv().await.is_some() {}
-        });
+        let updates_task = tokio::spawn(async move { while updates_rx.recv().await.is_some() {} });
 
         *self.runtime.write() = Some(RuntimeHandles {
             client: client.clone(),
@@ -459,11 +457,7 @@ impl TgMtprotoManager {
         }
     }
 
-    async fn finish_authorized_login(
-        &self,
-        client: &Client,
-        user: &User,
-    ) -> Result<TdAuthStatus, String> {
+    async fn finish_authorized_login(&self, client: &Client, user: &User) -> Result<TdAuthStatus, String> {
         if let Some(sess) = self.active_session() {
             let _ = sess.flush();
         }
@@ -832,16 +826,9 @@ impl TgMtprotoManager {
             .and_then(|m| m.grouped_id());
         let relevant: Vec<_> = present
             .into_iter()
-            .filter(|m| {
-                m.id() == msg_id || (target_gid.is_some() && m.grouped_id() == target_gid)
-            })
+            .filter(|m| m.id() == msg_id || (target_gid.is_some() && m.grouped_id() == target_gid))
             .collect();
-        let posts = map_messages_to_posts(
-            &relevant,
-            clean,
-            peer_ref.id.bot_api_dialog_id(),
-            &self.registry,
-        );
+        let posts = map_messages_to_posts(&relevant, clean, peer_ref.id.bot_api_dialog_id(), &self.registry);
         posts
             .into_iter()
             .next()
@@ -880,17 +867,14 @@ impl TgMtprotoManager {
             } else {
                 format!("/start {}", trimmed_payload)
             };
-            client
-                .send_message(bot_ref, cmd.as_str())
-                .await
-                .map_err(|err| {
-                    format!(
-                        "向机器人 @{} 发送指令失败：{} ({})",
-                        clean,
-                        format_invocation_err(&err),
-                        format_invocation_err(&e)
-                    )
-                })?;
+            client.send_message(bot_ref, cmd.as_str()).await.map_err(|err| {
+                format!(
+                    "向机器人 @{} 发送指令失败：{} ({})",
+                    clean,
+                    format_invocation_err(&err),
+                    format_invocation_err(&e)
+                )
+            })?;
         }
 
         // Poll incoming replies for ~3.5s (stopping early once replies stabilize after >= 1.4s)
@@ -916,12 +900,8 @@ impl TgMtprotoManager {
             collected = cur;
         }
 
-        let mut posts = map_messages_to_posts(
-            &collected,
-            clean,
-            bot_ref.id.bot_api_dialog_id(),
-            &self.registry,
-        );
+        let mut posts =
+            map_messages_to_posts(&collected, clean, bot_ref.id.bot_api_dialog_id(), &self.registry);
         posts.sort_by_key(|p| p.msg_id);
         Ok(posts)
     }
@@ -1186,10 +1166,7 @@ fn format_invocation_err(err: &InvocationError) -> String {
             "PHONE_NUMBER_INVALID" => "手机号格式无效（请带上国际区号，如 +86）".to_string(),
             "PHONE_NUMBER_BANNED" => "该手机号已被 Telegram 封禁".to_string(),
             "API_ID_INVALID" => "api_id 或 api_hash 无效，请核对 my.telegram.org 凭证".to_string(),
-            "FLOOD_WAIT" => format!(
-                "请求过于频繁，请等待 {} 秒后再试",
-                rpc.value.unwrap_or(30)
-            ),
+            "FLOOD_WAIT" => format!("请求过于频繁，请等待 {} 秒后再试", rpc.value.unwrap_or(30)),
             _ => {
                 if let Some(v) = rpc.value {
                     format!("{}_{} (code {})", rpc.name, v, rpc.code)

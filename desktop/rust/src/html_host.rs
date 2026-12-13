@@ -197,73 +197,6 @@ impl HtmlSession {
     }
 }
 
-/// 小果模块方言 `host.parseHtml(text)` 的返回值：整棵 DOM 树。
-///
-/// 形状必须和 guoappxp 侧车一致（`native/core/module_host.go` 的 `jsHTMLNode`）：
-///
-/// ```json
-/// { "tag": "a", "attrs": { "href": "/v/x.html" }, "children": [ { "text": "标题" } ] }
-/// ```
-///
-/// * 元素节点才有 `tag` / `attrs`（没有属性时**不出现** `attrs` 键）；
-/// * 文本节点只有 `text`，且只带**自身**文本 —— 模块的 `nodeText()` 是
-///   `node.text` 再递归拼 `children`，如果这里给整棵子树的文本会翻倍；
-/// * 注释 / doctype / 处理指令直接丢弃；
-/// * 根是文档节点（没有 `tag`），模块的 `findAll` 只看 `node.tag`，所以
-///   根节点自己永远不会被当成元素。
-///
-/// **不能**用 `html.parse` 那套句柄（返回 int id）冒充：a123 这类模块直接读
-/// `node.tag` / `node.attrs[name]` / `node.children`，拿到 idj1 的
-/// `{select, attr, text}` 包装器时这些字段全是 undefined，于是
-/// 「请求 200、列表 0 条」——看起来像站点改版，其实是宿主给错了形状。
-pub fn tree(html: &str) -> serde_json::Value {
-    use serde_json::{Map, Value};
-
-    fn convert(node: ego_tree::NodeRef<'_, scraper::Node>) -> Option<Value> {
-        match node.value() {
-            scraper::Node::Text(text) => {
-                let mut map = Map::new();
-                map.insert("text".into(), Value::String(text.text.to_string()));
-                Some(Value::Object(map))
-            }
-            scraper::Node::Element(element) => {
-                let mut map = Map::new();
-                map.insert("tag".into(), Value::String(element.name().to_string()));
-                if element.attrs().next().is_some() {
-                    let mut attrs = Map::new();
-                    for (key, value) in element.attrs() {
-                        attrs.insert(key.to_string(), Value::String(value.to_string()));
-                    }
-                    map.insert("attrs".into(), Value::Object(attrs));
-                }
-                let children = node
-                    .children()
-                    .filter_map(convert)
-                    .collect::<Vec<Value>>();
-                if !children.is_empty() {
-                    map.insert("children".into(), Value::Array(children));
-                }
-                Some(Value::Object(map))
-            }
-            // 注释、doctype、处理指令：参考实现同样丢弃。
-            _ => None,
-        }
-    }
-
-    let document = Html::parse_document(html);
-    let mut root = Map::new();
-    let children = document
-        .tree
-        .root()
-        .children()
-        .filter_map(convert)
-        .collect::<Vec<Value>>();
-    if !children.is_empty() {
-        root.insert("children".into(), Value::Array(children));
-    }
-    Value::Object(root)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,43 +230,5 @@ mod tests {
         let gdt2 = sess.select(rows[0], ".gdt2", true).unwrap();
         assert_eq!(gdt2.len(), 1);
         assert_eq!(sess.text(gdt2[0]), "25 pages");
-    }
-
-    /// `host.parseHtml` 的整树形状必须和 guoappxp 侧车一致：
-    /// 模块直接读 `node.tag` / `node.attrs[name]` / `node.children` / `node.text`。
-    #[test]
-    fn tree_matches_guoapp_module_shape() {
-        fn find<'a>(node: &'a serde_json::Value, tag: &str) -> Option<&'a serde_json::Value> {
-            if node.get("tag").and_then(|t| t.as_str()) == Some(tag) {
-                return Some(node);
-            }
-            node.get("children")?
-                .as_array()?
-                .iter()
-                .find_map(|child| find(child, tag))
-        }
-
-        let tree = tree(
-            r#"<html><body><a class="w4-item" href="/v/x.html"><span class="t">标题</span></a><p>纯文本</p></body></html>"#,
-        );
-        // 根是文档节点：没有 tag，只有 children。
-        assert!(tree.get("tag").is_none(), "根节点不该有 tag：{}", tree);
-
-        let link = find(&tree, "a").expect("要能找到 a 元素");
-        assert_eq!(link["attrs"]["class"], "w4-item");
-        assert_eq!(link["attrs"]["href"], "/v/x.html");
-
-        let span = find(&tree, "span").expect("要能找到 span");
-        assert_eq!(span["attrs"]["class"], "t");
-        // 没有属性的元素**不能**带 attrs 键：模块写的是 `if (!node || !node.attrs) return ""`。
-        let paragraph = find(&tree, "p").expect("要能找到 p");
-        assert!(paragraph.get("attrs").is_none(), "无属性元素不该有 attrs：{}", paragraph);
-
-        // 文本节点只有 text，且是**自身**文本 —— 模块的 nodeText() 会再递归拼 children，
-        // 这里给整棵子树文本会翻倍。
-        let text = &paragraph["children"][0];
-        assert_eq!(text["text"], "纯文本");
-        assert!(text.get("tag").is_none(), "文本节点不该有 tag");
-        assert!(text.get("children").is_none(), "文本节点不该有 children");
     }
 }

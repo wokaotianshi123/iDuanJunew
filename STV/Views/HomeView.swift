@@ -108,6 +108,7 @@ struct HomeView: View {
                             ForEach(sources, id: \.key) { s in
                                 pageCell(s)
                                     .frame(width: geo.size.width, height: geo.size.height)
+                                    .clipped()
                                     .id(s.key)
                             }
                         }
@@ -116,6 +117,7 @@ struct HomeView: View {
                     .scrollTargetBehavior(.paging)
                     .scrollPosition(id: $scrollSourceKey)
                     .scrollIndicators(.hidden)
+                    .clipped()
                     .task(id: Int(geo.size.width)) {
                         guard geo.size.width > 0 else { return }
                         if source != sources.first {

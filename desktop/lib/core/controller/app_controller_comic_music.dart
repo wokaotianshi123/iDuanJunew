@@ -297,6 +297,7 @@ extension AppControllerComicMusicExt on AppController {
     musicSearchQuery = q;
     searchingMusic = true;
     notifyListeners();
+    unawaited(searchMusicPlaylists(q, pluginId: pluginId, limit: 12));
     try {
       final res = await core!.invoke('music.search', {
         'query': q,
@@ -310,6 +311,48 @@ extension AppControllerComicMusicExt on AppController {
     } finally {
       searchingMusic = false;
       notifyListeners();
+    }
+  }
+
+  Future<void> searchMusicPlaylists(
+    String query, {
+    String pluginId = '',
+    int limit = 18,
+  }) async {
+    final q = query.trim();
+    final gen = ++_musicPlaylistSearchGen;
+    if (q.isEmpty) {
+      musicPlaylistSearchQuery = '';
+      musicSearchPlaylists = [];
+      musicPlaylistSearchOnlineSources = 0;
+      searchingMusicPlaylists = false;
+      notifyListeners();
+      return;
+    }
+    if (core == null) return;
+    musicPlaylistSearchQuery = q;
+    searchingMusicPlaylists = true;
+    notifyListeners();
+    try {
+      final res = await core!.invoke('music.search_playlists', {
+        'query': q,
+        if (pluginId.isNotEmpty) 'pluginId': pluginId,
+        'limit': limit,
+      }) as Map<String, dynamic>;
+      if (gen != _musicPlaylistSearchGen) return;
+      musicSearchPlaylists = ((res['playlists'] as List?) ?? const [])
+          .map((e) => MusicPlaylist.fromJson(Map<String, dynamic>.from(e as Map)))
+          .toList();
+      musicPlaylistSearchOnlineSources =
+          (res['onlineSources'] as num?)?.toInt() ?? 0;
+    } catch (_) {
+      if (gen != _musicPlaylistSearchGen) return;
+      musicSearchPlaylists = [];
+    } finally {
+      if (gen == _musicPlaylistSearchGen) {
+        searchingMusicPlaylists = false;
+        notifyListeners();
+      }
     }
   }
 
@@ -580,20 +623,79 @@ extension AppControllerComicMusicExt on AppController {
     showToast('已将「${track.title}」设为下一首播放');
   }
 
-  void setMusicVolume(double v) {
-    final clamped = v.clamp(0.0, 1.0);
+  Future<void> setMusicVolume(double v, {bool persist = false}) async {
+    final clamped = v.clamp(0.0, 1.0).toDouble();
     musicVolume = clamped;
-    if (clamped > 0 && musicMuted) {
-      musicMuted = false;
+    musicMuted = clamped <= 0.001;
+    unawaited(musicPlayer.setVolume(effectiveMusicVolume * 100.0).catchError((_) {}));
+    if (persist && (settings.musicVolume - clamped).abs() > 0.005) {
+      await updateSettings(settings.copyWith(musicVolume: clamped));
+    } else {
+      notifyListeners();
     }
-    musicPlayer.setVolume(musicMuted ? 0.0 : clamped * 100.0);
-    notifyListeners();
   }
 
   void toggleMusicMute() {
-    musicMuted = !musicMuted;
-    musicPlayer.setVolume(musicMuted ? 0.0 : musicVolume * 100.0);
+    if (musicMuted || musicVolume <= 0.001) {
+      musicMuted = false;
+      if (musicVolume <= 0.01) {
+        musicVolume = 0.5;
+      }
+    } else {
+      musicMuted = true;
+    }
+    unawaited(musicPlayer.setVolume(effectiveMusicVolume * 100.0).catchError((_) {}));
     notifyListeners();
+  }
+
+  void openMusicAlbum(MusicTrack track) {
+    final album = track.album.trim();
+    if (album.isEmpty) return;
+    pendingAlbumTrack = track;
+    musicAlbumTrigger++;
+    musicNowPlayingOpen = false;
+    activeTab = NavTab.music;
+    musicSubTab = 0;
+    notifyListeners();
+  }
+
+  Future<List<MusicTrack>> fetchAlbumTracks(MusicTrack track) async {
+    final album = track.album.trim();
+    if (core == null || album.isEmpty) return [track];
+    final normAlbum = album.toLowerCase();
+    final query = track.artist.trim().isNotEmpty ? '$album ${track.artist.trim()}' : album;
+    try {
+      final res = await core!.invoke('music.search', {'query': query}) as Map<String, dynamic>;
+      var all = ((res['tracks'] as List?) ?? const [])
+          .map((e) => MusicTrack.fromJson(Map<String, dynamic>.from(e as Map)))
+          .toList();
+      if (all.isEmpty && query != album) {
+        final fallback = await core!.invoke('music.search', {'query': album}) as Map<String, dynamic>;
+        all = ((fallback['tracks'] as List?) ?? const [])
+            .map((e) => MusicTrack.fromJson(Map<String, dynamic>.from(e as Map)))
+            .toList();
+      }
+      final exact = all.where((t) => t.album.trim().toLowerCase() == normAlbum).toList();
+      final partial = exact.isNotEmpty
+          ? exact
+          : all.where((t) => t.album.trim().toLowerCase().contains(normAlbum) || normAlbum.contains(t.album.trim().toLowerCase())).toList();
+      final picked = partial.isNotEmpty ? partial : all;
+      final seen = <String>{};
+      final out = <MusicTrack>[];
+      void addUnique(MusicTrack item) {
+        final k = '${item.title.trim().toLowerCase()}|${item.artist.trim().toLowerCase()}';
+        if (seen.add(k)) out.add(item);
+      }
+      for (final t in picked) {
+        addUnique(t);
+      }
+      if (!out.any((t) => t.uid == track.uid)) {
+        addUnique(track);
+      }
+      return out.isNotEmpty ? out : [track];
+    } catch (_) {
+      return [track];
+    }
   }
 
   void jumpToMusicSearch(String keyword) {

@@ -86,7 +86,7 @@ fun DiscoverChipLine(label: String, zone: String, selectedKey: String?, options:
 @Composable
 fun DiscoverPodiumCard(series: HGSeries, rank: Int, onOpen: (String) -> Unit, modifier: Modifier = Modifier) {
     val c = IdjThemeColors
-    val focus = tvFocus(key = discoverRankKey(series.seriesId), onClick = { onOpen(series.seriesId) }, shape = RoundedCornerShape(TvDimens.cardRadius), zone = "discover:podium")
+    val focus = tvFocus(key = discoverRankKey(series.seriesId), onClick = { onOpen(series.seriesId) }, shape = RoundedCornerShape(TvDimens.cardRadius), zone = "discover:podium", focusScale = 1.03f)
     val bg = if (focus.focused) c.text else Color.White.copy(alpha = 0.055f)
     val tint = if (focus.focused) c.bg else c.text
     val sub = if (focus.focused) c.elevated else c.secondary
@@ -109,7 +109,7 @@ fun DiscoverPodiumCard(series: HGSeries, rank: Int, onOpen: (String) -> Unit, mo
 @Composable
 fun DiscoverRankRow(series: HGSeries, rank: Int, onOpen: (String) -> Unit, modifier: Modifier = Modifier) {
     val c = IdjThemeColors
-    val focus = tvFocus(key = discoverRankKey(series.seriesId), onClick = { onOpen(series.seriesId) }, shape = RoundedCornerShape(TvDimens.cardRadius))
+    val focus = tvFocus(key = discoverRankKey(series.seriesId), onClick = { onOpen(series.seriesId) }, shape = RoundedCornerShape(TvDimens.cardRadius), scaleOnFocus = false)
     val bg = if (focus.focused) c.text else Color.Transparent
     val tint = if (focus.focused) c.bg else c.text
     val sub = if (focus.focused) c.elevated else c.secondary

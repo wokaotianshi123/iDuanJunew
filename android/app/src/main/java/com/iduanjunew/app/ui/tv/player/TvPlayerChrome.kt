@@ -48,13 +48,14 @@ private val PillBg = Color.Black.copy(alpha = 0.32f)
 private val TrackColor = Color.White.copy(alpha = 0.22f)
 private val PillBorder = Color.White.copy(alpha = 0.14f)
 
-/** 控件行的回调：选集 / 倍速 / 画质与线路 / 收藏，由播放页接到面板上。 */
+/** 控件行的回调：选集 / 倍速 / 画质与线路 / 弹幕 / 收藏，由播放页接到面板上。 */
 class TvPlayerHandlers(
     val onEpisodes: () -> Unit,
     val onSpeed: () -> Unit,
     val onQuality: () -> Unit,
     val onFavorite: () -> Unit,
     val onDanmaku: () -> Unit = {},
+    val onDanmakuSettings: () -> Unit = {},
 )
 
 /** 播放器控件层（原型 PlayerChrome）：顶栏徽标、中央状态与提示、底栏控件与进度条。 */
@@ -139,6 +140,7 @@ private fun TvTransportRow(session: PlayerSession, handlers: TvPlayerHandlers, d
         TvPillButton("player:quality", TvIcon.Quality, session.quality?.uppercase() ?: "画质", handlers.onQuality)
         if (session.danmakuCapable && !session.channelList) {
             TvPillButton("player:danmaku", null, if (danmakuEnabled) "弹幕开" else "弹幕关", handlers.onDanmaku)
+            TvPillButton("player:danmaku-settings", null, "弹幕设置", handlers.onDanmakuSettings)
         }
         val isFavorite = com.iduanjunew.app.IdjApp.instance.library.isFavorite(session.seriesId)
         TvPillButton("player:favorite", if (isFavorite) TvIcon.Heart else TvIcon.HeartOutline, if (isFavorite) "已收藏" else "收藏", handlers.onFavorite)

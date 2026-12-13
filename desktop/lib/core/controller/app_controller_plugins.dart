@@ -134,8 +134,8 @@ extension AppControllerPluginsExt on AppController {
           notifyListeners();
           await core!.invoke('tvbox.import_m3u', {'url': url, 'name': '订阅直播源'});
           showToast('已导入 M3U 直播列表');
-        } else if (url.toLowerCase().contains('plugins.json')) {
-          // 音乐插件订阅是固定清单，仍走既有音乐导入。
+        } else if (url.toLowerCase().endsWith('.js') ||
+            url.contains('plugins.json')) {
           importingStatusText = '正在下载并校验音乐音源脚本…';
           notifyListeners();
           await core!.invoke('music.import_url', {'url': url});
@@ -309,7 +309,7 @@ extension AppControllerPluginsExt on AppController {
     final isBackup =
         lower.endsWith('.idjbackup') || await _looksLikeBackupFile(filePath);
     final fileName = filePath.split(Platform.pathSeparator).last;
-    await _runImportTask('正在识别 $fileName…', () async {
+    await _runImportTask('正在导入本地文件 $fileName…', () async {
       try {
         // 单入口的第一步永远是**本地识别**：兼容层认识的一律交给兼容层落库，
         // 认不出的再回落到既有安装分支（音乐脚本、TVBox、M3U、备份…）。

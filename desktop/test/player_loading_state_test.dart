@@ -77,6 +77,19 @@ void main() {
       expect(AppSettings.fromJson({'videoVolume': 1.8}).videoVolume, 1.0);
       expect(AppSettings.fromJson(const {}).videoVolume, 1.0);
     });
+
+    test('AppSettings.musicVolume defaults to 1.0 and round-trips with clamping', () {
+      const defaults = AppSettings();
+      expect(defaults.musicVolume, 1.0);
+
+      final parsed = AppSettings.fromJson({'musicVolume': 0.42});
+      expect(parsed.musicVolume, closeTo(0.42, 1e-6));
+      expect(parsed.toJson()['musicVolume'], closeTo(0.42, 1e-6));
+
+      expect(AppSettings.fromJson({'musicVolume': -0.2}).musicVolume, 0.0);
+      expect(AppSettings.fromJson({'musicVolume': 1.5}).musicVolume, 1.0);
+      expect(AppSettings.fromJson(const {}).musicVolume, 1.0);
+    });
   });
 
   group('Local stream open error detection, cache expiry & diagnostics', () {

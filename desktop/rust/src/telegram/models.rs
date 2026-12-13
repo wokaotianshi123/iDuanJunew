@@ -134,7 +134,10 @@ impl TgChannel {
         // Reject bot links carrying `?start=` or `?startapp=` when normalizing a channel input
         if let Some(q_idx) = s.find('?') {
             let query = s[q_idx + 1..].to_ascii_lowercase();
-            if query.split('&').any(|kv| kv.starts_with("start=") || kv.starts_with("startapp=")) {
+            if query
+                .split('&')
+                .any(|kv| kv.starts_with("start=") || kv.starts_with("startapp="))
+            {
                 return None;
             }
         }
@@ -422,10 +425,7 @@ pub enum TgDeepLink {
         msg_id: Option<i32>,
     },
     #[serde(rename_all = "camelCase")]
-    Invite {
-        hash: String,
-        url: String,
-    },
+    Invite { hash: String, url: String },
 }
 
 fn is_telegram_web_host(host: &str) -> bool {
@@ -478,9 +478,7 @@ impl TgDeepLink {
             || trimmed.starts_with("HTTPS://")
         {
             trimmed.to_string()
-        } else if trimmed
-            .to_ascii_lowercase()
-            .starts_with("t.me/")
+        } else if trimmed.to_ascii_lowercase().starts_with("t.me/")
             || trimmed.to_ascii_lowercase().starts_with("www.t.me/")
             || trimmed.to_ascii_lowercase().starts_with("telegram.me/")
             || trimmed.to_ascii_lowercase().starts_with("telegram.dog/")
@@ -529,11 +527,7 @@ impl TgDeepLink {
                 }
                 "resolve" => {
                     let domain = qmap.get("domain")?.trim();
-                    if let Some(payload) = qmap
-                        .get("start")
-                        .filter(|v| !v.is_empty())
-                        .cloned()
-                    {
+                    if let Some(payload) = qmap.get("start").filter(|v| !v.is_empty()).cloned() {
                         if is_valid_bot_or_user(domain) {
                             return Some(TgDeepLink::Bot {
                                 bot: domain.to_string(),
@@ -543,11 +537,7 @@ impl TgDeepLink {
                         }
                         return None;
                     }
-                    if let Some(payload) = qmap
-                        .get("startapp")
-                        .filter(|v| !v.is_empty())
-                        .cloned()
-                    {
+                    if let Some(payload) = qmap.get("startapp").filter(|v| !v.is_empty()).cloned() {
                         if is_valid_bot_or_user(domain) {
                             return Some(TgDeepLink::Bot {
                                 bot: domain.to_string(),
@@ -587,11 +577,7 @@ impl TgDeepLink {
             qmap.insert(k.to_ascii_lowercase(), v.into_owned());
         }
 
-        let segs: Vec<&str> = parsed
-            .path()
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .collect();
+        let segs: Vec<&str> = parsed.path().split('/').filter(|s| !s.is_empty()).collect();
         if segs.is_empty() {
             return None;
         }

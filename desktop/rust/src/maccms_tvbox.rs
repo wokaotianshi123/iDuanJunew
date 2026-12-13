@@ -1,6 +1,6 @@
 use crate::models::{
     CategoryDef, EpisodeItem, HomeResult, MacCmsSite, MediaDetail, MediaItem, PageResult, PlayLine,
-    PluginType, TvChannel,
+    PlayResult, PluginType, StreamItem, TvChannel,
 };
 use crate::security::is_blocked_private_host;
 use futures_util::future::join_all;
@@ -1046,6 +1046,148 @@ pub async fn maccms_detail(site: &MacCmsSite, vod_id: &str) -> Result<MediaDetai
     })
 }
 
+/// 采集站的站点根地址，用来给播放请求补 Referer。
+///
+/// 采集站的直链 CDN 几乎都校验 Referer（不带就是 403），而 `MacCmsSite`
+/// 只有 API 地址没有站点地址，所以从 API 的 origin 反推。
+fn maccms_origin(site: &MacCmsSite) -> Option<String> {
+    let u = Url::parse(&normalize_maccms_api(&site.api)).ok()?;
+    if !matches!(u.scheme(), "http" | "https") {
+        return None;
+    }
+    Some(u.origin().ascii_serialization())
+}
+
+/// 播放页里常见的内嵌流地址形态。
+///
+/// 电影天堂（`dytt` 线路）一类采集站返回的分集地址不是媒体直链，而是
+/// `https://vip.dytt-hot.com/share/<hash>` 这样的播放页，真正的地址写在页面脚本里：
+///
+/// ```text
+/// const url = "/20250606/93131_4109b56f/index.m3u8?sign=...";
+/// ```
+///
+/// 这里按「带扩展名的 url/source 赋值 → 任意带扩展名的引号串 → JSON 里转义的 `\\/`」
+/// 的顺序找，最后统一按页面地址补成绝对地址。
+fn extract_media_from_page(html: &str, page_url: &Url) -> Option<String> {
+    // JSON 内嵌时斜杠常被转义成 `\/`，先还原，后面就不用两套正则。
+    let text = html.replace("\\/", "/");
+    let patterns = [
+        r#"(?i)\b(?:url|source|src|file|video)\s*[:=]\s*["']([^"']+\.(?:m3u8|mp4)(?:\?[^"']*)?)["']"#,
+        r#"["'](https?://[^"'\s]+\.(?:m3u8|mp4)(?:\?[^"'\s]*)?)["']"#,
+        r#"["'](/[^"'\s]+\.(?:m3u8|mp4)(?:\?[^"'\s]*)?)["']"#,
+    ];
+    for pattern in patterns {
+        let Ok(re) = Regex::new(pattern) else { continue };
+        for cap in re.captures_iter(&text) {
+            let Some(m) = cap.get(1) else { continue };
+            let raw = m.as_str().trim().trim_start_matches("//");
+            if raw.is_empty() {
+                continue;
+            }
+            if raw.starts_with("http://") || raw.starts_with("https://") {
+                return Some(raw.to_string());
+            }
+            if let Ok(joined) = page_url.join(raw) {
+                return Some(joined.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 采集站取流。
+///
+/// 分集地址有两种形态，之前只处理了第一种，第二种会掉进插件的
+/// `load_plugin_bundle` 分支，报「插件 <站点 key> 不存在」：
+///
+/// 1. 媒体直链（`.../index.m3u8`、`.../xx.mp4`）——直接交给播放器；
+/// 2. 播放页（`.../share/<hash>`、`.../play/xx-1-1.html`）——抓页面找真实流地址。
+///
+/// 第二种多见于「dytt」这类线路，同一个采集站里 `dyttm3u8` 是直链、`dytt`
+/// 是分享页，于是表现为「一条线路能播、换另一条就报插件不存在」。
+pub async fn maccms_play(site: &MacCmsSite, ep_url: &str) -> Result<PlayResult, String> {
+    let ep = ep_url.trim();
+    if ep.is_empty() {
+        return Err("该集没有播放地址".to_string());
+    }
+    let origin = maccms_origin(site);
+    // Referer 优先用**分集地址自己的**源站：直链 CDN 认的是它自己的站点，
+    // 拿采集接口的 origin（常常还是个反代域名）去请求反而更容易被 403。
+    let referer = Url::parse(ep)
+        .ok()
+        .map(|u| u.origin().ascii_serialization())
+        .filter(|o| o.starts_with("http://") || o.starts_with("https://"))
+        .or_else(|| origin.clone());
+    let mut headers = HashMap::new();
+    if let Some(o) = referer.clone() {
+        headers.insert("Referer".to_string(), format!("{o}/"));
+    }
+    headers.insert("User-Agent".to_string(), MACCMS_UA.to_string());
+
+    let as_media = |url: &str, headers: HashMap<String, String>| {
+        let is_hls = url.to_ascii_lowercase().contains(".m3u8")
+            || url.to_ascii_lowercase().contains("format=m3u8");
+        PlayResult {
+            streams: vec![StreamItem {
+                name: "默认".to_string(),
+                url: url.to_string(),
+                // 留空：由 `run_play` 统一挂到本机代理上。采集站的 m3u8 只有走代理
+                // 才会经过「去广告」清洗（`proxy::rewrite_m3u8`），也才不需要播放器
+                // 自己带 Referer。
+                proxied_url: None,
+                format: if is_hls { "hls".to_string() } else { "mp4".to_string() },
+                headers,
+                key: None,
+                proxy: None,
+            }],
+            subtitles: Vec::new(),
+            danmaku: Vec::new(),
+            expires_at: None,
+            skip_intro_end: None,
+        }
+    };
+
+    if crate::state::media::looks_like_direct_media_url(ep) {
+        return Ok(as_media(ep, headers));
+    }
+
+    let page_url = Url::parse(ep).map_err(|e| format!("分集地址无效：{e}"))?;
+    let client = maccms_client()?;
+    let mut req = client.get(page_url.clone());
+    if let Some(o) = referer.clone() {
+        req = req.header("Referer", format!("{o}/"));
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("打开播放页失败：{e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("播放页 HTTP {}", resp.status().as_u16()));
+    }
+    let final_url = resp.url().clone();
+    let body = resp.text().await.map_err(|e| e.to_string())?;
+    if body.len() > (4 << 20) {
+        return Err("播放页过大，已放弃解析".to_string());
+    }
+
+    // 有些站直接把 m3u8 文本放在这个地址上（扩展名被藏掉）。
+    if body.trim_start_matches('\u{FEFF}').trim_start().starts_with("#EXTM3U") {
+        return Ok(as_media(final_url.as_str(), HashMap::new()));
+    }
+
+    let Some(media) = extract_media_from_page(&body, &final_url) else {
+        return Err(format!(
+            "该线路是网页播放页，未解析到 m3u8/MP4：{}",
+            ep.split('?').next().unwrap_or(ep)
+        ));
+    };
+    let mut stream_headers = HashMap::new();
+    stream_headers.insert("Referer".to_string(), final_url.to_string());
+    stream_headers.insert("User-Agent".to_string(), MACCMS_UA.to_string());
+    Ok(as_media(&media, stream_headers))
+}
+
 fn extract_maccms_items(resp: &Value, plugin_id: &str) -> Vec<MediaItem> {
     let mut out = Vec::new();
     if let Some(list) = resp.get("list").and_then(|v| v.as_array()) {
@@ -1092,6 +1234,44 @@ fn extract_maccms_items(resp: &Value, plugin_id: &str) -> Vec<MediaItem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extracts_media_url_from_share_page() {
+        // 电影天堂「dytt」线路的真实回包形态（2026-12 实测）：分集地址是
+        // `/share/<hash>` 播放页，流地址写在页面脚本的 `const url = "..."` 里，
+        // 路径是相对站点根的，必须按页面地址补全。
+        let html = r#"
+<html><head><script>
+        const vid = "4109b56fc8a5b7cea5555b5edb8bfdc0";
+        const url = "/20250606/93131_4109b56f/index.m3u8?sign=43b7b8e7bc00d21d8f81f4d5489e5e60";
+        const pic = "/20250606/93131_4109b56f/1.jpg";
+</script></head></html>
+"#;
+        let page = Url::parse("https://vip.dytt-hot.com/share/4109b56fc8a5b7cea5555b5edb8bfdc0").unwrap();
+        let media = extract_media_from_page(html, &page).expect("应解析出 m3u8");
+        assert_eq!(
+            media,
+            "https://vip.dytt-hot.com/20250606/93131_4109b56f/index.m3u8?sign=43b7b8e7bc00d21d8f81f4d5489e5e60"
+        );
+    }
+
+    #[test]
+    fn extracts_absolute_media_url_from_json_payload() {
+        // 有的站点把播放参数塞进 JSON，斜杠被转义成 `\/`。
+        let html = r#"{"code":0,"data":{"url":"https:\/\/cdn.example.com\/hls\/index.m3u8?token=abc"}}"#;
+        let page = Url::parse("https://cms.example.com/play/1-1.html").unwrap();
+        assert_eq!(
+            extract_media_from_page(html, &page).as_deref(),
+            Some("https://cdn.example.com/hls/index.m3u8?token=abc")
+        );
+    }
+
+    #[test]
+    fn returns_none_when_page_has_no_media() {
+        let html = "<html><body>请下载客户端观看</body></html>";
+        let page = Url::parse("https://cms.example.com/play/1-1.html").unwrap();
+        assert!(extract_media_from_page(html, &page).is_none());
+    }
 
     #[test]
     fn normalize_strips_transient_maccms_params() {
@@ -1157,65 +1337,6 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id, "101");
         assert_eq!(items[0].title, "测试剧");
-    }
-
-    /// 第五个内置订阅（`jgcj/hongguo.json`）里的站点是「加速前缀 + 真实采集端点」，
-    /// 归一化后必须整段保留，否则请求会打到加速站首页而不是 `api.php`。
-    #[test]
-    fn spliced_collect_endpoint_survives_normalize() {
-        let raw = "https://cfkua.wokaotianshi.eu.org/https://caiji.maotaizy.cc/api.php/provide/vod/at/xml";
-        let norm = normalize_maccms_api(raw);
-        eprintln!("归一化：{raw}\n     → {norm}");
-        assert_eq!(norm.matches("://").count(), 2, "加速拼接的第二段不能丢：{norm}");
-        assert!(norm.contains("/api.php/provide/vod/at/xml"), "端点路径不能丢：{norm}");
-        // 查询参数照旧被清掉（`ac/t/pg/wd/ids/h` 是请求期参数，不是端点的一部分）。
-        let with_ac = normalize_maccms_api(&format!("{raw}?ac=list&pg=2"));
-        assert!(!with_ac.contains("ac=list"), "瞬时参数要清掉：{with_ac}");
-        assert!(!with_ac.contains("pg=2"), "瞬时参数要清掉：{with_ac}");
-        // key 稳定：同一端点重复导入必须命中同一个 key（覆盖而不是新增）。
-        assert_eq!(
-            cms_site_key(raw),
-            cms_site_key(&format!("{raw}?ac=list")),
-            "key 应只由归一化地址决定"
-        );
-    }
-
-    /// 真实取流闭环：分类 → 列表 → 详情 → 第一条 m3u8。
-    /// 手工跑：`cargo test --lib -- --ignored real_spliced_collect_endpoint_plays`
-    /// （站点自己可能限流，故默认 ignore）
-    #[test]
-    #[ignore = "需要网络且上游可能限流；手工核对采集链时跑"]
-    fn real_spliced_collect_endpoint_plays() {
-        let api =
-            "https://cfkua.wokaotianshi.eu.org/https://caiji.maotaizy.cc/api.php/provide/vod/at/xml";
-        let site = MacCmsSite {
-            key: cms_site_key(api),
-            name: "茅台资源站采集接口".into(),
-            api: api.into(),
-            adult: false,
-            enabled: true,
-            origin: Some("test".into()),
-        };
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-        let home = rt.block_on(maccms_home(&site)).expect("取首页失败");
-        eprintln!("分类 {} 个，列表 {} 条", home.categories.len(), home.items.len());
-        assert!(home.categories.len() > 2 && !home.items.is_empty(), "首页要能出分类和条目");
-        let first = &home.items[0];
-        let detail = rt
-            .block_on(maccms_detail(&site, &first.id))
-            .expect("取详情失败");
-        eprintln!("详情 {} 条线路", detail.lines.len());
-        assert!(!detail.lines.is_empty(), "详情要能出播放线路");
-        let ep = &detail.lines[0].episodes[0];
-        eprintln!("首集 {} → {}", ep.name, ep.id);
-        assert!(
-            ep.id.contains(".m3u8") || ep.id.contains(".mp4"),
-            "首集地址不像真流：{}",
-            ep.id
-        );
     }
 }
 

@@ -235,7 +235,12 @@ fn tg_channels_three_way_sync_case_insensitive_id_and_tombstones() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|v| v["username"].as_str().unwrap_or("").eq_ignore_ascii_case("av16899"))
+        .find(|v| {
+            v["username"]
+                .as_str()
+                .unwrap_or("")
+                .eq_ignore_ascii_case("av16899")
+        })
         .unwrap();
     assert_eq!(av_uploaded["adBlock"], json!(false));
 }

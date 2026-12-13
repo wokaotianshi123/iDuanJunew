@@ -22,6 +22,7 @@ struct SourcesView: View {
     }()
     @State private var autoNext: Bool = UserDefaults.standard.object(forKey: "stv.player.autoNext") as? Bool ?? true
     @State private var autoNextDrama: Bool = UserDefaults.standard.object(forKey: "stv.player.autoNextDrama") as? Bool ?? true
+    @State private var backgroundPlay: Bool = UserDefaults.standard.bool(forKey: "stv.player.backgroundPlay")
 
     private static let rateOptions: [Double] = [0.75, 1.0, 1.25, 1.5, 2.0]
 
@@ -127,6 +128,10 @@ struct SourcesView: View {
                 autoNextDrama = $0
                 UserDefaults.standard.set($0, forKey: "stv.player.autoNextDrama")
             }), icon: "sparkles.tv", subtitle: "追完最后一集后自动衔接下一部推荐短剧")
+            DSToggleRow("后台播放（熄屏听剧）", isOn: Binding(get: { backgroundPlay }, set: {
+                backgroundPlay = $0
+                UserDefaults.standard.set($0, forKey: "stv.player.backgroundPlay")
+            }), icon: "headphones", subtitle: "切到后台或锁屏时保持音频继续播放，不中断连播")
             VStack(alignment: .leading, spacing: 12) {
                 DSRowLabel(title: "长视频预缓冲", icon: "arrow.down.circle", subtitle: "播放时从当前位置向后预先下载到本机，弱网下拖动/连续观看更流畅；短剧仍按预加载后续 3–4 集")
                 SegmentedTabs(items: BufferSettings.options, selection: $bufferMB, label: { BufferSettings.label($0) }, idPrefix: "settings.prebuffer")
@@ -139,7 +144,7 @@ struct SourcesView: View {
                         subtitle: "去掉 HLS 片源里插播的广告片段（adjump、异域名短片段、AES 片源中的明文短片段、重复片段）；不会整段丢弃正片的分段标记")
                 .accessibilityIdentifier("settings.adstrip")
             VStack(alignment: .leading, spacing: 12) {
-                DSRowLabel(title: "播放内核", icon: "cpu", subtitle: "默认使用系统播放器（原生支持画中画小窗、功耗更低）；如需播放杜比视界/HDR10/DTS/TrueHD 或内置 ASS 字幕，可切换为 MPVKit（暂不支持画中画）")
+                DSRowLabel(title: "播放内核", icon: "cpu", subtitle: "自动模式按片源格式智能选核并自动回退；选择系统播放器（原生画中画、低功耗）或 MPVKit（杜比视界/HDR10/DTS/TrueHD/ASS）后将严格锁定该内核，不会自动切核")
                 SegmentedTabs(items: Array(PlayerEngineKind.allCases), selection: Binding(get: { engineKind }, set: { engineKind = $0; PlayerEngineSettings.preferred = $0 }),
                               label: { $0.label }, idPrefix: "settings.engine")
                     .accessibilityElement(children: .contain)
@@ -170,13 +175,34 @@ struct SourcesView: View {
             }
             .dsRow(vertical: 14)
             VStack(alignment: .leading, spacing: 12) {
-                DSRowLabel(title: "弹幕滚动速度", icon: "hare", subtitle: "调整弹幕横穿画面的默认流速")
-                SegmentedTabs(
-                    items: Array(DanmakuSettings.Speed.allCases),
-                    selection: $danmaku.speed,
-                    label: { $0.label },
-                    idPrefix: "settings.dm.speed"
-                )
+                DSRowLabel(title: "弹幕滚动速度", icon: "hare", subtitle: "调整弹幕横穿画面的默认流速", value: "\(danmaku.speed.label) · \(danmaku.speed.durationLabel)")
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 68), spacing: 6)], spacing: 6) {
+                    ForEach(DanmakuSettings.Speed.allCases) { item in
+                        let on = danmaku.speed == item
+                        Button {
+                            if !on {
+                                UISelectionFeedbackGenerator().selectionChanged()
+                                danmaku.speed = item
+                            }
+                        } label: {
+                            Text(item.label)
+                                .font(.system(size: 12.5, weight: on ? .semibold : .regular))
+                                .foregroundStyle(on ? STVTheme.accent : STVTheme.text)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 34)
+                                .background(
+                                    on ? STVTheme.accent.opacity(0.16) : STVTheme.elevated,
+                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(on ? STVTheme.accent.opacity(0.55) : STVTheme.text.opacity(0.10), lineWidth: 0.8)
+                                )
+                        }
+                        .buttonStyle(PressScale())
+                        .accessibilityIdentifier("settings.dm.speed.\(item.id)")
+                    }
+                }
             }
             .dsRow(vertical: 14)
             VStack(alignment: .leading, spacing: 8) {
@@ -185,10 +211,38 @@ struct SourcesView: View {
                     .tint(STVTheme.accent)
             }
             .dsRow(vertical: 12)
-            VStack(alignment: .leading, spacing: 8) {
-                DSRowLabel(title: "弹幕字号缩放", icon: "textformat.size", value: "\(Int(danmaku.fontPoints.rounded())) pt")
-                Slider(value: $danmaku.fontScale, in: 0.65...1.40, step: 0.05)
+            VStack(alignment: .leading, spacing: 10) {
+                DSRowLabel(
+                    title: "弹幕字号缩放",
+                    icon: "textformat.size",
+                    value: "\(Int((danmaku.fontScale * 100).rounded()))% · \(Int(danmaku.fontPoints.rounded())) pt"
+                )
+                Slider(value: $danmaku.fontScale, in: DanmakuSettings.minFontScale...DanmakuSettings.maxFontScale, step: 0.05)
                     .tint(STVTheme.accent)
+                HStack(spacing: 6) {
+                    ForEach(DanmakuSettings.fontScalePresets, id: \.label) { preset in
+                        let on = abs(danmaku.fontScale - preset.scale) < 0.05
+                        Button {
+                            UISelectionFeedbackGenerator().selectionChanged()
+                            danmaku.fontScale = preset.scale
+                        } label: {
+                            Text(preset.label)
+                                .font(.system(size: 12, weight: on ? .semibold : .regular))
+                                .foregroundStyle(on ? STVTheme.accent : STVTheme.text)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 30)
+                                .background(
+                                    on ? STVTheme.accent.opacity(0.16) : STVTheme.elevated,
+                                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .strokeBorder(on ? STVTheme.accent.opacity(0.55) : STVTheme.text.opacity(0.10), lineWidth: 0.8)
+                                )
+                        }
+                        .buttonStyle(PressScale())
+                    }
+                }
             }
             .dsRow(vertical: 12)
             DSToggleRow("智能防挡字幕", isOn: $danmaku.avoidSubtitle, icon: "captions.bubble", subtitle: "自动避开底部字幕显示区")

@@ -1084,6 +1084,10 @@ final class MPVMetalView: UIView {
     var pipIdentity: ObjectIdentifier? { nil }
     func makePiPController() -> AVPictureInPictureController? { nil }
     func setPiPActive(_ active: Bool) {}
+    func setBackgroundAudioOnly(_ enabled: Bool) {
+        guard let handle = mpv else { return }
+        _ = mpv_set_property_string(handle, "vid", enabled ? "no" : "auto")
+    }
 
     var routeLabel: String {
         let hw = getStringProperty("hwdec-current") ?? "sw"

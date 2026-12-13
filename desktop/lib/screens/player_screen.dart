@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
 import '../core/app_controller.dart';
+import '../core/models.dart';
 import '../theme/doodle_kit.dart';
 import '../theme/idj_theme.dart';
 import '../theme/skeleton_kit.dart';
@@ -20,7 +21,7 @@ part 'player/player_screen_drawer.dart';
 const List<double> _speeds = [0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
 const int _epGroupSize = 30;
 
-enum _MiniSheet { none, episodes, rates }
+enum _MiniSheet { none, episodes, rates, lines }
 
 /// Desktop Cinema & 9:16 Short-Drama Player — 1:1 mobile interaction parity
 /// ported from `STV/Views/VerticalPlayerView.swift` & `STV/Views/PlayerV3.swift`.
@@ -37,6 +38,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
   int _drawerTab = 0; // 0: 选集, 1: 画质/线路, 2: 弹幕
   int _epGroupIndex = 0;
   bool _showSpeedPopover = false;
+
+  /// 线路浮层。多线路源（采集站的 dytt / dyttm3u8、兼容源的多条 from）以前只能在
+  /// 右侧抽屉「选集」顶部挤着的一行 chip 里切换，全屏时根本看不到；这里给底部
+  /// 控制条一个常驻入口，名称、集数与当前项一目了然，鼠标和键盘都好点。
+  bool _showLinePopover = false;
   bool _chromeVisible = true;
   bool _scrubbing = false;
   double _scrubFraction = 0.0;
@@ -109,10 +115,35 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _hideChromeTimer = Timer(const Duration(milliseconds: 3400), () {
       if (!mounted) return;
       final playing = widget.ctrl.videoPlayer.state.playing;
-      if (playing && !_scrubbing && !_showSpeedPopover && _miniSheet == _MiniSheet.none) {
+      if (playing &&
+          !_scrubbing &&
+          !_showSpeedPopover &&
+          !_showLinePopover &&
+          _miniSheet == _MiniSheet.none) {
         setState(() => _chromeVisible = false);
       }
     });
+  }
+
+  /// 切线路但保持集数。目标线路集数更少时退到它的最后一集。
+  ///
+  /// 不能直接拿 `activeEpisodeIndex` 去点：`playEpisode` 对越界索引是
+  /// 静默 return，界面上就像「点了没反应」。
+  void _switchLine(AppController ctrl, int index) {
+    final detail = ctrl.activeDetail;
+    if (detail == null || detail.lines.isEmpty) return;
+    final target = index.clamp(0, detail.lines.length - 1).toInt();
+    final eps = detail.lines[target].episodes;
+    setState(() => _showLinePopover = false);
+    if (eps.isEmpty) {
+      ctrl.showToast('「${detail.lines[target].name}」暂无可用剧集');
+      return;
+    }
+    if (target == ctrl.activeLineIndex) return;
+    final ep = ctrl.activeEpisodeIndex.clamp(0, eps.length - 1).toInt();
+    _showOsd('线路 ${detail.lines[target].name}');
+    unawaited(ctrl.playEpisode(target, ep));
+    _flashChrome();
   }
 
   void _showOsd(String text) {
@@ -579,8 +610,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
                 GestureDetector(
                   behavior: HitTestBehavior.opaque,
                   onTap: () {
-                    if (_showSpeedPopover) {
-                      setState(() => _showSpeedPopover = false);
+                    if (_showSpeedPopover || _showLinePopover) {
+                      setState(() {
+                        _showSpeedPopover = false;
+                        _showLinePopover = false;
+                      });
                     } else {
                       setState(() => _chromeVisible = !_chromeVisible);
                       if (_chromeVisible) _rearmAutoHide();
@@ -657,7 +691,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
                   Positioned.fill(
                     child: LayoutBuilder(
                       builder: (_, stageBox) {
-                        final areaH = (stageBox.maxHeight * ctrl.settings.danmakuTopRatio).clamp(96.0, 280.0);
+                        final maxAreaH = (stageBox.maxHeight - 24.0).clamp(96.0, stageBox.maxHeight);
+                        final areaH = (stageBox.maxHeight * ctrl.settings.danmakuTopRatio).clamp(96.0, maxAreaH);
                         final areaW = ctrl.verticalDramaMode
                             ? (stageBox.maxHeight * 9 / 16).clamp(240.0, stageBox.maxWidth)
                             : stageBox.maxWidth;
@@ -675,6 +710,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                                   opacity: ctrl.settings.danmakuOpacity,
                                   fontSize: ctrl.settings.danmakuFontSize,
                                   topAreaRatio: ctrl.settings.danmakuTopRatio,
+                                  speed: ctrl.settings.danmakuSpeed,
                                   fontPreset: ctrl.settings.fontPreset,
                                 ),
                               ),
@@ -822,6 +858,81 @@ class _PlayerScreenState extends State<PlayerScreen> {
                             ),
                           );
                         }).toList(),
+                      ),
+                    ),
+                  ),
+
+                // Line Popover：多线路源的线路切换（名称 + 集数 + 当前项）
+                if (_showLinePopover && (ctrl.activeDetail?.lines.length ?? 0) > 1)
+                  Positioned(
+                    right: 20,
+                    bottom: 84,
+                    child: YMDockSurface(
+                      radius: 16,
+                      padding: const EdgeInsets.all(8),
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(minWidth: 168, maxWidth: 248, maxHeight: 300),
+                        child: ListView(
+                          shrinkWrap: true,
+                          padding: EdgeInsets.zero,
+                          children: [
+                            Padding(
+                              padding: const EdgeInsets.fromLTRB(8, 2, 8, 6),
+                              child: Text(
+                                '线路 · 共 ${ctrl.activeDetail!.lines.length} 条',
+                                style: TextStyle(color: c.tertiary, fontSize: 11.5, fontWeight: FontWeight.w600),
+                              ),
+                            ),
+                            for (var i = 0; i < ctrl.activeDetail!.lines.length; i++)
+                              Builder(
+                                builder: (_) {
+                                  final line = ctrl.activeDetail!.lines[i];
+                                  final on = i == ctrl.activeLineIndex;
+                                  return Padding(
+                                    padding: const EdgeInsets.symmetric(vertical: 2),
+                                    child: YMControlSurface(
+                                      radius: 10,
+                                      focused: on,
+                                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                                      onTap: () => _switchLine(ctrl, i),
+                                      child: Row(
+                                        children: [
+                                          Icon(
+                                            on ? Icons.check_circle_rounded : Icons.swap_horiz_rounded,
+                                            size: 15,
+                                            color: on ? c.accent : c.tertiary,
+                                          ),
+                                          const SizedBox(width: 7),
+                                          Expanded(
+                                            child: Text(
+                                              line.name.trim().isEmpty ? '线路 ${i + 1}' : line.name,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: TextStyle(
+                                                color: on ? c.accent : c.text,
+                                                fontSize: 12.5,
+                                                fontWeight: on ? FontWeight.w800 : FontWeight.w500,
+                                              ),
+                                            ),
+                                          ),
+                                          const SizedBox(width: 8),
+                                          Text(
+                                            '${line.episodes.length} 集',
+                                            style: TextStyle(
+                                              color: on ? c.accent : c.tertiary,
+                                              fontSize: 11,
+                                              fontFamily: IdjFonts.mono,
+                                              fontFamilyFallback: IdjFonts.monoFallback,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  );
+                                },
+                              ),
+                          ],
+                        ),
                       ),
                     ),
                   ),
@@ -1026,12 +1137,32 @@ class _PlayerScreenState extends State<PlayerScreen> {
                                     );
                                   },
                                 ),
+                                if ((ctrl.activeDetail?.lines.length ?? 0) > 1) ...[
+                                  const SizedBox(width: 8),
+                                  _DockPill(
+                                    icon: Icons.swap_horiz_rounded,
+                                    label: () {
+                                      final lines = ctrl.activeDetail!.lines;
+                                      final i = ctrl.activeLineIndex.clamp(0, lines.length - 1).toInt();
+                                      final n = lines[i].name.trim();
+                                      return n.isEmpty ? '线路 ${i + 1}' : n;
+                                    }(),
+                                    active: _showLinePopover,
+                                    onTap: () => setState(() {
+                                      _showLinePopover = !_showLinePopover;
+                                      _showSpeedPopover = false;
+                                    }),
+                                  ),
+                                ],
                                 if (!ctrl.isPlayingLive) ...[
                                   const SizedBox(width: 8),
                                   _DockPill(
                                     label: _fmtRate(ctrl.playbackSpeed),
                                     active: (ctrl.playbackSpeed - 1.0).abs() > 0.01 || _showSpeedPopover,
-                                    onTap: () => setState(() => _showSpeedPopover = !_showSpeedPopover),
+                                    onTap: () => setState(() {
+                                      _showSpeedPopover = !_showSpeedPopover;
+                                      _showLinePopover = false;
+                                    }),
                                   ),
                                 ],
                                 const SizedBox(width: 8),

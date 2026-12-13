@@ -84,6 +84,7 @@ extension _PlayerScreenMiniWindowExt on _PlayerScreenState {
                     opacity: ctrl.settings.danmakuOpacity,
                     fontSize: ctrl.settings.danmakuFontSize,
                     topAreaRatio: ctrl.settings.danmakuTopRatio,
+                    speed: ctrl.settings.danmakuSpeed,
                     compact: true,
                     fontPreset: ctrl.settings.fontPreset,
                   ),
@@ -359,6 +360,17 @@ extension _PlayerScreenMiniWindowExt on _PlayerScreenState {
                                     ),
                                   ),
                                 ),
+                                if ((ctrl.activeDetail?.lines.length ?? 0) > 1) ...[
+                                  const SizedBox(width: 6),
+                                  _CircleGlassIcon(
+                                    icon: Icons.swap_horiz_rounded,
+                                    size: 34,
+                                    iconSize: 16,
+                                    accent: _miniSheet == _MiniSheet.lines,
+                                    tooltip: '切换线路',
+                                    onTap: () => _rebuild(() => _miniSheet = _MiniSheet.lines),
+                                  ),
+                                ],
                                 if (!ctrl.isPlayingLive) ...[
                                   const SizedBox(width: 6),
                                   _DockPill(
@@ -409,6 +421,95 @@ extension _PlayerScreenMiniWindowExt on _PlayerScreenState {
     );
   }
 
+  /// 小窗里的线路列表：小窗没有右侧抽屉，线路只能从这个底部面板切。
+  Widget _buildMiniLines(IdjColors c, AppController ctrl) {
+    final lines = ctrl.activeDetail?.lines ?? const [];
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Text(
+              '线路 · 共 ${lines.length} 条',
+              style: const TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w800),
+            ),
+            const Spacer(),
+            IconButton(
+              visualDensity: VisualDensity.compact,
+              onPressed: () => _rebuild(() => _miniSheet = _MiniSheet.none),
+              icon: const Icon(Icons.close_rounded, color: Colors.white70, size: 18),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        Flexible(
+          child: ListView.builder(
+            shrinkWrap: true,
+            itemCount: lines.length,
+            itemBuilder: (_, i) {
+              final line = lines[i];
+              final on = i == ctrl.activeLineIndex;
+              final name = line.name.trim().isEmpty ? '线路 ${i + 1}' : line.name;
+              return Padding(
+                padding: const EdgeInsets.symmetric(vertical: 3),
+                child: MouseRegion(
+                  cursor: SystemMouseCursors.click,
+                  child: GestureDetector(
+                    onTap: () {
+                      _rebuild(() => _miniSheet = _MiniSheet.none);
+                      _switchLine(ctrl, i);
+                    },
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                      decoration: BoxDecoration(
+                        color: on ? c.accent.withValues(alpha: 0.20) : Colors.white.withValues(alpha: 0.07),
+                        borderRadius: BorderRadius.circular(10),
+                        border: on ? Border.all(color: c.accent, width: 1) : null,
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            on ? Icons.check_circle_rounded : Icons.swap_horiz_rounded,
+                            color: on ? c.accent : Colors.white54,
+                            size: 15,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: on ? c.accent : Colors.white,
+                                fontSize: 13,
+                                fontWeight: on ? FontWeight.w800 : FontWeight.w500,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Text(
+                            '${line.episodes.length} 集',
+                            style: TextStyle(
+                              color: on ? c.accent : Colors.white54,
+                              fontSize: 11.5,
+                              fontFamily: IdjFonts.mono,
+                              fontFamilyFallback: IdjFonts.monoFallback,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      ],
+    );
+  }
+
   Widget _buildMiniBottomSheet(IdjColors c, AppController ctrl) {
     final detail = ctrl.activeDetail;
     final eps = detail?.lines.elementAtOrNull(ctrl.activeLineIndex)?.episodes ?? const [];
@@ -422,14 +523,20 @@ extension _PlayerScreenMiniWindowExt on _PlayerScreenState {
       child: BackdropFilter(
         filter: ImageFilter.blur(sigmaX: 24, sigmaY: 24),
         child: Container(
-          constraints: BoxConstraints(maxHeight: _miniSheet == _MiniSheet.episodes ? 420 : 210),
+          constraints: BoxConstraints(
+            maxHeight: _miniSheet == _MiniSheet.episodes
+                ? 420
+                : (_miniSheet == _MiniSheet.lines ? 320 : 210),
+          ),
           padding: const EdgeInsets.fromLTRB(14, 14, 14, 16),
           decoration: BoxDecoration(
             color: const Color(0xE8101014),
             borderRadius: const BorderRadius.vertical(top: Radius.circular(22)),
             border: Border.all(color: Colors.white.withValues(alpha: 0.14), width: 0.8),
           ),
-          child: _miniSheet == _MiniSheet.episodes
+          child: _miniSheet == _MiniSheet.lines
+              ? _buildMiniLines(c, ctrl)
+              : _miniSheet == _MiniSheet.episodes
               ? Column(
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,

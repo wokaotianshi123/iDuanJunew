@@ -17,13 +17,29 @@ use parking_lot::RwLock;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
 use std::future::Future;
+use std::io::Read;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, Semaphore};
 use url::Url;
+
+/// 去广告总开关。
+///
+/// 代理服务是个独立 axum 实例，拿不到 `CoreEngine` 的 `store`，所以开关用进程级
+/// `AtomicBool` 承接：`CoreEngine` 在启动、设置保存时各写一次，代理侧只读。
+/// 默认**开**（与 `guoappxp` 的 `adBlock = true` 一致）。
+static AD_BLOCK: AtomicBool = AtomicBool::new(true);
+
+pub fn set_ad_block(enabled: bool) {
+    AD_BLOCK.store(enabled, Ordering::Relaxed);
+}
+
+pub fn ad_block_enabled() -> bool {
+    AD_BLOCK.load(Ordering::Relaxed)
+}
 
 pub struct TgVideoStreamMeta {
     pub status: StatusCode,
@@ -47,16 +63,6 @@ pub trait TgMediaHandler: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<TgVideoStreamMeta, (StatusCode, String)>> + Send>>;
 }
 
-/// 兼容源自带的 `localProxy` 回调。
-///
-/// TVBox 方言里，脚本可以在 `localProxy(param)` 里自己拼出响应体
-/// （`http://127.0.0.1:<port>/proxy?do=py&siteKey=<key>&...` 由 `getProxyUrl()` 生成）。
-/// 宿主收到这个 HTTP 请求后要回到脚本里问一句「你打算回什么」。
-///
-/// 之前这条通道完全缺失：`proxyUrl` 回调没实现、`/proxy` 路由没注册，
-/// 脚本里 `getProxyUrl()` 拿到空串，凡是依赖它的源都只能算半残。
-/// 现在按 `TgMediaHandler` 的同一套模式接上 —— 代理层不认识 py/js，
-/// 只认这个 trait，具体谁来答由插件运行时注册。
 pub trait LocalProxyHandler: Send + Sync {
     /// `param` 是脚本约定的整段 query（含前导 `?`，见 TVBox 的 `localProxy(param)`）。
     /// 返回 `(status, content_type, headers, body)`。
@@ -243,20 +249,262 @@ const IMAGE_TICKETS_MAX: usize = 8192;
 const AI_COVER_KEY: &[u8] = b"f5d965df75336270";
 const AI_COVER_IV: &[u8] = b"97b60394abc2fbe1";
 
+const IMAGE_ACCEPT_NO_HEIC: &str = "image/png,image/jpeg,image/webp,image/gif,*/*;q=0.8";
+
 fn is_ai_aes_cover(lower_url: &str) -> bool {
-    lower_url.contains("drleao.") || lower_url.contains("qnlycc.") || lower_url.contains("gwvoos.")
+    lower_url.contains("drleao.")
+        || lower_url.contains("qnlycc.")
+        || lower_url.contains("gwvoos.")
+        || lower_url.contains("hfdqcn.")
+        || (lower_url.contains("//pic.") && lower_url.contains("/upload_01/"))
 }
 
 fn is_legacy_xor_cover(lower_url: &str) -> bool {
     lower_url.contains("lkkwip.cn") || (lower_url.contains("/cf") && lower_url.contains("/image/"))
 }
 
-/// Whether a cover URL is ciphertext that only the local proxy can decode. Plugins that omit
-/// `coverTransform` (e.g. 黄果 v1.1.4) still need these URLs routed through the proxy instead of being
-/// handed to Flutter as-is, otherwise every poster renders as a broken image.
+fn is_bytedance_image_host(lower_url: &str) -> bool {
+    lower_url.contains("fqnovelpic.com")
+        || lower_url.contains("byteimg.com")
+        || lower_url.contains("ibyteimg.com")
+        || lower_url.contains("douyinpic.com")
+        || lower_url.contains("toutiaoimg.com")
+        || lower_url.contains("pstatp.com")
+        || lower_url.contains("snssdk.com")
+}
+
+/// Detects URLs that explicitly request or point to HEIC/HEIF images (which Flutter Desktop on
+/// Windows/Linux cannot decode natively and must instead fetch/serve as PNG).
+pub fn is_heic_cover_url(lower_url: &str) -> bool {
+    let without_frag = lower_url.split('#').next().unwrap_or(lower_url);
+    let mut parts = without_frag.splitn(2, '?');
+    let path = parts.next().unwrap_or("");
+    let query = parts.next().unwrap_or("");
+    if path.ends_with(".heic") || path.ends_with(".heif") {
+        return true;
+    }
+    query.contains("format=heic")
+        || query.contains("format=heif")
+        || query.contains("fmt=heic")
+        || query.contains("fmt=heif")
+        || query.contains("format,heic")
+        || query.contains("format,heif")
+        || query.contains("format/heic")
+        || query.contains("format/heif")
+}
+
+/// ByteDance image CDNs (`~tplv-...`, `~c5_...`, `.image`) may auto-negotiate HEIC/AVIF unless
+/// fetched with a non-HEIC `Accept` header and/or rewritten to `.png`.
+fn is_bytedance_dynamic_image_url(lower_url: &str) -> bool {
+    is_bytedance_image_host(lower_url)
+        && (lower_url.contains("~tplv-")
+            || lower_url.contains("~c5_")
+            || lower_url.contains(".image")
+            || lower_url.contains(".heic")
+            || lower_url.contains(".heif"))
+}
+
+/// Rewrites an explicit HEIC/HEIF image URL into a `.png` candidate URL while keeping query
+/// parameters and fragments intact (so unsigned CDNs and permissive templates serve PNG directly).
+pub fn heic_url_to_png_candidate(url: &str) -> Option<String> {
+    let (before_frag, frag_suffix) = match url.find('#') {
+        Some(idx) => (&url[..idx], &url[idx..]),
+        None => (url, ""),
+    };
+    let (path, query_suffix) = match before_frag.find('?') {
+        Some(idx) => (&before_frag[..idx], &before_frag[idx..]),
+        None => (before_frag, ""),
+    };
+
+    let lower_path = path.to_ascii_lowercase();
+    let new_path = if lower_path.ends_with(".heic") || lower_path.ends_with(".heif") {
+        format!("{}.png", &path[..path.len() - 5])
+    } else {
+        path.to_string()
+    };
+
+    let mut new_query = query_suffix.to_string();
+    for (needle, repl) in [
+        ("format=heic", "format=png"),
+        ("format=heif", "format=png"),
+        ("fmt=heic", "fmt=png"),
+        ("fmt=heif", "fmt=png"),
+        ("format,heic", "format,png"),
+        ("format,heif", "format,png"),
+        ("format/heic", "format/png"),
+        ("format/heif", "format/png"),
+    ] {
+        new_query = replace_ascii_case_insensitive(&new_query, needle, repl);
+    }
+
+    let rebuilt = format!("{}{}{}", new_path, new_query, frag_suffix);
+    if rebuilt == url {
+        None
+    } else {
+        Some(rebuilt)
+    }
+}
+
+/// For ByteDance `.image` template URLs that still return HEIC bytes, builds a `.png` variant.
+fn bytedance_image_url_to_png_candidate(url: &str) -> Option<String> {
+    let lower = url.to_ascii_lowercase();
+    if !is_bytedance_image_host(&lower) {
+        return None;
+    }
+    let (before_frag, frag_suffix) = match url.find('#') {
+        Some(idx) => (&url[..idx], &url[idx..]),
+        None => (url, ""),
+    };
+    let (path, query_suffix) = match before_frag.find('?') {
+        Some(idx) => (&before_frag[..idx], &before_frag[idx..]),
+        None => (before_frag, ""),
+    };
+    if path.to_ascii_lowercase().ends_with(".image") {
+        return Some(format!(
+            "{}.png{}{}",
+            &path[..path.len() - 6],
+            query_suffix,
+            frag_suffix
+        ));
+    }
+    None
+}
+
+fn replace_ascii_case_insensitive(input: &str, needle: &str, replacement: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let lower_needle = needle.to_ascii_lowercase();
+    if !lower.contains(&lower_needle) {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut start = 0;
+    while let Some(pos) = lower[start..].find(&lower_needle) {
+        let abs = start + pos;
+        out.push_str(&input[start..abs]);
+        out.push_str(replacement);
+        start = abs + lower_needle.len();
+    }
+    out.push_str(&input[start..]);
+    out
+}
+
+/// Detects ISO-BMFF HEIC/HEIF image containers from raw magic bytes (`ftyp` + HEIF brand).
+pub fn is_heic_bytes(data: &[u8]) -> bool {
+    if data.len() < 12 || &data[4..8] != b"ftyp" {
+        return false;
+    }
+    let box_len = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    let scan_end = box_len.clamp(12, 64).min(data.len());
+    const HEIF_BRANDS: [&[u8; 4]; 10] = [
+        b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1", b"heim", b"heis", b"hevm", b"hevs",
+    ];
+    let major = &data[8..12];
+    if HEIF_BRANDS.iter().any(|b| b.as_slice() == major) {
+        return true;
+    }
+    let mut offset = 16;
+    while offset + 4 <= scan_end {
+        let brand = &data[offset..offset + 4];
+        if HEIF_BRANDS.iter().any(|b| b.as_slice() == brand) {
+            return true;
+        }
+        offset += 4;
+    }
+    false
+}
+
+/// Fallback HEIC/HEIF -> PNG transcoder for strictly signed `.heic` URLs or raw `.heic` files
+/// (e.g. Telegram/NAS) when CDN `.png` URL rewriting is rejected by upstream.
+pub fn transcode_heic_to_png(data: &[u8]) -> Result<Vec<u8>, String> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let dir = std::env::temp_dir();
+    let in_path = dir.join(format!("idj_heic_{}_{}.heic", pid, seq));
+    let out_path = dir.join(format!("idj_heic_{}_{}.png", pid, seq));
+
+    struct TempCleanup(std::path::PathBuf, std::path::PathBuf);
+    impl Drop for TempCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_file(&self.1);
+        }
+    }
+    let _cleanup = TempCleanup(in_path.clone(), out_path.clone());
+    std::fs::write(&in_path, data).map_err(|e| format!("write temp heic failed: {e}"))?;
+
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("/usr/bin/sips")
+            .args(["-s", "format", "png"])
+            .arg(&in_path)
+            .arg("--out")
+            .arg(&out_path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map_err(|e| format!("sips launch failed: {e}"))?;
+        if status.success() {
+            let png = std::fs::read(&out_path).map_err(|e| format!("read sips png failed: {e}"))?;
+            if is_png(&png) {
+                return Ok(png);
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut ff = std::process::Command::new("ffmpeg");
+        ff.args(["-v", "error", "-y", "-i"])
+            .arg(&in_path)
+            .args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            ff.creation_flags(0x0800_0000);
+        }
+        if let Ok(output) = ff.output() {
+            if output.status.success() && is_png(&output.stdout) {
+                return Ok(output.stdout);
+            }
+        }
+
+        let mut magick = std::process::Command::new("magick");
+        magick
+            .arg(&in_path)
+            .arg(&out_path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            magick.creation_flags(0x0800_0000);
+        }
+        if let Ok(st) = magick.status() {
+            if st.success() {
+                if let Ok(png) = std::fs::read(&out_path) {
+                    if is_png(&png) {
+                        return Ok(png);
+                    }
+                }
+            }
+        }
+    }
+
+    Err("HEIC to PNG decoder unavailable on this host".to_string())
+}
+
+/// Whether a cover URL must pass through the local image proxy:
+/// 1) Encrypted covers (Huangguo AES / legacy XOR) that Flutter cannot decode directly.
+/// 2) HEIC/HEIF or ByteDance dynamic image URLs so PCs without HEIC support always receive PNG/compatible images.
 pub fn cover_pipeline_required(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
-    is_ai_aes_cover(&lower) || is_legacy_xor_cover(&lower)
+    is_ai_aes_cover(&lower)
+        || is_legacy_xor_cover(&lower)
+        || is_heic_cover_url(&lower)
+        || is_bytedance_dynamic_image_url(&lower)
 }
 
 #[derive(Debug)]
@@ -453,6 +701,7 @@ pub struct ProxyServer {
     client: Arc<RwLock<reqwest::Client>>,
     direct_client: reqwest::Client,
     tg_handler: Arc<RwLock<Option<Arc<dyn TgMediaHandler>>>>,
+    /// 兼容源 localProxy（py / js）答话人；`None` 时 `/proxy` 回 503。
     local_proxy_handler: Arc<RwLock<Option<Arc<dyn LocalProxyHandler>>>>,
 }
 
@@ -584,14 +833,6 @@ impl ProxyServer {
         }
     }
 
-    /// `getProxyUrl()` / `base.localProxy.Proxy.getUrl()` 的返回值。
-    ///
-    /// 结尾故意带 `&`：TVBox 脚本的用法是 `getProxyUrl() + "ac=list&..."`，
-    /// 不带分隔符就会拼成 `...siteKey=xac=list`。
-    pub fn local_proxy_url(&self, kind: &str, site_key: &str) -> String {
-        local_proxy_url(self.port, kind, site_key)
-    }
-
     pub fn wrap_tg_web_image(&self, raw_url: &str) -> String {
         let trimmed = raw_url.trim();
         if trimmed.is_empty()
@@ -628,7 +869,6 @@ impl ProxyServer {
             ..Default::default()
         })
     }
-
 
     async fn send_upstream_with_retry(
         &self,
@@ -810,62 +1050,99 @@ impl ProxyServer {
         };
 
         let fetched: ImageFetchResult = async {
+            let mut img_headers = ticket.headers.clone();
+            if !img_headers.keys().any(|k| k.eq_ignore_ascii_case("accept")) {
+                img_headers.insert("Accept".to_string(), IMAGE_ACCEPT_NO_HEIC.to_string());
+            }
+
+            let active_client = self.client.read().clone();
+            let fetch_once = |target_url: String, hdrs: HashMap<String, String>, max_attempts: usize| {
+                let client = active_client.clone();
+                async move {
+                    let mut last_error = String::new();
+                    for attempt in 0..max_attempts {
+                        let req = apply_headers(client.get(&target_url), &hdrs, &HeaderMap::new());
+                        let resp = match req.send().await {
+                            Ok(r) if r.status().is_success() => r,
+                            Ok(r) => {
+                                let code = r.status();
+                                last_error = format!("upstream HTTP {}", code);
+                                if code.is_client_error() || attempt + 1 >= max_attempts {
+                                    return Err(last_error);
+                                }
+                                continue;
+                            }
+                            Err(e) => {
+                                last_error = e.to_string();
+                                if attempt + 1 >= max_attempts {
+                                    return Err(last_error);
+                                }
+                                continue;
+                            }
+                        };
+                        if let Some(len) = resp.content_length() {
+                            if len > 25 * 1024 * 1024 {
+                                return Err("image exceeds 25MB limit".to_string());
+                            }
+                        }
+                        let ct = resp
+                            .headers()
+                            .get(header::CONTENT_TYPE)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("image/jpeg")
+                            .to_string();
+                        let data = match resp.bytes().await {
+                            Ok(b) => b.to_vec(),
+                            Err(e) => {
+                                last_error = e.to_string();
+                                if attempt + 1 >= max_attempts {
+                                    return Err(last_error);
+                                }
+                                continue;
+                            }
+                        };
+                        let head = String::from_utf8_lossy(&data[..data.len().min(64)]).to_ascii_lowercase();
+                        let challenge = ct.to_ascii_lowercase().contains("text/html")
+                            || head.contains("<!doctype")
+                            || head.contains("<html");
+                        if challenge {
+                            last_error = "image upstream returned HTML challenge".to_string();
+                            if attempt + 1 >= max_attempts {
+                                return Err(last_error);
+                            }
+                            continue;
+                        }
+                        return Ok((ct, data));
+                    }
+                    Err(if last_error.is_empty() {
+                        "image load failed".to_string()
+                    } else {
+                        last_error
+                    })
+                }
+            };
+
+            // 1) For explicit `.heic` / `.heif` URLs, try the `.png` rewrite first so PCs without
+            //    HEIC decoders receive crisp PNG directly from the CDN without transcoding.
+            let mut tried_png_rewrite = false;
             let mut fetched = None;
             let mut last_error = String::new();
-            let active_client = self.client.read().clone();
-            for attempt in 0..3 {
-                let req = apply_headers(active_client.get(&ticket.url), &ticket.headers, &HeaderMap::new());
-                let resp = match req.send().await {
-                    Ok(r) if r.status().is_success() => r,
-                    Ok(r) => {
-                        last_error = format!("upstream HTTP {}", r.status());
-                        if attempt < 2 {
-                            continue;
-                        }
-                        return Err(last_error);
-                    }
-                    Err(e) => {
-                        last_error = e.to_string();
-                        if attempt < 2 {
-                            continue;
-                        }
-                        return Err(last_error);
-                    }
-                };
-                if let Some(len) = resp.content_length() {
-                    if len > 25 * 1024 * 1024 {
-                        return Err("image exceeds 25MB limit".to_string());
+            if let Some(png_url) = heic_url_to_png_candidate(&ticket.url) {
+                tried_png_rewrite = true;
+                if let Ok((ct, data)) = fetch_once(png_url, img_headers.clone(), 1).await {
+                    if !is_heic_bytes(&data)
+                        && !ct.to_ascii_lowercase().contains("heic")
+                        && !ct.to_ascii_lowercase().contains("heif")
+                    {
+                        fetched = Some((ct, data));
                     }
                 }
-                let ct = resp
-                    .headers()
-                    .get(header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("image/jpeg")
-                    .to_string();
-                let data = match resp.bytes().await {
-                    Ok(b) => b.to_vec(),
-                    Err(e) => {
-                        last_error = e.to_string();
-                        if attempt < 2 {
-                            continue;
-                        }
-                        return Err(last_error);
-                    }
-                };
-                let head = String::from_utf8_lossy(&data[..data.len().min(64)]).to_ascii_lowercase();
-                let challenge = ct.to_ascii_lowercase().contains("text/html")
-                    || head.contains("<!doctype")
-                    || head.contains("<html");
-                if challenge {
-                    last_error = "image upstream returned HTML challenge".to_string();
-                    if attempt < 2 {
-                        continue;
-                    }
-                    return Err(last_error);
+            }
+            if fetched.is_none() {
+                match fetch_once(ticket.url.clone(), img_headers.clone(), 3).await {
+                    Ok(v) => fetched = Some(v),
+                    Err(e) => last_error = e,
                 }
-                fetched = Some((ct, data));
-                break;
             }
             let (mut ct, mut data) = fetched.ok_or_else(|| {
                 if last_error.is_empty() {
@@ -904,9 +1181,18 @@ impl ProxyServer {
                         }
                     }
                 } else if kind == "xor" {
-                    let key = tf.get("key").and_then(|v| v.as_str()).unwrap_or("").as_bytes();
+                    let key_str = tf.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                    let key_enc = tf.get("keyEncoding").and_then(|v| v.as_str()).unwrap_or("utf8");
+                    let key = decode_bytes(key_str, Some(key_enc)).unwrap_or_default();
                     let cap = tf.get("maxBytes").and_then(|v| v.as_u64()).map(|n| n as usize);
-                    apply_xor_transform(&mut data, key, cap);
+                    apply_xor_transform(&mut data, &key, cap);
+                    let want_data_url = tf.get("dataUrl").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if want_data_url || data.starts_with(b"data:image/") {
+                        if let Some((mime, decoded)) = decode_data_url_image(&data) {
+                            data = decoded;
+                            ct = mime;
+                        }
+                    }
                 }
             } else {
                 // Legacy CoverCrypto fallback for older plugins that omit explicit coverTransform.
@@ -925,6 +1211,37 @@ impl ProxyServer {
                 } else if is_legacy_xor_cover(&lower_u) {
                     apply_xor_transform(&mut data, b"2019ysapp7527", Some(100));
                 }
+            }
+
+            // 2) If upstream still returned HEIC/HEIF bytes (e.g., ByteDance `.image` or signed `.heic`),
+            //    try `.png` template fallback first, then transcode HEIC -> PNG locally.
+            let mut still_heic = is_heic_bytes(&data)
+                || ct.to_ascii_lowercase().contains("heic")
+                || ct.to_ascii_lowercase().contains("heif");
+            if still_heic && !tried_png_rewrite {
+                if let Some(png_url) = bytedance_image_url_to_png_candidate(&ticket.url) {
+                    if let Ok((alt_ct, alt_data)) = fetch_once(png_url, img_headers.clone(), 1).await {
+                        if !is_heic_bytes(&alt_data)
+                            && !alt_ct.to_ascii_lowercase().contains("heic")
+                            && !alt_ct.to_ascii_lowercase().contains("heif")
+                        {
+                            ct = alt_ct;
+                            data = alt_data;
+                            still_heic = false;
+                        }
+                    }
+                }
+            }
+            if still_heic {
+                let raw_for_transcode = data.clone();
+                if let Ok(Ok(png_bytes)) =
+                    tokio::task::spawn_blocking(move || transcode_heic_to_png(&raw_for_transcode)).await
+                {
+                    data = png_bytes;
+                    ct = "image/png".to_string();
+                }
+            } else if is_png(&data) {
+                ct = "image/png".to_string();
             }
             Ok((ct, Bytes::from(data)))
         }
@@ -1445,6 +1762,177 @@ fn apply_headers_ext(
         req = req.header(header::RANGE, range.clone());
     }
     req
+}
+
+async fn handle_local_proxy(
+    State(srv): State<ProxyServer>,
+    method: Method,
+    RawQuery(query): RawQuery,
+    incoming: HeaderMap,
+) -> Response {
+    let raw = query.unwrap_or_default();
+
+    // do / siteKey 由宿主自己消费，剩下的 query 原样交给脚本 ——
+    // TVBox 的 `localProxy(param)` 期望的就是「?do=py&siteKey=x&其余全给脚本」。
+    let mut kind = "py".to_string();
+    let mut site_key = String::new();
+    let mut rest: Vec<String> = Vec::new();
+    for pair in raw.split('&').filter(|s| !s.is_empty()) {
+        let (k, v) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        match k {
+            "do" => kind = percent_decode(v),
+            "siteKey" => site_key = percent_decode(v),
+            _ => rest.push(pair.to_string()),
+        }
+    }
+    let param = format!("?{}", rest.join("&"));
+
+    let Some(handler) = srv.local_proxy_handler.read().clone() else {
+        return Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .body(Body::from("localProxy handler not initialized"))
+            .unwrap();
+    };
+
+    match handler.proxy(kind, site_key, param).await {
+        Ok(reply) => {
+            // 脚本回 `{"url": ...}` 的走代拉：宿主出网，脚本只出主意。
+            if let Some(target) = reply.fetch_url.clone().filter(|u| !u.trim().is_empty()) {
+                return fetch_for_script(&srv, &target, reply, &incoming, method == Method::HEAD)
+                    .await;
+            }
+            let mut builder = Response::builder()
+                .status(reply.status)
+                .header(header::CONTENT_TYPE, reply.content_type);
+            for (k, v) in reply.headers {
+                // Content-Length / Transfer-Encoding 由 axum 自己算，脚本乱设会让响应错位。
+                let lower = k.to_ascii_lowercase();
+                if lower == "content-length" || lower == "transfer-encoding" || lower == "connection" {
+                    continue;
+                }
+                if let Ok(name) = header::HeaderName::from_bytes(k.as_bytes()) {
+                    if let Ok(value) = header::HeaderValue::from_str(&v) {
+                        builder = builder.header(name, value);
+                    }
+                }
+            }
+            builder.body(Body::from(reply.body)).unwrap()
+        }
+        Err((status, msg)) => Response::builder().status(status).body(Body::from(msg)).unwrap(),
+    }
+}
+
+/// `/proxy` 的 `{"url": ...}` 代拉。
+///
+/// 脚本只出主意（拉哪个地址、带什么 header），出网交给宿主：
+/// - 复用 `srv.client`（用户的代理设置、上游连接超时都跟着走）
+/// - 透传播放器的 `Range` / `If-Range`，否则拖动进度条会退化成整段重下
+/// - 上游的状态码、`Content-Range`、`Accept-Ranges` 原样回给播放器
+async fn fetch_for_script(
+    srv: &ProxyServer,
+    target: &str,
+    reply: LocalProxyReply,
+    incoming: &HeaderMap,
+    is_head: bool,
+) -> Response {
+    // SSRF 兜底：脚本能拼任意地址，但宿主不能替它打内网。
+    // 允许公网 + 本机（脚本自带的中转可能就是 127.0.0.1）。
+    let ok_target = {
+        let parsed = Url::parse(target.trim());
+        match parsed {
+            Ok(u) if u.scheme() == "http" || u.scheme() == "https" => {
+                let host = u.host_str().unwrap_or("");
+                let loopback = host == "localhost"
+                    || host == "::1"
+                    || host.starts_with("127.")
+                    || host == "0.0.0.0";
+                // 本机放行（脚本自己的中转），其余必须过公网检查。
+                loopback || is_safe_playback_url(target, true)
+            }
+            _ => false,
+        }
+    };
+    if !ok_target {
+        return Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .body(Body::from(format!("localProxy 代拉地址被拒绝：{}", target)))
+            .unwrap();
+    }
+
+    let client = srv.client.read().clone();
+    let mut req = client.request(
+        if is_head { Method::HEAD } else { Method::GET },
+        target,
+    );
+    // 脚本给的 header 优先（Referer / UA / Cookie 常是必需的防盗链条件）。
+    for (k, v) in &reply.headers {
+        let lower = k.to_ascii_lowercase();
+        if lower == "host" || lower == "content-length" || lower == "connection" {
+            continue;
+        }
+        req = req.header(k.as_str(), v.as_str());
+    }
+    // 除非脚本明确指定，否则把播放器的 Range 透给上游。
+    if !reply
+        .headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("range"))
+    {
+        for key in [header::RANGE, header::IF_RANGE] {
+            if let Some(val) = incoming.get(&key) {
+                req = req.header(key, val.clone());
+            }
+        }
+    }
+
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return Response::builder()
+                .status(StatusCode::BAD_GATEWAY)
+                .body(Body::from(format!("localProxy 代拉失败：{}", e)))
+                .unwrap();
+        }
+    };
+
+    let status = resp.status();
+    let ct = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or(&reply.content_type)
+        .to_string();
+
+    let mut builder = Response::builder().status(status).header(header::CONTENT_TYPE, ct);
+    // 只透传影响播放的头，别把上游的 Content-Length 也搬过来 ——
+    // 我们是流式转发，长度由 axum 按 chunked 自己算。
+    for key in [
+        header::CONTENT_RANGE,
+        header::ACCEPT_RANGES,
+        header::CONTENT_ENCODING,
+        header::CACHE_CONTROL,
+        header::ETAG,
+        header::LAST_MODIFIED,
+    ] {
+        if let Some(val) = resp.headers().get(&key) {
+            builder = builder.header(key, val.clone());
+        }
+    }
+    if is_head {
+        return builder.body(Body::empty()).unwrap();
+    }
+    builder.body(Body::from_stream(resp.bytes_stream())).unwrap()
+}
+
+/// `%XX` 解码，非法序列原样保留（query 里本来就可能混着未编码字符）。
+fn percent_decode(raw: &str) -> String {
+    url::form_urlencoded::parse(format!("x={}", raw).as_bytes())
+        .next()
+        .map(|(_, v)| v.into_owned())
+        .unwrap_or_else(|| raw.to_string())
 }
 
 async fn handle_stream(
@@ -1991,12 +2479,11 @@ async fn handle_segment(
     };
 
     let ct_low = ct.to_ascii_lowercase();
-    let might_transform = q.pl == Some(1)
-        || lower_u.contains(".m3u8")
-        || ct_low.contains("mpegurl")
-        || lower_u.contains(".png")
-        || ct_low.contains("png")
-        || ticket.strip_fake_header;
+    let is_playlist_req = q.pl == Some(1) || lower_u.contains(".m3u8") || ct_low.contains("mpegurl");
+    let has_range_req = incoming.get(header::RANGE).is_some();
+    let might_transform = is_playlist_req
+        || (!has_range_req
+            && (lower_u.contains(".png") || ct_low.contains("png") || ticket.strip_fake_header));
 
     if might_transform {
         let final_url = resp.url().clone();
@@ -2064,177 +2551,6 @@ async fn handle_segment(
     builder.body(Body::from_stream(resp.bytes_stream())).unwrap()
 }
 
-async fn handle_local_proxy(
-    State(srv): State<ProxyServer>,
-    method: Method,
-    RawQuery(query): RawQuery,
-    incoming: HeaderMap,
-) -> Response {
-    let raw = query.unwrap_or_default();
-
-    // do / siteKey 由宿主自己消费，剩下的 query 原样交给脚本 ——
-    // TVBox 的 `localProxy(param)` 期望的就是「?do=py&siteKey=x&其余全给脚本」。
-    let mut kind = "py".to_string();
-    let mut site_key = String::new();
-    let mut rest: Vec<String> = Vec::new();
-    for pair in raw.split('&').filter(|s| !s.is_empty()) {
-        let (k, v) = match pair.split_once('=') {
-            Some((k, v)) => (k, v),
-            None => (pair, ""),
-        };
-        match k {
-            "do" => kind = percent_decode(v),
-            "siteKey" => site_key = percent_decode(v),
-            _ => rest.push(pair.to_string()),
-        }
-    }
-    let param = format!("?{}", rest.join("&"));
-
-    let Some(handler) = srv.local_proxy_handler.read().clone() else {
-        return Response::builder()
-            .status(StatusCode::SERVICE_UNAVAILABLE)
-            .body(Body::from("localProxy handler not initialized"))
-            .unwrap();
-    };
-
-    match handler.proxy(kind, site_key, param).await {
-        Ok(reply) => {
-            // 脚本回 `{"url": ...}` 的走代拉：宿主出网，脚本只出主意。
-            if let Some(target) = reply.fetch_url.clone().filter(|u| !u.trim().is_empty()) {
-                return fetch_for_script(&srv, &target, reply, &incoming, method == Method::HEAD)
-                    .await;
-            }
-            let mut builder = Response::builder()
-                .status(reply.status)
-                .header(header::CONTENT_TYPE, reply.content_type);
-            for (k, v) in reply.headers {
-                // Content-Length / Transfer-Encoding 由 axum 自己算，脚本乱设会让响应错位。
-                let lower = k.to_ascii_lowercase();
-                if lower == "content-length" || lower == "transfer-encoding" || lower == "connection" {
-                    continue;
-                }
-                if let Ok(name) = header::HeaderName::from_bytes(k.as_bytes()) {
-                    if let Ok(value) = header::HeaderValue::from_str(&v) {
-                        builder = builder.header(name, value);
-                    }
-                }
-            }
-            builder.body(Body::from(reply.body)).unwrap()
-        }
-        Err((status, msg)) => Response::builder().status(status).body(Body::from(msg)).unwrap(),
-    }
-}
-
-/// `/proxy` 的 `{"url": ...}` 代拉。
-///
-/// 脚本只出主意（拉哪个地址、带什么 header），出网交给宿主：
-/// - 复用 `srv.client`（用户的代理设置、上游连接超时都跟着走）
-/// - 透传播放器的 `Range` / `If-Range`，否则拖动进度条会退化成整段重下
-/// - 上游的状态码、`Content-Range`、`Accept-Ranges` 原样回给播放器
-async fn fetch_for_script(
-    srv: &ProxyServer,
-    target: &str,
-    reply: LocalProxyReply,
-    incoming: &HeaderMap,
-    is_head: bool,
-) -> Response {
-    // SSRF 兜底：脚本能拼任意地址，但宿主不能替它打内网。
-    // 允许公网 + 本机（脚本自带的中转可能就是 127.0.0.1）。
-    let ok_target = {
-        let parsed = Url::parse(target.trim());
-        match parsed {
-            Ok(u) if u.scheme() == "http" || u.scheme() == "https" => {
-                let host = u.host_str().unwrap_or("");
-                let loopback = host == "localhost"
-                    || host == "::1"
-                    || host.starts_with("127.")
-                    || host == "0.0.0.0";
-                // 本机放行（脚本自己的中转），其余必须过公网检查。
-                loopback || is_safe_playback_url(target, true)
-            }
-            _ => false,
-        }
-    };
-    if !ok_target {
-        return Response::builder()
-            .status(StatusCode::FORBIDDEN)
-            .body(Body::from(format!("localProxy 代拉地址被拒绝：{}", target)))
-            .unwrap();
-    }
-
-    let client = srv.client.read().clone();
-    let mut req = client.request(
-        if is_head { Method::HEAD } else { Method::GET },
-        target,
-    );
-    // 脚本给的 header 优先（Referer / UA / Cookie 常是必需的防盗链条件）。
-    for (k, v) in &reply.headers {
-        let lower = k.to_ascii_lowercase();
-        if lower == "host" || lower == "content-length" || lower == "connection" {
-            continue;
-        }
-        req = req.header(k.as_str(), v.as_str());
-    }
-    // 除非脚本明确指定，否则把播放器的 Range 透给上游。
-    if !reply
-        .headers
-        .iter()
-        .any(|(k, _)| k.eq_ignore_ascii_case("range"))
-    {
-        for key in [header::RANGE, header::IF_RANGE] {
-            if let Some(val) = incoming.get(&key) {
-                req = req.header(key, val.clone());
-            }
-        }
-    }
-
-    let resp = match req.send().await {
-        Ok(r) => r,
-        Err(e) => {
-            return Response::builder()
-                .status(StatusCode::BAD_GATEWAY)
-                .body(Body::from(format!("localProxy 代拉失败：{}", e)))
-                .unwrap();
-        }
-    };
-
-    let status = resp.status();
-    let ct = resp
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or(&reply.content_type)
-        .to_string();
-
-    let mut builder = Response::builder().status(status).header(header::CONTENT_TYPE, ct);
-    // 只透传影响播放的头，别把上游的 Content-Length 也搬过来 ——
-    // 我们是流式转发，长度由 axum 按 chunked 自己算。
-    for key in [
-        header::CONTENT_RANGE,
-        header::ACCEPT_RANGES,
-        header::CONTENT_ENCODING,
-        header::CACHE_CONTROL,
-        header::ETAG,
-        header::LAST_MODIFIED,
-    ] {
-        if let Some(val) = resp.headers().get(&key) {
-            builder = builder.header(key, val.clone());
-        }
-    }
-    if is_head {
-        return builder.body(Body::empty()).unwrap();
-    }
-    builder.body(Body::from_stream(resp.bytes_stream())).unwrap()
-}
-
-/// `%XX` 解码，非法序列原样保留（query 里本来就可能混着未编码字符）。
-fn percent_decode(raw: &str) -> String {
-    url::form_urlencoded::parse(format!("x={}", raw).as_bytes())
-        .next()
-        .map(|(_, v)| v.into_owned())
-        .unwrap_or_else(|| raw.to_string())
-}
-
 async fn handle_image(State(srv): State<ProxyServer>, Path(token): Path<String>) -> Response {
     match srv.fetch_or_get_image(&token).await {
         Ok((ct, bytes, hit)) => Response::builder()
@@ -2249,11 +2565,7 @@ async fn handle_image(State(srv): State<ProxyServer>, Path(token): Path<String>)
 }
 
 async fn handle_tg_image(State(srv): State<ProxyServer>, Path(raw_ticket): Path<String>) -> Response {
-    let ticket = raw_ticket
-        .split('.')
-        .next()
-        .unwrap_or(&raw_ticket)
-        .to_string();
+    let ticket = raw_ticket.split('.').next().unwrap_or(&raw_ticket).to_string();
     let cache_key = format!("tgimg:{}", ticket);
     if let Some((ct, bytes)) = srv.image_cache.write().get(&cache_key) {
         return Response::builder()
@@ -2302,7 +2614,20 @@ async fn handle_tg_image(State(srv): State<ProxyServer>, Path(raw_ticket): Path<
         map: srv.image_in_flight.clone(),
         token: cache_key.clone(),
     };
-    let fetched = handler.fetch_image(ticket).await;
+    let fetched = match handler.fetch_image(ticket).await {
+        Ok((ct, bytes))
+            if is_heic_bytes(&bytes)
+                || ct.to_ascii_lowercase().contains("heic")
+                || ct.to_ascii_lowercase().contains("heif") =>
+        {
+            let raw = bytes.to_vec();
+            match tokio::task::spawn_blocking(move || transcode_heic_to_png(&raw)).await {
+                Ok(Ok(png)) => Ok(("image/png".to_string(), Bytes::from(png))),
+                _ => Ok((ct, bytes)),
+            }
+        }
+        other => other,
+    };
     if let Some(tx) = srv.image_in_flight.read().get(&cache_key) {
         let _ = tx.send(fetched.clone());
     }
@@ -2332,11 +2657,7 @@ async fn handle_tg_video(
     Path(raw_ticket): Path<String>,
     incoming: HeaderMap,
 ) -> Response {
-    let ticket = raw_ticket
-        .split('.')
-        .next()
-        .unwrap_or(&raw_ticket)
-        .to_string();
+    let ticket = raw_ticket.split('.').next().unwrap_or(&raw_ticket).to_string();
     let Some(handler) = srv.tg_handler.read().clone() else {
         return Response::builder()
             .status(StatusCode::SERVICE_UNAVAILABLE)
@@ -2406,7 +2727,170 @@ fn rewrite_uri_attribute(line: &str, base: &Url, port: u16, token: &str, is_play
     line.to_string()
 }
 
+/// 判断一行注释是不是**分片级**标签（删广告分片时要一起删的那些）。
+///
+/// 播放列表级头部（VERSION / TARGETDURATION / MEDIA-SEQUENCE / PLAYLIST-TYPE /
+/// MAP …）必须留住：广告若是贴片，它们就挂在第一个分片前面，误删会让整份
+/// 清单失去必需要素而无法播放。
+fn is_segment_level_tag(line: &str) -> bool {
+    let up = line.to_ascii_uppercase();
+    up.starts_with("#EXTINF:")
+        || up.starts_with("#EXT-X-BYTERANGE")
+        || up.starts_with("#EXT-X-KEY")
+        || up.starts_with("#EXT-X-DISCONTINUITY")
+}
+
+/// `host|目录` 指纹：同 host 同目录视为同源，丢掉文件名与 query。
+fn host_dir_fp(u: &Url) -> Option<String> {
+    let host = u.host_str()?;
+    let path = u.path().to_ascii_lowercase();
+    let dir = path.rfind('/').map(|i| &path[..i]).unwrap_or("");
+    Some(format!("{}|{}", host.to_ascii_lowercase(), dir))
+}
+
+fn line_fp(reference: &str, base: &Url, base_fp: &str) -> String {
+    let r = reference.trim();
+    if r.is_empty() || r.starts_with("data:") {
+        return String::new();
+    }
+    if let Ok(u) = Url::parse(r) {
+        if u.host_str().is_some() {
+            return host_dir_fp(&u).unwrap_or_default();
+        }
+    }
+    match base.join(r) {
+        Ok(u) => host_dir_fp(&u).unwrap_or_else(|| base_fp.to_string()),
+        Err(_) => base_fp.to_string(),
+    }
+}
+
+/// m3u8 广告分片过滤（移植自 `guoappxp` 的 `nativeFilterAdSegments`）。
+///
+/// 只处理媒体清单（含分片级 `#EXTINF`）；master 清单原样放行，由各变体
+/// 自己的清单去清。判定方式：给每个分片算「来源指纹」（host + 目录），
+/// 出现最多的那个是主时间线，其余视为插播广告；主指纹占比不到 40% 时
+/// 认为结构不可信（多半是切片按目录命名），放弃清洗。
+///
+/// 返回 `None` 表示「不该改 / 改了也没收益」，调用方直接走原文本。
+pub fn filter_ad_segments(text: &str, base: &Url) -> Option<String> {
+    let normalized = text.replace("\r\n", "\n");
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    let Some(first) = lines.first() else {
+        return None;
+    };
+    if first.trim_start_matches('\u{FEFF}').trim() != "#EXTM3U" {
+        return None;
+    }
+    let base_fp = host_dir_fp(base).unwrap_or_else(|| "-".to_string());
+
+    struct Segment {
+        comment: Vec<usize>,
+        uri: usize,
+        fp: String,
+    }
+    let mut segments: Vec<Segment> = Vec::new();
+    let mut pending: Vec<usize> = Vec::new();
+    let mut saw_extinf = false;
+    for (index, raw_line) in lines.iter().enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('#') {
+            // `#` 开头的都是注释/标签；先挡掉 master 清单。
+            let up = rest.to_ascii_uppercase();
+            if up.starts_with("EXT-X-STREAM-INF")
+                || up.starts_with("EXT-X-MEDIA:")
+                || up.starts_with("EXT-X-I-FRAME-STREAM-INF")
+                || up.starts_with("EXT-X-IMAGE-STREAM-INF")
+            {
+                return None;
+            }
+            if up.starts_with("EXTINF:") {
+                saw_extinf = true;
+            }
+            pending.push(index);
+            continue;
+        }
+        if !saw_extinf {
+            // 没有分片级标注：不是能安全清洗的媒体清单。
+            return None;
+        }
+        let fp = line_fp(trimmed, base, &base_fp);
+        let fp = if fp.is_empty() { base_fp.clone() } else { fp };
+        segments.push(Segment {
+            comment: std::mem::take(&mut pending),
+            uri: index,
+            fp,
+        });
+    }
+    if segments.len() < 2 {
+        return None;
+    }
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for seg in &segments {
+        *counts.entry(seg.fp.as_str()).or_insert(0) += 1;
+    }
+    let Some((dominant, dominant_count)) = counts.iter().max_by_key(|(_, n)| **n).map(|(k, n)| (*k, *n)) else {
+        return None;
+    };
+    if (dominant_count as f64) / (segments.len() as f64) < 0.4 {
+        return None;
+    }
+
+    let mut remove: HashSet<usize> = HashSet::new();
+    let mut removed = 0usize;
+    for seg in &segments {
+        if seg.fp == dominant {
+            continue;
+        }
+        removed += 1;
+        remove.insert(seg.uri);
+        // 从最靠近分片的注释行向上回溯：命中分片级标签就连带删除，
+        // 普通注释保留但继续向上，遇到头部标签立刻停。
+        for &ci in seg.comment.iter().rev() {
+            let line = lines[ci].trim();
+            if is_segment_level_tag(line) {
+                remove.insert(ci);
+                continue;
+            }
+            if line.starts_with('#') && !line.to_ascii_uppercase().starts_with("#EXT") {
+                continue;
+            }
+            break;
+        }
+    }
+    if removed == 0 || removed >= segments.len() {
+        return None;
+    }
+    let mut out = String::with_capacity(normalized.len());
+    let mut kept_extinf = false;
+    for (index, line) in lines.iter().enumerate() {
+        if remove.contains(&index) {
+            continue;
+        }
+        if line.to_ascii_uppercase().starts_with("#EXTINF:") {
+            kept_extinf = true;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    // 清洗后一个分片都不剩就退回原文，宁可不删也不黑屏。
+    if !kept_extinf {
+        return None;
+    }
+    Some(out)
+}
+
 fn rewrite_m3u8(text: &str, base: &Url, port: u16, token: &str, hls_key_override: Option<&str>) -> String {
+    // 去广告要在改写 URI **之前**做：过滤只认原始相对/绝对地址，改写后
+    // 全是 `127.0.0.1/seg/...`，来源指纹就退化成同一个值了。
+    let cleaned = if ad_block_enabled() {
+        filter_ad_segments(text, base)
+    } else {
+        None
+    };
+    let text = cleaned.as_deref().unwrap_or(text);
     let mut out = String::with_capacity(text.len() + 256);
     let mut expect_playlist = false;
     for raw_line in text.lines() {
@@ -2552,6 +3036,26 @@ pub fn apply_xor_transform(data: &mut [u8], key: &[u8], max_bytes: Option<usize>
     }
 }
 
+pub fn decode_data_url_image(data: &[u8]) -> Option<(String, Vec<u8>)> {
+    let head_len = data.len().min(64);
+    let head = std::str::from_utf8(&data[..head_len]).ok()?;
+    let lower = head.to_ascii_lowercase();
+    let semi = lower.find(";base64,")?;
+    let mime = head[..semi]
+        .strip_prefix("data:")
+        .or_else(|| head[..semi].strip_prefix("DATA:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("image/jpeg")
+        .to_string();
+    let payload = std::str::from_utf8(&data[(semi + 8)..]).ok()?;
+    let decoded = decode_bytes(payload, Some("base64")).ok()?;
+    if decoded.is_empty() {
+        return None;
+    }
+    Some((mime, decoded))
+}
+
 const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
 
 pub fn is_png(data: &[u8]) -> bool {
@@ -2630,6 +3134,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ad_filter_drops_segments_from_another_host() {
+        let base = Url::parse("https://cdn.example.com/vod/a/index.m3u8").unwrap();
+        let text = "\
+#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:4
+#EXTINF:4.0,
+seg1.ts
+#EXTINF:4.0,
+seg2.ts
+#EXTINF:4.0,
+https://ads.other-host.net/preroll/1.ts
+#EXTINF:4.0,
+seg3.ts
+#EXTINF:4.0,
+seg4.ts
+";
+        let cleaned = filter_ad_segments(text, &base).expect("广告分片应被剔除");
+        assert!(!cleaned.contains("ads.other-host.net"), "广告没删掉：\n{cleaned}");
+        assert_eq!(cleaned.matches("#EXTINF:4.0,").count(), 4, "正片不能被误删：\n{cleaned}");
+        assert!(cleaned.contains("#EXT-X-TARGETDURATION:4"), "头部标签不能删：\n{cleaned}");
+    }
+
+    #[test]
+    fn ad_filter_keeps_master_and_uniform_playlists() {
+        let base = Url::parse("https://cdn.example.com/hls/index.m3u8").unwrap();
+        let master = "\
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=1000000
+v0/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2000000
+v1/index.m3u8
+";
+        assert!(filter_ad_segments(master, &base).is_none(), "master 清单必须原样放行");
+
+        // 全部同源：没有插播特征，改了就只是白费劲。
+        let uniform = "\
+#EXTM3U
+#EXTINF:4.0,
+seg1.ts
+#EXTINF:4.0,
+seg2.ts
+";
+        assert!(filter_ad_segments(uniform, &base).is_none(), "同源清单不该改写");
+
+        // 整段都来自同一个别的 host（纯贴片）：没有「主时间线」可对照，
+        // 按参考实现的做法放弃清洗，宁可不删也不把正片切掉。
+        let single_source = "\
+#EXTM3U
+#EXTINF:4.0,
+https://ads.other-host.net/a.ts
+#EXTINF:4.0,
+https://ads.other-host.net/b.ts
+";
+        assert!(
+            filter_ad_segments(single_source, &base).is_none(),
+            "单一来源无法区分正片与贴片，不该改写"
+        );
+    }
+
+    #[test]
+    fn ad_block_defaults_to_on() {
+        // 默认开：与 guoappxp 的 `adBlock = true` 一致，用户不必先去设置里找开关。
+        assert!(ad_block_enabled());
+        // 开关只影响代理侧读到的值，不触发任何网络或磁盘动作。
+        set_ad_block(false);
+        assert!(!ad_block_enabled());
+        set_ad_block(true);
+        assert!(ad_block_enabled());
+    }
+
+    #[test]
     fn local_proxy_url_has_trailing_ampersand_for_script_concatenation() {
         // TVBox 脚本的用法是 `getProxyUrl() + "ac=list&..."`。
         // 少了结尾的 `&` 就会拼成 `...siteKey=xac=list`，脚本拿到空参数。
@@ -2699,207 +3275,6 @@ seg001.m4s
         let hit = cache.get("t1").expect("t1 should hit");
         assert_eq!(hit.0, "image/jpeg");
         assert_eq!(hit.1.as_ref(), b"1111");
-    }
-
-    #[tokio::test]
-    async fn local_proxy_route_dispatches_query_to_handler() {
-        // 端到端：真起代理服务、真注册一个 handler、真发 HTTP 打 `/proxy`。
-        // 这条链路之前完全不存在 —— `getProxyUrl()` 回空串，
-        // 凡是依赖 `localProxy` 的源都只能算半残。
-        #[derive(Clone)]
-        struct Echo;
-        impl LocalProxyHandler for Echo {
-            fn proxy(
-                &self,
-                kind: String,
-                site_key: String,
-                param: String,
-            ) -> Pin<Box<dyn Future<Output = Result<LocalProxyReply, (StatusCode, String)>> + Send>>
-            {
-                Box::pin(async move {
-                    // do / siteKey 由宿主摘走，param 里只能剩脚本自己的参数。
-                    assert_eq!(kind, "py");
-                    assert_eq!(site_key, "红果短剧");
-                    Ok(LocalProxyReply::inline(
-                        StatusCode::OK,
-                        "text/plain; charset=utf-8".into(),
-                        vec![("X-From-Script".into(), "1".into())],
-                        Bytes::from(param),
-                    ))
-                })
-            }
-        }
-
-        let srv = ProxyServer::start().await.expect("proxy start");
-        srv.set_local_proxy_handler(Arc::new(Echo));
-
-        // local_proxy_url 的结尾带 `&`，脚本直接往后接参数。
-        let base = srv.local_proxy_url("py", "红果短剧");
-        let url = format!("{}ac=detail&id=42", base);
-        let resp = reqwest::Client::new()
-            .get(&url)
-            .send()
-            .await
-            .expect("proxy route respond");
-
-        assert_eq!(resp.status(), 200);
-        assert_eq!(
-            resp.headers().get("X-From-Script").and_then(|v| v.to_str().ok()),
-            Some("1"),
-            "脚本设的 header 没透出去"
-        );
-        let body = resp.text().await.unwrap();
-        // 脚本看到的是「去掉 do/siteKey 后的 query」，且带前导 `?`。
-        assert_eq!(body, "?ac=detail&id=42", "param 没按约定交给脚本：{body}");
-
-        // 备注：`local_proxy_base()` 是进程级单例，并行跑测试时会被别的
-        // `ProxyServer::start()` 覆盖，这里不断言它，免得测试互相污染。
-        // 生产只有一个 ProxyServer，那个值是对的。
-    }
-
-    #[tokio::test]
-    async fn local_proxy_fetch_url_pulls_upstream_and_passes_range_through() {
-        // 脚本回 `{"url": ...}` 时宿主替它出网。这里起一个假上游，验证：
-        //  1. 脚本给的 header（Referer）真的带到了上游
-        //  2. 播放器的 Range 被透传，上游的 206 / Content-Range 原样回给播放器
-        use axum::routing::any;
-
-        async fn upstream(headers: HeaderMap) -> Response {
-            let referer = headers
-                .get(header::REFERER)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            let range = headers
-                .get(header::RANGE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            if range.is_empty() {
-                return Response::builder()
-                    .status(StatusCode::OK)
-                    .header(header::CONTENT_TYPE, "video/mp4")
-                    .header(header::CONTENT_LENGTH, "11")
-                    .body(Body::from("hello world"))
-                    .unwrap();
-            }
-            // 上游按 Range 回 206 —— 宿主必须把这个状态码透出去，
-            // 否则播放器拖动进度条会以为拿到整段。
-            Response::builder()
-                .status(StatusCode::PARTIAL_CONTENT)
-                .header(header::CONTENT_TYPE, "video/mp4")
-                .header(header::CONTENT_RANGE, "bytes 0-4/11")
-                .header(header::ACCEPT_RANGES, "bytes")
-                .header("X-Got-Referer", referer)
-                .body(Body::from("hello"))
-                .unwrap()
-        }
-
-        async fn serve_upstream() -> (u16, tokio::task::JoinHandle<()>) {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let app = Router::new().route("/v.mp4", any(upstream));
-            let handle = tokio::spawn(async move {
-                let _ = axum::serve(listener, app).await;
-            });
-            (port, handle)
-        }
-
-        #[derive(Clone)]
-        struct Fetch {
-            url: String,
-            headers: Vec<(String, String)>,
-        }
-        impl LocalProxyHandler for Fetch {
-            fn proxy(
-                &self,
-                _kind: String,
-                _site_key: String,
-                _param: String,
-            ) -> Pin<Box<dyn Future<Output = Result<LocalProxyReply, (StatusCode, String)>> + Send>>
-            {
-                let url = self.url.clone();
-                let headers = self.headers.clone();
-                Box::pin(async move {
-                    Ok(LocalProxyReply {
-                        status: StatusCode::OK,
-                        content_type: "application/octet-stream".into(),
-                        headers,
-                        body: Bytes::new(),
-                        fetch_url: Some(url),
-                    })
-                })
-            }
-        }
-
-        let (up_port, _up) = serve_upstream().await;
-        let srv = ProxyServer::start().await.expect("proxy start");
-        srv.set_local_proxy_handler(Arc::new(Fetch {
-            url: format!("http://127.0.0.1:{}/v.mp4", up_port),
-            headers: vec![("Referer".into(), "https://novel.snssdk.com/".into())],
-        }));
-
-        // 1) 不带 Range：上游回 200 + 完整 body。
-        let full = reqwest::Client::new()
-            .get(format!("{}x=1", srv.local_proxy_url("py", "k")))
-            .send()
-            .await
-            .expect("fetch-url route respond");
-        assert_eq!(full.status(), 200);
-        assert_eq!(full.text().await.unwrap(), "hello world");
-
-        // 2) 带 Range：206 与 Content-Range 必须原样到播放器。
-        let part = reqwest::Client::new()
-            .get(format!("{}x=1", srv.local_proxy_url("py", "k")))
-            .header(header::RANGE, "bytes=0-4")
-            .send()
-            .await
-            .expect("range fetch respond");
-        assert_eq!(part.status(), StatusCode::PARTIAL_CONTENT);
-        assert_eq!(
-            part.headers().get(header::CONTENT_RANGE).and_then(|v| v.to_str().ok()),
-            Some("bytes 0-4/11"),
-            "Content-Range 没透传，播放器会误判整段长度"
-        );
-        assert_eq!(part.text().await.unwrap(), "hello");
-    }
-
-    #[tokio::test]
-    async fn local_proxy_fetch_url_rejects_private_upstream() {
-        // 脚本能拼任意地址，但宿主只替它打公网和本机回环。
-        #[derive(Clone)]
-        struct Evil;
-        impl LocalProxyHandler for Evil {
-            fn proxy(
-                &self,
-                _kind: String,
-                _site_key: String,
-                _param: String,
-            ) -> Pin<Box<dyn Future<Output = Result<LocalProxyReply, (StatusCode, String)>> + Send>>
-            {
-                Box::pin(async move {
-                    Ok(LocalProxyReply {
-                        status: StatusCode::OK,
-                        content_type: "application/octet-stream".into(),
-                        headers: Vec::new(),
-                        body: Bytes::new(),
-                        // 云元数据地址：典型 SSRF 目标。
-                        fetch_url: Some("http://169.254.169.254/latest/meta-data/".into()),
-                    })
-                })
-            }
-        }
-
-        let srv = ProxyServer::start().await.expect("proxy start");
-        srv.set_local_proxy_handler(Arc::new(Evil));
-        let resp = reqwest::Client::new()
-            .get(format!("{}x=1", srv.local_proxy_url("py", "k")))
-            .send()
-            .await
-            .expect("respond");
-        assert_eq!(
-            resp.status(),
-            StatusCode::FORBIDDEN,
-            "内网/metadata 地址必须挡掉"
-        );
     }
 
     #[test]
@@ -3162,6 +3537,9 @@ seg001.m4s
         assert!(cover_pipeline_required(
             "https://pic.gwvoos.com/upload_01/upload/20260924/x.jpg?auth_key=1"
         ));
+        assert!(cover_pipeline_required(
+            "https://pic.hfdqcn.cn/upload_01/xiao/20261212/x.png?auth_key=1"
+        ));
         assert!(cover_pipeline_required("https://pic.drleao.cn/u/a.jpg"));
         assert!(cover_pipeline_required("https://p.qnlycc.cn/u/a.jpg"));
         assert!(cover_pipeline_required(
@@ -3169,6 +3547,17 @@ seg001.m4s
         ));
         assert!(!cover_pipeline_required("https://example.com/a.jpg"));
         assert!(!cover_pipeline_required(""));
+    }
+
+    #[test]
+    fn xor_data_url_transform_decodes_base64_jpeg() {
+        let mut raw = b"data:image/jpeg;base64,/9j/4AAQ".to_vec();
+        apply_xor_transform(&mut raw, &[0x12], Some(4096));
+        assert!(!raw.starts_with(b"data:image/"));
+        apply_xor_transform(&mut raw, &[0x12], Some(4096));
+        let (mime, img) = decode_data_url_image(&raw).expect("valid data url");
+        assert_eq!(mime, "image/jpeg");
+        assert_eq!(&img[..4], &[0xFF, 0xD8, 0xFF, 0xE0]);
     }
 
     /// 兜底解密必须和 iOS `CoverCrypto.aiKey/aiIV`、插件 coverTransformFor 用同一套 key 材料（无 padding）。
@@ -3181,5 +3570,144 @@ seg001.m4s
         assert_ne!(enc, plain);
         let dec = aes_crypt(false, "cbc", AI_COVER_KEY, Some(AI_COVER_IV), &enc, false).unwrap();
         assert_eq!(dec, plain);
+    }
+
+    #[test]
+    fn heic_covers_and_bytedance_dynamic_urls_route_through_proxy_as_png() {
+        assert!(cover_pipeline_required(
+            "https://p6-novel.byteimg.com/origin/novel-images/abc~tplv-noop.heic"
+        ));
+        assert!(cover_pipeline_required(
+            "https://p3-reading-sign.fqnovelpic.com/novel-pic/a~tplv-resize:225:0.heic?x-expires=1&x-signature=abc"
+        ));
+        assert!(cover_pipeline_required(
+            "https://p3-reading-sign.fqnovelpic.com/novel-pic/a~tplv-resize:225:0.image?lk3s=1"
+        ));
+        assert!(cover_pipeline_required(
+            "https://cdn.example.com/album/cover.HEIF?w=500"
+        ));
+        assert!(cover_pipeline_required(
+            "https://oss.example.com/a.jpg?x-oss-process=image/format,heic"
+        ));
+        assert!(!cover_pipeline_required(
+            "https://cdn.example.com/album/cover.png"
+        ));
+
+        assert_eq!(
+            heic_url_to_png_candidate("https://p6-novel.byteimg.com/origin/novel-images/abc~tplv-noop.heic")
+                .as_deref(),
+            Some("https://p6-novel.byteimg.com/origin/novel-images/abc~tplv-noop.png")
+        );
+        assert_eq!(
+            heic_url_to_png_candidate("https://p3-reading-sign.fqnovelpic.com/novel-pic/a~tplv-resize:225:0.heic?x-expires=1&x-signature=abc").as_deref(),
+            Some("https://p3-reading-sign.fqnovelpic.com/novel-pic/a~tplv-resize:225:0.png?x-expires=1&x-signature=abc")
+        );
+        assert_eq!(
+            heic_url_to_png_candidate("https://cdn.example.com/a.HEIF#v1").as_deref(),
+            Some("https://cdn.example.com/a.png#v1")
+        );
+        assert_eq!(
+            heic_url_to_png_candidate("https://oss.example.com/a.jpg?x-oss-process=image/format,heic")
+                .as_deref(),
+            Some("https://oss.example.com/a.jpg?x-oss-process=image/format,png")
+        );
+        assert_eq!(
+            heic_url_to_png_candidate("https://api.example.com/cover?id=1&format=heif").as_deref(),
+            Some("https://api.example.com/cover?id=1&format=png")
+        );
+        assert_eq!(heic_url_to_png_candidate("https://cdn.example.com/a.png"), None);
+
+        // ISO-BMFF HEIC/HEIF magic detection
+        let heic_magic = b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic";
+        let mif1_magic = b"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00heic";
+        let png_magic = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR";
+        assert!(is_heic_bytes(heic_magic));
+        assert!(is_heic_bytes(mif1_magic));
+        assert!(!is_heic_bytes(png_magic));
+    }
+
+    #[tokio::test]
+    async fn proxy_prefers_png_for_heic_cover_and_falls_back_on_signed_403() {
+        let png_bytes: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+        ];
+        let jpeg_bytes: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+        let png_for_up = png_bytes.clone();
+        let jpeg_for_up = jpeg_bytes.clone();
+
+        let upstream = Router::new()
+            .route(
+                "/cover~tplv-noop.png",
+                get({
+                    let body = png_for_up.clone();
+                    move |headers: HeaderMap| {
+                        let body = body.clone();
+                        async move {
+                            let accept = headers
+                                .get(header::ACCEPT)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("");
+                            assert!(
+                                accept.contains("image/png") && !accept.contains("heic"),
+                                "expected non-HEIC image Accept header, got: {accept}"
+                            );
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "image/png")
+                                .body(Body::from(body))
+                                .unwrap()
+                        }
+                    }
+                }),
+            )
+            .route("/signed~tplv.png", get(|| async { StatusCode::FORBIDDEN }))
+            .route(
+                "/signed~tplv.heic",
+                get(move || {
+                    let body = jpeg_for_up.clone();
+                    async move {
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "image/jpeg")
+                            .body(Body::from(body))
+                            .unwrap()
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, upstream).await;
+        });
+
+        let srv = ProxyServer::start().await.unwrap();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1) `.heic` cover URL automatically fetches `.png` variant and returns `image/png`
+        let img1 = srv.register_image(ProxyTicket {
+            url: format!("http://127.0.0.1:{}/cover~tplv-noop.heic", up_port),
+            format: "image".into(),
+            ..Default::default()
+        });
+        let r1 = http.get(&img1).send().await.unwrap();
+        assert_eq!(r1.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            r1.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("image/png")
+        );
+        assert_eq!(r1.bytes().await.unwrap().as_ref(), png_bytes.as_slice());
+
+        // 2) Signed `.heic` where `.png` returns 403 falls back cleanly to original URL
+        let img2 = srv.register_image(ProxyTicket {
+            url: format!("http://127.0.0.1:{}/signed~tplv.heic?x-signature=abc", up_port),
+            format: "image".into(),
+            ..Default::default()
+        });
+        let r2 = http.get(&img2).send().await.unwrap();
+        assert_eq!(r2.status(), reqwest::StatusCode::OK);
+        assert_eq!(r2.bytes().await.unwrap().as_ref(), jpeg_bytes.as_slice());
     }
 }

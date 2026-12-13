@@ -1,9 +1,7 @@
-﻿param(
+param(
   [string]$OutDir = "",
   [string]$VersionLabel = "",
-  [switch]$SkipInstaller,
-  [switch]$SkipPython,
-  [switch]$SkipCompatSidecar
+  [switch]$SkipInstaller
 )
 
 $ErrorActionPreference = "Stop"
@@ -23,7 +21,7 @@ if ([string]::IsNullOrWhiteSpace($VersionLabel)) {
 }
 $VersionLabel = $VersionLabel.TrimStart('v')
 
-Write-Host "==> [1/7] Building Rust idj_core.dll (release)..."
+Write-Host "==> [1/4] Building Rust idj_core.dll (release)..."
 Push-Location (Join-Path $Root "rust")
 try {
   cargo test --locked
@@ -39,7 +37,7 @@ if (-not (Test-Path $DllSrc)) {
   throw "Expected Rust library not found at $DllSrc"
 }
 
-Write-Host "==> [2/7] Building Flutter Windows x64 release app..."
+Write-Host "==> [2/4] Building Flutter Windows x64 release app..."
 Push-Location $Root
 try {
   flutter pub get
@@ -68,164 +66,27 @@ if (-not (Test-Path $ExePath)) {
   throw "Expected executable not found at $ExePath"
 }
 
-Write-Host "==> [3/7] Staging idj_core.dll alongside iduanju_desktop.exe..."
+Write-Host "==> [3/4] Staging idj_core.dll alongside iduanju_desktop.exe..."
 Copy-Item -Path $DllSrc -Destination (Join-Path $ReleaseDir "idj_core.dll") -Force
-
-# py 沙箱的宿主运行时（python.exe + idj_py_host.py + 裁剪过的标准库）。
-# 没有它，py 源只能报 unsupported —— 那是一个合法状态，但必须由人明确选择
-# （-SkipPython），而不是因为下载失败就悄悄少一半功能。
-$PythonDir = Join-Path $ReleaseDir "python"
-if ($SkipPython) {
-  Write-Warning "==> [4/7] -SkipPython：本次构建不含 Python 运行时，py 源将报 unsupported"
-  if (Test-Path $PythonDir) { Remove-Item $PythonDir -Recurse -Force }
-} else {
-  Write-Host "==> [4/7] Staging Python runtime (python.exe + idj_py_host.py)..."
-  $BashCmd = Get-Command bash -ErrorAction SilentlyContinue
-  if (-not $BashCmd) {
-    throw "bash not found. Install Git for Windows (which provides bash) so scripts/fetch-desktop-python.sh can run, or pass -SkipPython to build without py support."
-  }
-  $RepoRoot = (Resolve-Path (Join-Path $Root "..")).Path
-  & $BashCmd.Source (Join-Path $RepoRoot "scripts/fetch-desktop-python.sh")
-  if ($LASTEXITCODE -ne 0) {
-    throw "scripts/fetch-desktop-python.sh failed with exit code $LASTEXITCODE; pass -SkipPython to build without py support"
-  }
-  $PythonSrc = Join-Path $RepoRoot "third_party\python-desktop"
-  if (-not (Test-Path -LiteralPath (Join-Path $PythonSrc "python.exe") -PathType Leaf)) {
-    throw "Expected bundled Python runtime not found at $PythonSrc\python.exe"
-  }
-  if (Test-Path $PythonDir) { Remove-Item $PythonDir -Recurse -Force }
-  Copy-Item -Path $PythonSrc -Destination $PythonDir -Recurse -Force
-  # TVBox py 脚本库 + requests/lxml/Crypto shim：py 源 `import requests` 靠它，
-  # 缺了就会 ModuleNotFoundError。放在 <Release>/tvbox-py，Rust 侧同名查找。
-  $TvboxPySrc = Join-Path $RepoRoot "shared\tvbox\py"
-  $TvboxPyDst = Join-Path $ReleaseDir "tvbox-py"
-  if (-not (Test-Path (Join-Path $TvboxPySrc "ios_site"))) {
-    throw "Expected TVBox py shim not found at $TvboxPySrc\ios_site"
-  }
-  if (Test-Path $TvboxPyDst) { Remove-Item $TvboxPyDst -Recurse -Force }
-  Copy-Item -Path $TvboxPySrc -Destination $TvboxPyDst -Recurse -Force
-}
-
-# XBPQ 源的原生执行层：guoappxp Go 侧车，单文件可执行程序。
-# 没有它，XBPQ 规则/订阅导入后能落库，但播放时报 E_SIDECAR_MISSING。
-# 与 python 一样，缺省必须带上；确实要出精简包时用 -SkipCompatSidecar 明确选择。
-$CompatDir = Join-Path $ReleaseDir "guoapp-compat"
-if ($SkipCompatSidecar) {
-  Write-Warning "==> [5/7] -SkipCompatSidecar：本次构建不含 XBPQ 侧车，XBPQ 源将报 E_SIDECAR_MISSING"
-  if (Test-Path $CompatDir) { Remove-Item $CompatDir -Recurse -Force }
-} else {
-  Write-Host "==> [5/7] Building guoappxp compat sidecar (idj-guoa-compat.exe)..."
-  $BashCmd2 = Get-Command bash -ErrorAction SilentlyContinue
-  if (-not $BashCmd2) {
-    throw "bash not found. Install Git for Windows (which provides bash) so scripts/fetch-compat-sidecar.sh can run, or pass -SkipCompatSidecar to build without XBPQ support."
-  }
-  $RepoRoot2 = (Resolve-Path (Join-Path $Root "..")).Path
-  $env:IDJ_COMPAT_OUT = Join-Path $RepoRoot2 "third_party\guoapp-compat"
-  & $BashCmd2.Source (Join-Path $RepoRoot2 "scripts/fetch-compat-sidecar.sh")
-  if ($LASTEXITCODE -ne 0) {
-    throw "scripts/fetch-compat-sidecar.sh failed with exit code $LASTEXITCODE; pass -SkipCompatSidecar to build without XBPQ support"
-  }
-  $SidecarSrc = Join-Path $env:IDJ_COMPAT_OUT "idj-guoa-compat.exe"
-  if (-not (Test-Path -LiteralPath $SidecarSrc -PathType Leaf)) {
-    throw "Expected compat sidecar not found at $SidecarSrc"
-  }
-  if (Test-Path $CompatDir) { Remove-Item $CompatDir -Recurse -Force }
-  New-Item -ItemType Directory -Force -Path $CompatDir | Out-Null
-  Copy-Item -Path $SidecarSrc -Destination (Join-Path $CompatDir "idj-guoa-compat.exe") -Force
-}
 
 # A successful build on a developer/CI machine can hide missing runtime files.
 # Reject incomplete portable bundles before publishing them to clean Windows PCs.
-#
-# 清单不再在这里手抄：scripts/release/stage_assets.py 从
-# desktop/windows/CMakeLists.txt 的 install(...) 解析出「便携包里该有什么」，
-# 与发布环节的 verify_windows 共用同一份定义。两边各写一份就会漂移
-# （历史上 APK 包名就是这样各改各的）。
-$RepoRootForMembers = (Resolve-Path (Join-Path $Root "..")).Path
-$StageAssets = Join-Path $RepoRootForMembers "scripts\release\stage_assets.py"
-if (-not (Test-Path -LiteralPath $StageAssets -PathType Leaf)) {
-  throw "Expected stage_assets.py not found at $StageAssets"
-}
-
-# Windows 上 python 可能是 py launcher 或 python3；逐个试。
-$PyCmd = $null
-foreach ($candidate in @("python", "python3", "py")) {
-  $found = Get-Command $candidate -ErrorAction SilentlyContinue
-  if ($found) { $PyCmd = $found.Source; break }
-}
-if (-not $PyCmd) {
-  throw "python not found. Install Python 3 (or add it to PATH) so stage_assets.py can supply the required-file list."
-}
-
-$MemberLines = & $PyCmd $StageAssets --print-windows-members
-if ($LASTEXITCODE -ne 0) {
-  throw "stage_assets.py --print-windows-members failed with exit code $LASTEXITCODE"
-}
-# 目录族带尾斜杠，只用作「该目录下必须有文件」的提示；具体文件已在上面列全。
-$RequiredFiles = @($MemberLines | Where-Object {
-  -not [string]::IsNullOrWhiteSpace($_) -and -not $_.TrimEnd().EndsWith("/")
-} | ForEach-Object { $_.Trim().Replace("/", "\") })
-if ($RequiredFiles.Count -eq 0) {
-  throw "stage_assets.py returned an empty required-file list; the CMake install parsing likely broke."
-}
-Write-Host "==> Required members from CMake install ($($RequiredFiles.Count) files)"
-
+$RequiredFiles = @(
+  "iduanju_desktop.exe",
+  "idj_core.dll",
+  "flutter_windows.dll",
+  "libmpv-2.dll",
+  "msvcp140.dll",
+  "vcruntime140.dll",
+  "vcruntime140_1.dll",
+  "data\icudtl.dat",
+  "data\app.so",
+  "data\flutter_assets\AssetManifest.bin"
+)
 foreach ($RequiredFile in $RequiredFiles) {
   if (-not (Test-Path -LiteralPath (Join-Path $ReleaseDir $RequiredFile) -PathType Leaf)) {
     throw "Portable Windows bundle is missing required file: $RequiredFile"
   }
-}
-
-# 归档前再确认一遍 python 运行时齐了：只拷了目录但少 python313.zip
-# 的表现是"应用能起、py 源全废"，比缺文件更难查。
-if (-not $SkipPython) {
-  $RequiredPythonFiles = @(
-    "python\python.exe",
-    "python\python313.zip",
-    "python\idj_py_host.py",
-    "python\BUNDLE.json"
-  )
-  foreach ($RequiredFile in $RequiredPythonFiles) {
-    if (-not (Test-Path -LiteralPath (Join-Path $ReleaseDir $RequiredFile) -PathType Leaf)) {
-      throw "Bundled Python runtime is incomplete, missing: $RequiredFile"
-    }
-  }
-  $RequiredShimFiles = @(
-    "tvbox-py\base\spider.py",
-    "tvbox-py\ios_site\requests\__init__.py",
-    "tvbox-py\ios_site\Crypto\Cipher\__init__.py"
-  )
-  foreach ($RequiredFile in $RequiredShimFiles) {
-    if (-not (Test-Path -LiteralPath (Join-Path $ReleaseDir $RequiredFile) -PathType Leaf)) {
-      throw "Bundled Python shim is incomplete, missing: $RequiredFile"
-    }
-  }
-}
-
-# 侧车少一个文件的表现是「XBPQ 源全部报 E_SIDECAR_MISSING」，同样要在归档前卡住。
-if (-not $SkipCompatSidecar) {
-  $RequiredSidecarFiles = @(
-    "guoapp-compat\idj-guoa-compat.exe"
-  )
-  foreach ($RequiredFile in $RequiredSidecarFiles) {
-    if (-not (Test-Path -LiteralPath (Join-Path $ReleaseDir $RequiredFile) -PathType Leaf)) {
-      throw "Bundled compat sidecar is incomplete, missing: $RequiredFile"
-    }
-  }
-}
-
-# 所有文件都已就位，现在把「包里实际有什么」固化成清单。理由：MSVC 运行时
-# （msvcp140 / vcruntime140 / vcruntime140_1 …）的名字由本机工具链决定，源码里
-# 推不出来；发布环节跑在另一台机器上，没法再回来看 Release 目录。写清单同样只
-# 有 python 侧一份实现（--write-bundle-manifest），PowerShell 不再自己扫目录。
-# 它顺带在构建机上就复查 CRT 家族：缺了当场失败，而不是等发布环节才发现。
-Write-Host "==> Recording bundle manifest (BUNDLE-MANIFEST.txt) ..."
-& $PyCmd $StageAssets --write-bundle-manifest $ReleaseDir
-if ($LASTEXITCODE -ne 0) {
-  throw "stage_assets.py --write-bundle-manifest failed with exit code $LASTEXITCODE; the portable bundle is missing MSVC runtime files or the Release directory is gone."
-}
-if (-not (Test-Path -LiteralPath (Join-Path $ReleaseDir "BUNDLE-MANIFEST.txt") -PathType Leaf)) {
-  throw "BUNDLE-MANIFEST.txt was not written into $ReleaseDir"
 }
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
@@ -235,7 +96,7 @@ if (Test-Path $ZipPath) {
   Remove-Item $ZipPath -Force
 }
 
-Write-Host "==> [6/7] Packaging portable ZIP: $ZipPath ..."
+Write-Host "==> [4/5] Packaging portable ZIP: $ZipPath ..."
 $StageRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("idj_win_stage_" + [System.Guid]::NewGuid().ToString("N"))
 $AppFolder = Join-Path $StageRoot "iDuanJu-$VersionLabel-windows-x64"
 New-Item -ItemType Directory -Force -Path $AppFolder | Out-Null
@@ -253,7 +114,7 @@ Set-Content -Path "$ZipPath.sha256" -Value "$Hash  $ZipName" -Encoding Ascii
 Write-Host "==> Created Windows portable package: $ZipPath (SHA256: $Hash)"
 
 if (-not $SkipInstaller) {
-  Write-Host "==> [7/7] Building Windows installer EXE (Inno Setup)..."
+  Write-Host "==> [5/5] Building Windows installer EXE (Inno Setup)..."
   $IsccCmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
   $IsccPath = if ($IsccCmd) { $IsccCmd.Source } else { "" }
   if (-not $IsccPath) {

@@ -98,7 +98,7 @@ private fun PlayerContent(seriesId: String, startEp: Int, onBack: () -> Unit, qu
             when (event) {
                 androidx.lifecycle.Lifecycle.Event.ON_STOP -> {
                     val pipNow = PipHost.isInPip.value || activity.isInPipMode()
-                    if (!pipNow && !session.queued) {
+                    if (!pipNow && !session.queued && !PlayerPrefs.getBackgroundPlay(ctx)) {
                         session.player.playWhenReady = false
                         session.player.pause()
                     }

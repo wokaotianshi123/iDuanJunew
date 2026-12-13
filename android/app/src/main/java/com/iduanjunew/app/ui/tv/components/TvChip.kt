@@ -1,28 +1,38 @@
 package com.iduanjunew.app.ui.tv.components
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.iduanjunew.app.ui.theme.IdjColors
 import com.iduanjunew.app.ui.theme.IdjThemeColors
 import com.iduanjunew.app.ui.tv.TvKey
+import com.iduanjunew.app.ui.tv.focus.LocalTvClipId
+import com.iduanjunew.app.ui.tv.focus.LocalTvRegistry
 import com.iduanjunew.app.ui.tv.focus.tvFocus
 import com.iduanjunew.app.ui.tv.theme.TvDimens
 
@@ -30,10 +40,26 @@ private val PillShape = RoundedCornerShape(50)
 private val CircleShape = RoundedCornerShape(50)
 private val AccentStrongLine = Color(0x8CC8F542)
 
-/** 一组 Chip 的行；每个 Chip 自带 key，行本身不占焦点。 */
+/** 一组可横向滚动的 Chip 行；上报可视裁剪区给焦点引擎，避免选项较多时挤压溢出。 */
 @Composable
-fun TvChipRow(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
-    Row(modifier, horizontalArrangement = Arrangement.spacedBy(TvDimens.spaceSm), verticalAlignment = Alignment.CenterVertically) { content() }
+fun TvChipRow(
+    modifier: Modifier = Modifier,
+    scroll: ScrollState = rememberScrollState(),
+    content: @Composable () -> Unit,
+) {
+    val registry = LocalTvRegistry.current
+    val clipId = remember { android.view.View.generateViewId() }
+    DisposableEffect(clipId) { onDispose { registry.removeClip(clipId) } }
+    CompositionLocalProvider(LocalTvClipId provides clipId) {
+        Row(
+            modifier
+                .onGloballyPositioned { registry.setClip(clipId, it.boundsInRoot()) }
+                .horizontalScroll(scroll)
+                .padding(horizontal = 8.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(TvDimens.spaceSm),
+            verticalAlignment = Alignment.CenterVertically,
+        ) { content() }
+    }
 }
 
 /**
@@ -124,7 +150,7 @@ fun TvInkUnderline(modifier: Modifier = Modifier) {
     }
 }
 
-/** 顶部文字 Tab（原型 .top-tab）：选中为大号粗体 + 手绘下划线。 */
+/** 顶部胶囊 Tab（参考 PC 端滑动胶囊风格）：选中为青柠柔光胶囊 + 细描边，聚焦为高对比强调态。 */
 @Composable
 fun TvTopTab(
     key: String,
@@ -136,22 +162,38 @@ fun TvTopTab(
     nav: Map<TvKey.Direction, String> = emptyMap(),
 ) {
     val c = IdjThemeColors
-    val focus = tvFocus(key = key, onClick = onClick, shape = RoundedCornerShape(TvDimens.cardRadius), zone = zone, nav = nav)
-    val bg = if (focus.focused) c.text else Color.Transparent
-    val color = when {
-        focus.focused -> c.bg
-        isSelected -> c.text
-        else -> c.text.copy(alpha = 0.62f)
+    val focus = tvFocus(key = key, onClick = onClick, shape = PillShape, zone = zone, nav = nav, focusScale = 1.04f)
+    val bg = when {
+        focus.focused -> c.accent
+        isSelected -> c.accentSoft
+        else -> Color.White.copy(alpha = 0.05f)
     }
-    Column(
-        focus.modifier.then(modifier).background(bg, RoundedCornerShape(TvDimens.cardRadius)).padding(horizontal = 9.dp, vertical = 2.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
+    val stroke = when {
+        focus.focused -> Modifier
+        isSelected -> Modifier.border(1.dp, AccentStrongLine, PillShape)
+        else -> Modifier.border(1.dp, Color.White.copy(alpha = 0.08f), PillShape)
+    }
+    val color = when {
+        focus.focused -> c.onAccent
+        isSelected -> c.text
+        else -> c.secondary
+    }
+    Row(
+        focus.modifier
+            .then(modifier)
+            .height(32.dp)
+            .background(bg, PillShape)
+            .then(stroke)
+            .padding(horizontal = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
     ) {
         Text(
-            label, color = color, maxLines = 1,
-            fontSize = if (isSelected) TvDimens.textTabActive else TvDimens.textTab,
-            fontWeight = if (isSelected) FontWeight.ExtraBold else FontWeight.Normal,
+            label,
+            color = color,
+            maxLines = 1,
+            fontSize = TvDimens.textBody,
+            fontWeight = if (isSelected || focus.focused) FontWeight.Bold else FontWeight.Medium,
         )
-        if (isSelected) TvInkUnderline(Modifier.padding(top = 1.dp))
     }
 }

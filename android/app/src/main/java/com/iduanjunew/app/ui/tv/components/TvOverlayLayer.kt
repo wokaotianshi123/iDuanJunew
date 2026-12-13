@@ -34,6 +34,7 @@ import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.iduanjunew.app.ui.components.LocalReduceMotion
@@ -48,10 +49,10 @@ import com.iduanjunew.app.ui.tv.theme.TvDimens
 /** 当前弹层宿主，弹层内容用它在选项被选中后关闭自己。 */
 val LocalTvOverlayHost = staticCompositionLocalOf<TvOverlayHost> { error("TvOverlayHost 未提供") }
 
-private val Scrim = Color.Black.copy(alpha = 0.32f)
-private val SheetBackground = Color(0xEB141418)
-private val SideSheetWidth = 304.dp
-private val CenterSheetWidth = 368.dp
+private val Scrim = Color.Black.copy(alpha = 0.45f)
+private val SheetBackground = Color(0xF212131A)
+private val SideSheetWidth = 344.dp
+private val CenterSheetWidth = 384.dp
 
 /** 渲染最上层弹层：右侧抽屉或居中面板；打开后焦点只在弹层内移动。 */
 @Composable
@@ -218,37 +219,64 @@ private fun TvCenterSheet(spec: TvOverlaySpec, modifier: Modifier) {
     }
 }
 
-/** 选项菜单：勾选列 + 名称 + 说明；选中项带勾并首先聚焦。 */
+/** 选项菜单：勾选列 + 标题与说明上下排布（避免长说明挤压主标题成竖排）；选中项带勾并首先聚焦。 */
 @Composable
 fun TvMenuList(title: String, options: List<TvMenuOption>) {
     val host = LocalTvOverlayHost.current
-    Column(verticalArrangement = Arrangement.spacedBy(TvDimens.spaceXs)) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         options.forEach { option ->
             key(option.key) {
-                val focus = tvFocus("menu:${option.key}", { host.closeTop(); option.onSelect() }, shape = MenuRowShape)
+                val focus = tvFocus("menu:${option.key}", { host.closeTop(); option.onSelect() }, shape = MenuRowShape, scaleOnFocus = false)
                 TvMenuRow(option, focus.focused, focus.modifier)
             }
         }
     }
 }
 
-private val MenuRowShape = RoundedCornerShape(11.dp)
+private val MenuRowShape = RoundedCornerShape(12.dp)
 
 @Composable
 internal fun TvMenuRow(option: TvMenuOption, highlighted: Boolean, modifier: Modifier) {
-    val bg = if (highlighted) IdjThemeColors.text else if (option.isSelected) Color.White.copy(alpha = 0.07f) else Color.Transparent
-    val label = if (highlighted) IdjThemeColors.bg else IdjThemeColors.text
-    val detail = if (highlighted) IdjThemeColors.elevated else IdjThemeColors.secondary
+    val c = IdjThemeColors
+    val bg = when {
+        highlighted -> c.text
+        option.isSelected -> c.accent.copy(alpha = 0.12f)
+        else -> Color.White.copy(alpha = 0.04f)
+    }
+    val label = if (highlighted) c.bg else c.text
+    val detail = if (highlighted) c.elevated else c.secondary
+    val shortDetail = option.detail?.takeIf { it.length <= 10 }
+    val longDetail = option.detail?.takeIf { it.length > 10 }
     Row(
         modifier.fillMaxWidth().background(bg, MenuRowShape).padding(horizontal = TvDimens.spaceLg, vertical = TvDimens.spaceMd),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(TvDimens.spaceSm),
     ) {
         Box(Modifier.width(16.dp)) {
-            if (option.isSelected) TvIconView(TvIcon.Check, tint = if (highlighted) IdjThemeColors.bg else IdjThemeColors.accent)
+            if (option.isSelected) TvIconView(TvIcon.Check, tint = if (highlighted) c.bg else c.accent)
         }
-        Text(option.label, color = label, fontSize = TvDimens.textBody, modifier = Modifier.weight(1f))
-        option.detail?.let { Text(it, color = detail, fontSize = TvDimens.textMeta) }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                option.label,
+                color = label,
+                fontSize = TvDimens.textBody,
+                fontWeight = if (highlighted || option.isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            longDetail?.let {
+                Text(
+                    it,
+                    color = detail,
+                    fontSize = TvDimens.textSmall,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        shortDetail?.let {
+            Text(it, color = detail, fontSize = TvDimens.textSmall, maxLines = 1, softWrap = false)
+        }
     }
 }
 

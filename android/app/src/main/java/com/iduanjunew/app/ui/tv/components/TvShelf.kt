@@ -59,8 +59,8 @@ fun TvShelf(
     actionHeight: Dp = TvDimens.posterWidth * 4f / 3f,
     cards: @Composable () -> Unit,
 ) {
-    Column(modifier.padding(top = TvDimens.spaceLg)) {
-        TvClipRow(scroll, Modifier, PaddingValues(horizontal = TvDimens.spaceXl, vertical = TvDimens.spaceMd)) {
+    Column(modifier) {
+        TvClipRow(scroll, Modifier, PaddingValues(horizontal = 10.dp, vertical = 12.dp)) {
             cards()
             action?.let { (label, key, onClick) -> TvShelfMoreTile(key = key, label = label, onClick = onClick, tileHeight = actionHeight) }
         }

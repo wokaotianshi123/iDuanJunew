@@ -55,6 +55,10 @@ final class AppAudioArbiter: ObservableObject {
         var pauseForMusicTakeover: () -> Void
     }
 
+    struct NovelAudioHooks {
+        var pauseForOtherTakeover: () -> Void
+    }
+
     static let shared = AppAudioArbiter()
     static let smartResumeThresholdSeconds: TimeInterval = 180
     private static let policyKey = "stv.music.resumePolicy"
@@ -85,6 +89,7 @@ final class AppAudioArbiter: ObservableObject {
 
     var musicHooks: MusicHooks?
     var videoHooks: VideoHooks?
+    var novelAudioHooks: NovelAudioHooks?
 
     private var headphoneUnpluggedDuringInterrupt = false
     private var routeObserver: NSObjectProtocol?
@@ -133,10 +138,16 @@ final class AppAudioArbiter: ObservableObject {
         if owner == .music {
             if activeOwner == .video {
                 videoHooks?.pauseForMusicTakeover()
+            } else if activeOwner == .novelAudio {
+                novelAudioHooks?.pauseForOtherTakeover()
             }
             activeOwner = .music
             clearPendingResume()
             return
+        }
+
+        if owner != .novelAudio && activeOwner == .novelAudio {
+            novelAudioHooks?.pauseForOtherTakeover()
         }
 
         // Video, Novel TTS, or Novel Audiobook is claiming audio.

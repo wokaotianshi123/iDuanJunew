@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 
-import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
@@ -65,16 +64,6 @@ class AppController extends ChangeNotifier {
   Timer? _toastTimer;
   String? _activeStreamUrl;
   Map<String, String> _activeStreamHeaders = const {};
-
-  /// 当前片源的 CENC 内容密钥（32 位十六进制，空串=明文）。
-  ///
-  /// 这个值只在 `_configureMpvProperties` 里用，落到 mpv 的
-  /// `demuxer-lavf-o=...,decryption_key=<hex>`，由 FFmpeg 的 mov 解复用器
-  /// 边读边解。**不要**改回 iDuanJu 自带的代理解密：那条路要先把整片拉完
-  /// 再原地解密，既没有 Range 也没法 seek，切集必然超时。
-  String _activeStreamKey = '';
-
-  static final RegExp _cencKeyPattern = RegExp(r'^[0-9a-f]{32}$');
   static const MethodChannel _floatingChannel = MethodChannel('app.iduanju/floating_player');
 
   // Overlay Detail & Actor Profile pages (preserves underlying tab scroll position)
@@ -240,7 +229,7 @@ class AppController extends ChangeNotifier {
   List<AppReleaseInfo> releaseList = const [];
   bool isInstalledWindows = false;
   String? installingReleaseTag;
-  String get appVersion => (core?.appVersion.isNotEmpty ?? false) ? core!.appVersion : '1.0.21';
+  String get appVersion => (core?.appVersion.isNotEmpty ?? false) ? core!.appVersion : '1.0.28';
   final Map<String, Future<bool>> _inflightDomainAuth = {};
   final Map<String, DateTime> _deniedDomainAuthUntil = {};
   Future<void> _domainDialogSerial = Future.value();
@@ -291,7 +280,14 @@ class AppController extends ChangeNotifier {
   String currentLyricsSource = '';
   bool searchingMusic = false;
   String musicSearchQuery = '';
+  List<MusicPlaylist> musicSearchPlaylists = [];
+  String musicPlaylistSearchQuery = '';
+  bool searchingMusicPlaylists = false;
+  int musicPlaylistSearchOnlineSources = 0;
+  int _musicPlaylistSearchGen = 0;
   int musicSearchTrigger = 0;
+  MusicTrack? pendingAlbumTrack;
+  int musicAlbumTrigger = 0;
   double musicVolume = 1.0;
   bool musicMuted = false;
   DateTime? _musicInterruptedAt;
@@ -599,13 +595,7 @@ class AppController extends ChangeNotifier {
     } catch (_) {}
   }
 
-  /// 下发 mpv 播放属性。
-  ///
-  /// [cencKey] 非空且形如 32 位十六进制时，会被拼进 `demuxer-lavf-o` 交给 FFmpeg 的
-  /// mov 解复用器做**流式** CENC 解密。**每次 open 之前都要重新调一次**：mpv 的
-  /// 属性在同一个 Player 实例上是粘的，上一集是加密源、这一集是明文源时，
-  /// 不重设就会把上一集的 `decryption_key` 带过来。
-  Future<void> _configureMpvProperties({required bool useHardware, String cencKey = ''}) async {
+  Future<void> _configureMpvProperties({required bool useHardware}) async {
     try {
       final platform = videoPlayer.platform;
       if (platform is NativePlayer) {
@@ -625,48 +615,20 @@ class AppController extends ChangeNotifier {
         await _setMpvProp(platform, 'demuxer-max-back-bytes', '33554432');
         await _setMpvProp(platform, 'demuxer-readahead-secs', '30');
         await _setMpvProp(platform, 'network-timeout', '30');
-        // 注意：不要设置 load-unsafe-playlists=yes。实测它会让 libmpv 把 HLS 当普通
-        // playlist 逐片打开，表现为每隔一个分片的时长（2/4/8 秒）卡一次且 duration=0。
-        // HLS 分片由 lavf 的 hls demuxer 连读，本不需要该选项；"Use --load-unsafe-playlists"
-        // 报错应改在代理层把 playlist 里的相对地址归一化为公网 URL，而不是放开全局开关。
         const lavfReconnect = 'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=3';
-        final demuxerOpts = StringBuffer(lavfReconnect);
-        final key = cencKey.trim().toLowerCase();
-        if (key.isNotEmpty) {
-          if (_cencKeyPattern.hasMatch(key)) {
-            // CENC 片源：把内容密钥直接交给 FFmpeg 的 mov 解复用器。
-            //
-            // FFmpeg 读到 `stsd/encv/sinf/schi/tenc` 后会用 `decryption_key` 对
-            // `senc` 里每个 sample 的 IV 做 AES-CTR 就地解密 —— 只解当前正在读的
-            // 那几个 sample，Range 请求照常，首字节是即时的，seek 也是即时的。
-            // guoappxp 的 `demuxer-lavf-o` 里最后一条就是这个。
-            demuxerOpts.write(',decryption_key=$key');
-          } else {
-            // 密钥形状不对（源给了非 32 位 hex）时宁可当明文试，也不要往 mpv 传垃圾，
-            // 否则 lavf 会把整个 open 失败掉，报错信息还完全指不到源。
-            debugPrint('[mpv] 忽略形状非法的 CENC 密钥: $cencKey');
-          }
-        }
-        // 三段是给 lavf 的探测/协议开关：
-        //   `strict=experimental` —— mov 解复用器允许非规范结构（CENC 片源的
-        //       `sinf/senc` 常被标成 free/skip，严格模式会直接判成非法）；
-        //   `allowed_extensions=ALL` —— 红果 CDN 地址没有 .mp4 扩展名；
-        //   `protocol_whitelist=http,https,...` —— 加密片源必须显式放行 `crypto`。
-        //
-        // ⚠ proto whitelist 的逗号**不要**转义成 `\,`。
-        // `demuxer-lavf-o` 是 mpv 的 OPT_KEYVALUELIST，方括号 `[]` 会把里面的值当作
-        // 一个整体解析，readback 中方括号被剥掉是正常现象：
-        //   `[http,https,...]` → readback `http,https,...`（正确）。
-        // 若把内部逗号转义成 `\,`，readback 会保留字面反斜杠 `http\,https\,...`，
-        // FFmpeg 收到的协议名全部带反斜杠、匹配失败，hls demuxer 打不开 URL，
-        // mpv 随即回退到 playlist demuxer 把 m3u8 当普通播放列表逐片打开 ——
-        // 表现为 duration 只剩一个分片的时长（2/4/8 秒）、播几秒就卡一次。
-        // 实测（libmpv 2，setProperty 路径，a123 源）：
-        //   转义 → fmt=mpegts / playlist-count=3319 / dur=3.1；
-        //   裸逗号 → fmt=hls / playlist-count=1 / dur=6634。
-        demuxerOpts.write(',strict=experimental,allowed_extensions=ALL');
-        demuxerOpts.write(',protocol_whitelist=[http,https,tcp,tls,crypto,data,file]');
-        await _setMpvProp(platform, 'demuxer-lavf-o', demuxerOpts.toString());
+        // HLS 连续播放的三段 lavf 开关（上游 1.0.28 精简掉了，这里必须补回）：
+        //   strict=experimental    —— mov 解复用器允许非规范结构（CENC 片源 sinf/senc 常被标成 free/skip）；
+        //   allowed_extensions=ALL —— 红果等 CDN 的地址没有 .mp4 扩展名；
+        //   protocol_whitelist=[...] —— 加密片源必须显式放行 crypto。
+        // ⚠ protocol_whitelist 里的逗号**不要**转义成 `\,`：demuxer-lavf-o 是 OPT_KEYVALUELIST，
+        // 方括号内的值整体解析，转义后 readback 会保留字面反斜杠，FFmpeg 协议名匹配失败，
+        // hls demuxer 打不开 URL，mpv 退回 playlist demuxer 逐片播放 ——
+        // 表现正是「每隔 2/4/8 秒卡一次、进度条只有几秒」。实测裸逗号才是 fmt=hls。
+        // 另外不要开 load-unsafe-playlists，它同样会把 HLS 降级成逐片播放。
+        final demuxerOpts =
+            '$lavfReconnect,strict=experimental,allowed_extensions=ALL,'
+            'protocol_whitelist=[http,https,tcp,tls,crypto,data,file]';
+        await _setMpvProp(platform, 'demuxer-lavf-o', demuxerOpts);
         await _setMpvProp(platform, 'stream-lavf-o', lavfReconnect);
       }
     } catch (_) {}
@@ -828,7 +790,7 @@ class AppController extends ChangeNotifier {
     usingSoftwareFallback = true;
     playerBuffering = true;
     notifyListeners();
-    await _configureMpvProperties(useHardware: false, cencKey: _activeStreamKey);
+    await _configureMpvProperties(useHardware: false);
     if (_disposed || gen != _playGen) return;
     _openingVideo = true;
     _awaitingOpenResult = false;
@@ -933,7 +895,7 @@ class AppController extends ChangeNotifier {
       await videoPlayer.stop();
     } catch (_) {}
     // Restore preferred hardware decode for the fresh stream
-    await _configureMpvProperties(useHardware: settings.hardwareDecode, cencKey: _activeStreamKey);
+    await _configureMpvProperties(useHardware: settings.hardwareDecode);
   }
 
   Future<dynamic> _handleFloatingMethodCall(MethodCall call) async {
@@ -1051,6 +1013,9 @@ class AppController extends ChangeNotifier {
       videoVolume = settings.videoVolume.clamp(0.0, 1.0).toDouble();
       videoMuted = videoVolume <= 0.001;
       unawaited(videoPlayer.setVolume(effectiveVideoVolume * 100.0).catchError((_) {}));
+      musicVolume = settings.musicVolume.clamp(0.0, 1.0).toDouble();
+      musicMuted = musicVolume <= 0.001;
+      unawaited(musicPlayer.setVolume(effectiveMusicVolume * 100.0).catchError((_) {}));
       await _configureMpvProperties(useHardware: settings.hardwareDecode);
       await _applyMusicEqPreset(settings.musicEqPreset);
       if (!settings.onboardingCompleted) {

@@ -1,3 +1,4 @@
+import 'dart:collection';
 import 'dart:ui' as ui;
 import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
@@ -7,7 +8,8 @@ import '../theme/idj_theme.dart';
 
 /// High-FPS, collision-free, non-clamping Danmaku engine.
 /// - Pre-schedules fixed lanes per layout & item list so comments NEVER jump lanes mid-flight.
-/// - Uses smooth Ticker-interpolated media clock anchored to libmpv stream position.
+/// - Uses a ValueNotifier-driven CustomPainter (zero widget tree rebuilds per frame!) anchored to libmpv stream position.
+/// - Caches laid-out stroke & fill TextPainters in a bounded LRU so 60/120fps scrolling never re-shapes strings every frame.
 /// - Clips smoothly at viewport bounds with ZERO edge clamping so mini/narrow windows never stall at edges.
 class DanmakuOverlay extends StatefulWidget {
   final List<DanmakuItem> items;
@@ -15,6 +17,7 @@ class DanmakuOverlay extends StatefulWidget {
   final double opacity;
   final double fontSize;
   final double topAreaRatio;
+  final double speed;
   final bool compact;
   final String fontPreset;
 
@@ -25,6 +28,7 @@ class DanmakuOverlay extends StatefulWidget {
     required this.opacity,
     required this.fontSize,
     required this.topAreaRatio,
+    this.speed = 1.0,
     this.compact = false,
     this.fontPreset = 'bundled',
   });
@@ -35,17 +39,21 @@ class DanmakuOverlay extends StatefulWidget {
 
 class _DanmakuOverlayState extends State<DanmakuOverlay> with SingleTickerProviderStateMixin {
   late final Ticker _ticker;
+  final ValueNotifier<double> _clockNotifier = ValueNotifier<double>(0.0);
   Duration _lastTickElapsed = Duration.zero;
   double _clockSec = 0.0;
   double _lastSyncedPlayerSec = -1.0;
 
-  // Cached schedule invalidated only when items, viewport size, font size, or top ratio changes
+  // Cached schedule invalidated only when items, viewport size, font size, speed, or font preset changes
   List<_ScheduledDanmaku> _scheduled = const [];
+  double _maxScheduledDuration = 18.0;
+  final _DanmakuPainterCache _painterCache = _DanmakuPainterCache();
   List<DanmakuItem>? _scheduledForItems;
   int _scheduledItemCount = -1;
   double _scheduledWidth = 0;
   double _scheduledHeight = 0;
   double _scheduledFontSize = 0;
+  double _scheduledSpeed = 0;
   String _scheduledFontPreset = '';
 
   @override
@@ -53,6 +61,7 @@ class _DanmakuOverlayState extends State<DanmakuOverlay> with SingleTickerProvid
     super.initState();
     _clockSec = widget.player.state.position.inMilliseconds / 1000.0;
     _lastSyncedPlayerSec = _clockSec;
+    _clockNotifier.value = _clockSec;
     _ticker = createTicker(_onTick)..start();
   }
 
@@ -61,8 +70,10 @@ class _DanmakuOverlayState extends State<DanmakuOverlay> with SingleTickerProvid
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.items, widget.items) || oldWidget.items.length != widget.items.length) {
       _scheduledForItems = null;
+      _painterCache.clear();
       _clockSec = widget.player.state.position.inMilliseconds / 1000.0;
       _lastSyncedPlayerSec = _clockSec;
+      _clockNotifier.value = _clockSec;
     }
   }
 
@@ -94,21 +105,26 @@ class _DanmakuOverlayState extends State<DanmakuOverlay> with SingleTickerProvid
       _clockSec += dtSec * rate;
     }
 
-    if (mounted) {
-      setState(() {});
+    // Repaint ONLY the CustomPaint layer when playhead moved (0 widget rebuilds; 0 repaints while paused).
+    if ((_clockSec - _clockNotifier.value).abs() > 1e-4) {
+      _clockNotifier.value = _clockSec;
     }
   }
 
   @override
   void dispose() {
     _ticker.dispose();
+    _painterCache.clear();
+    _clockNotifier.dispose();
     super.dispose();
   }
 
   double get _effectiveFontSize {
-    final base = widget.fontSize.clamp(14.0, 30.0);
-    return widget.compact ? (base * 0.72).clamp(13.5, 17.5) : base;
+    final base = widget.fontSize.clamp(kDanmakuMinFontSize, kDanmakuMaxFontSize);
+    return widget.compact ? (base * 0.65).clamp(13.0, 22.0) : base;
   }
+
+  double get _effectiveSpeed => widget.speed.clamp(kDanmakuMinSpeed, kDanmakuMaxSpeed);
 
   static const _emojiMap = <String, String>{
     '[笑哭]': '😂',
@@ -148,11 +164,13 @@ class _DanmakuOverlayState extends State<DanmakuOverlay> with SingleTickerProvid
 
   void _ensureSchedule(double width, double height) {
     final fontSize = _effectiveFontSize;
+    final speedMult = _effectiveSpeed;
     if (identical(_scheduledForItems, widget.items) &&
         _scheduledItemCount == widget.items.length &&
         (_scheduledWidth - width).abs() < 4.0 &&
         (_scheduledHeight - height).abs() < 4.0 &&
         (_scheduledFontSize - fontSize).abs() < 0.2 &&
+        (_scheduledSpeed - speedMult).abs() < 0.01 &&
         _scheduledFontPreset == widget.fontPreset) {
       return;
     }
@@ -162,15 +180,18 @@ class _DanmakuOverlayState extends State<DanmakuOverlay> with SingleTickerProvid
     _scheduledWidth = width;
     _scheduledHeight = height;
     _scheduledFontSize = fontSize;
+    _scheduledSpeed = speedMult;
     _scheduledFontPreset = widget.fontPreset;
+    _painterCache.clear();
 
     if (widget.items.isEmpty || width < 80 || height < 24) {
       _scheduled = const [];
+      _maxScheduledDuration = 18.0;
       return;
     }
 
     final laneHeight = (fontSize * 1.44).ceilToDouble();
-    final maxLanes = (height / laneHeight).floor().clamp(1, widget.compact ? 3 : 7);
+    final maxLanes = (height / laneHeight).floor().clamp(1, widget.compact ? 4 : 24);
 
     // Copy & sort chronologically so lane scheduler is deterministic and never flickers
     final sorted = List<DanmakuItem>.from(widget.items)
@@ -179,17 +200,19 @@ class _DanmakuOverlayState extends State<DanmakuOverlay> with SingleTickerProvid
     final fontFamily = IdjFonts.primarySans(widget.fontPreset);
     final fallbacks = IdjFonts.sansFallback(widget.fontPreset);
 
-    // Scroll speed scales comfortably with viewport width so narrow mini windows stay readable and never crawl
-    final baseSpeed = widget.compact
-        ? (width / 3.8).clamp(88.0, 128.0)
-        : (width / 7.2).clamp(120.0, 195.0);
-    final horizontalGap = widget.compact ? 22.0 : 38.0;
+    // Scroll speed scales comfortably with viewport width (including 2K/4K/TV monitors) and user speed multiplier
+    final baseSpeed = (widget.compact
+            ? (width / 3.8).clamp(88.0, 145.0)
+            : (width / 7.4).clamp(115.0, 260.0)) *
+        speedMult;
+    final horizontalGap = widget.compact ? 22.0 : (fontSize * 1.8).clamp(32.0, 72.0);
 
     final laneTailClearAt = List<double>.filled(maxLanes, -9999.0);
     final laneExitAt = List<double>.filled(maxLanes, -9999.0);
     final pinnedClearAt = List<double>.filled(maxLanes, -9999.0);
 
     final out = <_ScheduledDanmaku>[];
+    var maxDur = 12.0;
     final measurer = TextPainter(textDirection: ui.TextDirection.ltr, maxLines: 1);
 
     for (final dm in sorted) {
@@ -218,7 +241,8 @@ class _DanmakuOverlayState extends State<DanmakuOverlay> with SingleTickerProvid
           }
         }
         if (chosen == -1) continue;
-        const dur = 3.8;
+        final dur = (3.8 / speedMult).clamp(1.8, 7.5);
+        if (dur > maxDur) maxDur = dur;
         pinnedClearAt[chosen] = dm.time + dur + 0.15;
         out.add(_ScheduledDanmaku(
           text: cleanText,
@@ -240,6 +264,7 @@ class _DanmakuOverlayState extends State<DanmakuOverlay> with SingleTickerProvid
       final speed = baseSpeed * lenBoost;
       final totalDist = width + tw + 16.0;
       final dur = totalDist / speed;
+      if (dur > maxDur) maxDur = dur;
       final timeToEnterFully = (tw + horizontalGap) / speed;
       final timeToReachLeftEdge = width / speed;
 
@@ -273,7 +298,9 @@ class _DanmakuOverlayState extends State<DanmakuOverlay> with SingleTickerProvid
       ));
     }
 
+    measurer.dispose();
     _scheduled = out;
+    _maxScheduledDuration = maxDur;
   }
 
   static Color _resolveColor(String hex, bool isHot) {
@@ -302,15 +329,19 @@ class _DanmakuOverlayState extends State<DanmakuOverlay> with SingleTickerProvid
           return ClipRect(
             child: Opacity(
               opacity: widget.opacity.clamp(0.15, 1.0),
-              child: CustomPaint(
-                size: Size(w, h),
-                painter: _DanmakuPainter(
-                  entries: _scheduled,
-                  nowSec: _clockSec,
-                  fontSize: _effectiveFontSize,
-                  fontFamily: IdjFonts.primarySans(widget.fontPreset),
-                  fontFallback: IdjFonts.sansFallback(widget.fontPreset),
-                  compact: widget.compact,
+              child: RepaintBoundary(
+                child: CustomPaint(
+                  size: Size(w, h),
+                  painter: _DanmakuPainter(
+                    clock: _clockNotifier,
+                    entries: _scheduled,
+                    maxDuration: _maxScheduledDuration,
+                    painterCache: _painterCache,
+                    fontSize: _effectiveFontSize,
+                    fontFamily: IdjFonts.primarySans(widget.fontPreset),
+                    fontFallback: IdjFonts.sansFallback(widget.fontPreset),
+                    compact: widget.compact,
+                  ),
                 ),
               ),
             ),
@@ -318,6 +349,86 @@ class _DanmakuOverlayState extends State<DanmakuOverlay> with SingleTickerProvid
         },
       ),
     );
+  }
+}
+
+class _CachedDanmakuPainters {
+  final TextPainter stroke;
+  final TextPainter fill;
+
+  const _CachedDanmakuPainters(this.stroke, this.fill);
+
+  void dispose() {
+    stroke.dispose();
+    fill.dispose();
+  }
+}
+
+class _DanmakuPainterCache {
+  static const int _maxEntries = 160;
+  final LinkedHashMap<int, _CachedDanmakuPainters> _map = LinkedHashMap<int, _CachedDanmakuPainters>();
+
+  _CachedDanmakuPainters getOrBuild({
+    required int index,
+    required _ScheduledDanmaku entry,
+    required double fontSize,
+    required String fontFamily,
+    required List<String> fontFallback,
+    required Paint strokePaint,
+  }) {
+    final existing = _map.remove(index);
+    if (existing != null) {
+      _map[index] = existing;
+      return existing;
+    }
+
+    final weight = entry.isHot ? FontWeight.w800 : FontWeight.w700;
+    final stroke = TextPainter(
+      textDirection: ui.TextDirection.ltr,
+      maxLines: 1,
+      text: TextSpan(
+        text: entry.text,
+        style: TextStyle(
+          fontSize: fontSize,
+          fontWeight: weight,
+          fontFamily: fontFamily,
+          fontFamilyFallback: fontFallback,
+          height: 1.15,
+          foreground: strokePaint,
+        ),
+      ),
+    )..layout();
+
+    final fill = TextPainter(
+      textDirection: ui.TextDirection.ltr,
+      maxLines: 1,
+      text: TextSpan(
+        text: entry.text,
+        style: TextStyle(
+          fontSize: fontSize,
+          fontWeight: weight,
+          fontFamily: fontFamily,
+          fontFamilyFallback: fontFallback,
+          height: 1.15,
+          color: entry.color,
+        ),
+      ),
+    )..layout();
+
+    final pair = _CachedDanmakuPainters(stroke, fill);
+    if (_map.length >= _maxEntries) {
+      final oldestKey = _map.keys.first;
+      _map.remove(oldestKey)?.dispose();
+    }
+    _map[index] = pair;
+    return pair;
+  }
+
+  void clear() {
+    for (final v in _map.values) {
+      v.dispose();
+    }
+    _map.clear();
   }
 }
 
@@ -348,30 +459,35 @@ class _ScheduledDanmaku {
 }
 
 class _DanmakuPainter extends CustomPainter {
+  final ValueNotifier<double> clock;
   final List<_ScheduledDanmaku> entries;
-  final double nowSec;
+  final double maxDuration;
+  final _DanmakuPainterCache painterCache;
   final double fontSize;
   final String fontFamily;
   final List<String> fontFallback;
   final bool compact;
 
-  const _DanmakuPainter({
+  _DanmakuPainter({
+    required this.clock,
     required this.entries,
-    required this.nowSec,
+    required this.maxDuration,
+    required this.painterCache,
     required this.fontSize,
     required this.fontFamily,
     required this.fontFallback,
     required this.compact,
-  });
+  }) : super(repaint: clock);
 
   @override
   void paint(Canvas canvas, Size size) {
     if (entries.isEmpty || size.width <= 0 || size.height <= 0) return;
 
-    // Binary search for first entry that could still be alive (max duration <= 18s)
+    final nowSec = clock.value;
+    // Binary search for first entry that could still be alive using actual max scheduled duration
     int lo = 0;
     int hi = entries.length;
-    final cutoff = nowSec - 18.0;
+    final cutoff = nowSec - (maxDuration + 1.0);
     while (lo < hi) {
       final mid = (lo + hi) >> 1;
       if (entries[mid].time < cutoff) {
@@ -383,11 +499,9 @@ class _DanmakuPainter extends CustomPainter {
 
     final strokePaint = Paint()
       ..style = PaintingStyle.stroke
-      ..strokeWidth = compact ? 2.4 : 3.2
+      ..strokeWidth = compact ? (fontSize * 0.14).clamp(2.2, 3.4) : (fontSize * 0.14).clamp(2.6, 5.2)
       ..strokeJoin = StrokeJoin.round
       ..color = const Color(0xE0000000);
-
-    final tp = TextPainter(textDirection: ui.TextDirection.ltr, maxLines: 1);
 
     for (int i = lo; i < entries.length; i++) {
       final e = entries[i];
@@ -406,44 +520,24 @@ class _DanmakuPainter extends CustomPainter {
 
       if (e.topY + fontSize * 1.3 > size.height) continue;
 
-      final weight = e.isHot ? FontWeight.w800 : FontWeight.w700;
-
-      // 1) Crisp black outline for readability over bright scenes
-      tp.text = TextSpan(
-        text: e.text,
-        style: TextStyle(
-          fontSize: fontSize,
-          fontWeight: weight,
-          fontFamily: fontFamily,
-          fontFamilyFallback: fontFallback,
-          height: 1.15,
-          foreground: strokePaint,
-        ),
+      final cached = painterCache.getOrBuild(
+        index: i,
+        entry: e,
+        fontSize: fontSize,
+        fontFamily: fontFamily,
+        fontFallback: fontFallback,
+        strokePaint: strokePaint,
       );
-      tp.layout();
-      tp.paint(canvas, Offset(x, e.topY));
-
-      // 2) Crisp filled foreground text
-      tp.text = TextSpan(
-        text: e.text,
-        style: TextStyle(
-          fontSize: fontSize,
-          fontWeight: weight,
-          fontFamily: fontFamily,
-          fontFamilyFallback: fontFallback,
-          height: 1.15,
-          color: e.color,
-        ),
-      );
-      tp.layout();
-      tp.paint(canvas, Offset(x, e.topY));
+      final pos = Offset(x, e.topY);
+      cached.stroke.paint(canvas, pos);
+      cached.fill.paint(canvas, pos);
     }
   }
 
   @override
   bool shouldRepaint(covariant _DanmakuPainter oldDelegate) =>
-      oldDelegate.nowSec != nowSec ||
       !identical(oldDelegate.entries, entries) ||
       oldDelegate.fontSize != fontSize ||
-      oldDelegate.fontFamily != fontFamily;
+      oldDelegate.fontFamily != fontFamily ||
+      oldDelegate.maxDuration != maxDuration;
 }

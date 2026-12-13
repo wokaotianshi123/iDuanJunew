@@ -416,7 +416,7 @@ final class PluginInstance: @unchecked Sendable {
                 exported = Set([
                     "init", "home", "category", "search", "detail", "play", "pages", "danmaku",
                     "filterPanel", "peopleRank", "person", "suggestions",
-                    "charts", "playlists", "playlistDetail", "daily", "fm", "lyrics", "artist", "album", "accountPlaylists",
+                    "charts", "playlists", "searchPlaylists", "playlistDetail", "daily", "fm", "lyrics", "artist", "album", "accountPlaylists",
                     "authQrStart", "authQrPoll",
                     "accountProfile", "accountLogout", "accountHistory", "accountReportProgress",
                     "accountFavorites", "accountSetFavorite",

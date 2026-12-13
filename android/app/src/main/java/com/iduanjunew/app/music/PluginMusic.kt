@@ -124,13 +124,8 @@ class PluginMusic(private val pluginId: String) {
         }
     }
 
-    fun playlists(limit: Int = 12): Pair<List<MusicPlaylist>, Boolean> {
-        if (!plugins.hasCapability(pluginId, "playlists")) return emptyList<MusicPlaylist>() to false
-        val o = runCatching {
-            inst().call("playlists", JSONObject().put("limit", limit), 20.0) as? JSONObject
-        }.getOrNull() ?: return emptyList<MusicPlaylist>() to false
-        val personalized = o.optBoolean("personalized", false)
-        val list = PluginOut.objs(o.opt("items"), limit).mapNotNull { item ->
+    private fun parsePlaylistItems(raw: Any?, limit: Int): List<MusicPlaylist> {
+        return PluginOut.objs(raw, limit).mapNotNull { item ->
             val rid = PluginOut.s(item.opt("id"), 120)
             val name = PluginOut.s(item.opt("name"), 160)
             if (rid.isEmpty() || name.isEmpty()) return@mapNotNull null
@@ -153,7 +148,32 @@ class PluginMusic(private val pluginId: String) {
                 pluginId = pluginId,
             )
         }
-        return list to personalized
+    }
+
+    fun playlists(limit: Int = 12): Pair<List<MusicPlaylist>, Boolean> {
+        if (!plugins.hasCapability(pluginId, "playlists")) return emptyList<MusicPlaylist>() to false
+        val o = runCatching {
+            inst().call("playlists", JSONObject().put("limit", limit), 20.0) as? JSONObject
+        }.getOrNull() ?: return emptyList<MusicPlaylist>() to false
+        val personalized = o.optBoolean("personalized", false)
+        return parsePlaylistItems(o.opt("items"), limit) to personalized
+    }
+
+    fun searchPlaylists(keyword: String, page: Int = 1, limit: Int = 16): List<MusicPlaylist> {
+        val q = keyword.trim()
+        if (q.isEmpty() || !plugins.hasCapability(pluginId, "searchPlaylists")) return emptyList()
+        val raw = runCatching {
+            inst().call(
+                "searchPlaylists",
+                JSONObject().put("keyword", q).put("page", page).put("limit", limit),
+                18.0,
+            )
+        }.getOrNull() ?: return emptyList()
+        val items = when (raw) {
+            is JSONObject -> raw.opt("items") ?: raw
+            else -> raw
+        }
+        return parsePlaylistItems(items, limit)
     }
 
     fun playlistDetail(remoteId: String): List<MusicTrack> {

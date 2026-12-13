@@ -99,18 +99,11 @@ impl MtprotoMediaRegistry {
     }
 
     pub fn register_image(&self, key_hint: &str, item: MtprotoImageTicket) -> String {
-        let token = format!(
-            "{:x}",
-            md5_u128(key_hint.as_bytes())
-        );
+        let token = format!("{:x}", md5_u128(key_hint.as_bytes()));
         let ts = self.next_seq();
         let mut map = self.images.write();
         if !map.contains_key(&token) && map.len() >= MTPROTO_TICKETS_CAP {
-            if let Some(oldest) = map
-                .iter()
-                .min_by_key(|(_, (t, _))| *t)
-                .map(|(k, _)| k.clone())
-            {
+            if let Some(oldest) = map.iter().min_by_key(|(_, (t, _))| *t).map(|(k, _)| k.clone()) {
                 map.remove(&oldest);
             }
         }
@@ -123,11 +116,7 @@ impl MtprotoMediaRegistry {
         let ts = self.next_seq();
         let mut map = self.videos.write();
         if !map.contains_key(&token) && map.len() >= MTPROTO_TICKETS_CAP {
-            if let Some(oldest) = map
-                .iter()
-                .min_by_key(|(_, (t, _))| *t)
-                .map(|(k, _)| k.clone())
-            {
+            if let Some(oldest) = map.iter().min_by_key(|(_, (t, _))| *t).map(|(k, _)| k.clone()) {
                 map.remove(&oldest);
             }
         }
@@ -278,10 +267,7 @@ pub async fn open_mtproto_video_stream(
                     Some(format!("bytes {}-{}/{}", s, e, total)),
                 ),
                 Some(Err(())) => {
-                    return Err((
-                        StatusCode::RANGE_NOT_SATISFIABLE,
-                        format!("bytes */{}", total),
-                    ));
+                    return Err((StatusCode::RANGE_NOT_SATISFIABLE, format!("bytes */{}", total)));
                 }
                 None => (StatusCode::OK, 0, total - 1, None),
             }
@@ -292,11 +278,7 @@ pub async fn open_mtproto_video_stream(
         (StatusCode::OK, 0, u64::MAX / 2, None)
     };
 
-    let content_length = if total > 0 {
-        end_inclusive - start + 1
-    } else {
-        0
-    };
+    let content_length = if total > 0 { end_inclusive - start + 1 } else { 0 };
 
     if is_head {
         return Ok(TgVideoStreamMeta {
@@ -343,11 +325,7 @@ pub async fn open_mtproto_video_stream(
                     };
                     let take = (slice.len() as u64).min(remaining) as usize;
                     remaining -= take as u64;
-                    if tx
-                        .send(Ok(Bytes::copy_from_slice(&slice[..take])))
-                        .await
-                        .is_err()
-                    {
+                    if tx.send(Ok(Bytes::copy_from_slice(&slice[..take]))).await.is_err() {
                         break;
                     }
                 }
@@ -396,8 +374,7 @@ fn classify_document(doc: &Document) -> (DocClass, &'static str, String) {
         .unwrap_or_default();
 
     if mime == "image/gif"
-        || (doc.is_animated()
-            && (mime.starts_with("video/") || ext == ".mp4" || ext == ".gif"))
+        || (doc.is_animated() && (mime.starts_with("video/") || ext == ".mp4" || ext == ".gif"))
     {
         let out_ext = if mime == "image/gif" || ext == ".gif" {
             ".gif"
@@ -576,24 +553,14 @@ pub fn map_messages_to_posts(
                             let thumb_url = best_raster_thumb(doc.thumbs())
                                 .map(|th| {
                                     registry.register_image(
-                                        &format!(
-                                            "docthumb:{}:{}:{}",
-                                            chat_id.unwrap_or(0),
-                                            msg_id,
-                                            doc.id()
-                                        ),
+                                        &format!("docthumb:{}:{}:{}", chat_id.unwrap_or(0), msg_id, doc.id()),
                                         MtprotoImageTicket::Thumb { thumb: th, dc_id },
                                     )
                                 })
                                 .unwrap_or_default();
                             let dur = doc.duration().map(|d| d.round() as i32).unwrap_or(0);
                             let video_url = registry.register_video(
-                                &format!(
-                                    "docvid:{}:{}:{}",
-                                    chat_id.unwrap_or(0),
-                                    msg_id,
-                                    doc.id()
-                                ),
+                                &format!("docvid:{}:{}:{}", chat_id.unwrap_or(0), msg_id, doc.id()),
                                 ext,
                                 MtprotoVideoTicket {
                                     doc,
@@ -620,12 +587,7 @@ pub fn map_messages_to_posts(
                         }
                         DocClass::Photo => {
                             let img_url = registry.register_image(
-                                &format!(
-                                    "docimg:{}:{}:{}",
-                                    chat_id.unwrap_or(0),
-                                    msg_id,
-                                    doc.id()
-                                ),
+                                &format!("docimg:{}:{}:{}", chat_id.unwrap_or(0), msg_id, doc.id()),
                                 MtprotoImageTicket::DocumentImage {
                                     doc,
                                     mime: mime.clone(),
@@ -694,9 +656,7 @@ pub fn map_messages_to_posts(
                         }
                     }
                     tl::enums::MessageEntity::Url(e) if e.offset >= 0 && e.length > 0 => {
-                        if let Some(raw_u) =
-                            slice_utf16(&text, e.offset as usize, e.length as usize)
-                        {
+                        if let Some(raw_u) = slice_utf16(&text, e.offset as usize, e.length as usize) {
                             let full = if raw_u.contains("://") {
                                 raw_u
                             } else {
@@ -713,9 +673,7 @@ pub fn map_messages_to_posts(
                         }
                     }
                     tl::enums::MessageEntity::Mention(e) if e.offset >= 0 && e.length > 0 => {
-                        if let Some(m) =
-                            slice_utf16(&text, e.offset as usize, e.length as usize)
-                        {
+                        if let Some(m) = slice_utf16(&text, e.offset as usize, e.length as usize) {
                             let uname = m.trim_start_matches('@');
                             if !uname.is_empty() {
                                 let url = format!("https://t.me/{}", uname);

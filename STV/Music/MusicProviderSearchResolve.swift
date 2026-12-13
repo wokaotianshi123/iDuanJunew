@@ -40,6 +40,33 @@ extension MusicProviderHub {
         }
     }
 
+    func searchPlaylists(query: String, limit: Int = 18) async -> [MusicPlaylist] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return [] }
+        let musicPlugins = PluginStore.musicPlugins(capability: "searchPlaylists")
+        guard !musicPlugins.isEmpty else { return [] }
+
+        return await withTaskGroup(of: [MusicPlaylist].self) { group in
+            for rec in musicPlugins {
+                group.addTask { await JSMusicProvider(pluginID: rec.id).searchPlaylists(q, page: 1, limit: limit) }
+            }
+            var buckets: [[MusicPlaylist]] = []
+            for await arr in group {
+                if !arr.isEmpty { buckets.append(arr) }
+            }
+            var merged: [MusicPlaylist] = []
+            var seen = Set<String>()
+            let maxLen = buckets.map(\.count).max() ?? 0
+            for i in 0..<maxLen {
+                for b in buckets where i < b.count {
+                    let pl = b[i]
+                    if seen.insert(pl.id).inserted { merged.append(pl) }
+                }
+            }
+            return merged
+        }
+    }
+
     func searchNetEase(query: String, limit: Int = 15) async -> [MusicTrack] {
         guard let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
               let url = URL(string: "https://music.163.com/api/search/get/web?s=\(encoded)&type=1&limit=\(limit)") else { return [] }

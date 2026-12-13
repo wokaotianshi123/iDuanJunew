@@ -299,12 +299,7 @@ pub fn heuristic(post: &TgPost) -> TgVerdict {
     }
 }
 
-pub fn evaluate_post(
-    post: &TgPost,
-    rules: &[TgRule],
-    heuristics: bool,
-    channel_ad_block: bool,
-) -> TgVerdict {
+pub fn evaluate_post(post: &TgPost, rules: &[TgRule], heuristics: bool, channel_ad_block: bool) -> TgVerdict {
     if let Some(rule) = rules.iter().find(|r| r.matches(post)) {
         return TgVerdict::block(format!("规则 {}：{}", rule.kind.label(), rule.pattern));
     }
@@ -352,12 +347,7 @@ pub fn suggest_rules(post: &TgPost) -> Vec<TgRule> {
             });
         }
     }
-    if let Some(first_line) = post
-        .text
-        .lines()
-        .map(str::trim)
-        .find(|l| l.chars().count() >= 4)
-    {
+    if let Some(first_line) = post.text.lines().map(str::trim).find(|l| l.chars().count() >= 4) {
         let snippet: String = first_line.chars().take(16).collect();
         raw.push(TgRule {
             id: uuid::Uuid::new_v4().to_string(),

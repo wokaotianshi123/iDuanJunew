@@ -31,10 +31,9 @@ class _AddPluginOrCmsDialogState extends State<AddPluginOrCmsDialog> {
   final _pasteCtrl = TextEditingController();
   final _cmsNameCtrl = TextEditingController();
   final _cmsApiCtrl = TextEditingController();
-  bool _cmsAdult = false;
-
-  /// 正在导入的内置订阅地址（用来给对应按钮显示 loading，而不是全部转圈）。
+  /// 当前被点中的内置订阅（高亮用），导入结束即清空。
   String? _activeBuiltin;
+  bool _cmsAdult = false;
 
   @override
   void initState() {
@@ -57,8 +56,8 @@ class _AddPluginOrCmsDialogState extends State<AddPluginOrCmsDialog> {
       widget.ctrl.showToast('请输入订阅地址或插件链接');
       return;
     }
-    _urlCtrl.text = u;
-    await _runUrlImport(u);
+    final ok = await widget.ctrl.importUrlSmart(u);
+    if (ok && mounted) Navigator.of(context).pop(true);
   }
 
   /// 内置订阅一键导入：直接走和手输地址完全相同的入口，
@@ -68,25 +67,17 @@ class _AddPluginOrCmsDialogState extends State<AddPluginOrCmsDialog> {
     _urlCtrl.text = sub.url;
     setState(() => _activeBuiltin = sub.url);
     try {
-      await _runUrlImport(sub.url);
+      final ok = await widget.ctrl.importUrlSmart(sub.url);
+      if (ok && mounted) Navigator.of(context).pop(true);
     } finally {
       if (mounted) setState(() => _activeBuiltin = null);
     }
   }
 
-  Future<void> _runUrlImport(String url) async {
-    final ok = await widget.ctrl.importUrlSmart(url);
-    if (ok && mounted) Navigator.of(context).pop(true);
-  }
-
   Future<void> _pickFile() async {
     final res = await FilePicker.platform.pickFiles(
       type: Platform.isMacOS ? FileType.any : FileType.custom,
-      allowedExtensions: Platform.isMacOS
-          ? null
-          : [
-              'idjplugin', 'idjbackup', 'json', 'js', 'py', 'zip', 'txt', 'm3u', 'm3u8',
-            ],
+      allowedExtensions: Platform.isMacOS ? null : ['idjplugin', 'idjbackup', 'json', 'js', 'm3u', 'm3u8'],
     );
     final path = res?.files.single.path;
     if (path == null) return;
@@ -185,6 +176,7 @@ class _AddPluginOrCmsDialogState extends State<AddPluginOrCmsDialog> {
                           onSubmitted: (_) => _importUrl(),
                         ),
                         const SizedBox(height: 14),
+                        // 五条内置订阅：点一下就走和手输地址同一条导入链路。
                         BuiltinSubscriptionChips(
                           busy: widget.ctrl.importingSource,
                           activeUrl: _activeBuiltin,

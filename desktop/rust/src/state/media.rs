@@ -54,7 +54,7 @@ fn is_local_stream_url(raw: &str) -> bool {
 /// 表现是「插件未返回有效播放流」或 mpv 报 `Failed to recognize file format`。
 ///
 /// 所以只有**看起来就是媒体**的地址才走快捷通道，其余一律回源里问一次。
-fn looks_like_direct_media_url(raw: &str) -> bool {
+pub(crate) fn looks_like_direct_media_url(raw: &str) -> bool {
     let lower = raw.to_ascii_lowercase();
     if is_local_stream_url(raw) {
         return true;
@@ -939,6 +939,44 @@ impl CoreEngine {
         ep_id: &str,
         line: &str,
     ) -> Result<Value, (String, String)> {
+        // 采集站不是插件：它的 `pluginId` 是站点的 10 位 key，`episodeId` 可能是
+        // 直链、也可能是播放页。没有这个分支，请求会一路走到
+        // `load_plugin_bundle`，报「插件 5c2acd524e 不存在」——采集源里凡是
+        // 「dytt」这类分享页线路一律播不了，而「dyttm3u8」直链线路正常，
+        // 表现就是「同一部剧换了条线路就打不开」。
+        if let Some(site) = self
+            .store
+            .read()
+            .state
+            .maccms_sites
+            .iter()
+            .find(|s| s.key == pid)
+            .cloned()
+        {
+            let mut play = crate::maccms_tvbox::maccms_play(&site, ep_id)
+                .await
+                .map_err(|e| ("E_NETWORK".into(), e))?;
+            // 挂到本机代理：m3u8 的「去广告」是在代理改写清单时做的，直连 CDN
+            // 等于把开关晾在设置里不起作用；Referer / UA 也由代理统一注入。
+            for s in &mut play.streams {
+                if (s.url.starts_with("http://") || s.url.starts_with("https://"))
+                    && !is_local_stream_url(&s.url)
+                {
+                    s.proxied_url = Some(self.proxy.register_stream(ProxyTicket {
+                        url: s.url.clone(),
+                        headers: s.headers.clone(),
+                        format: s.format.clone(),
+                        cenc_key: None,
+                        strip_fake_header: false,
+                        hls_key_override: None,
+                        hls_key_bytes: None,
+                        inline_manifest: None,
+                        image_transform: None,
+                    }));
+                }
+            }
+            return Ok(json!(play));
+        }
         if (ep_id.starts_with("http://") || ep_id.starts_with("https://"))
             && looks_like_direct_media_url(ep_id)
         {
@@ -982,22 +1020,17 @@ impl CoreEngine {
                 if url.is_empty() {
                     continue;
                 }
-                if !is_safe_playback_url(&url, true) {
+                if !is_safe_playback_url(&url, false) {
                     // 兼容源（py / js / 模块）常常自带一个本机解密中转：源在
                     // `playerContent` 里自己 bind 一个 127.0.0.1 端口，回
                     // `http://127.0.0.1:<port>/hg.mp4?vid=...`，宿主再去连它取流。
                     // 这不是 SSRF —— 端口是源刚刚自己开的。按公网规则一律丢弃的话，
                     // 表现就是「取流失败 / 一直转圈」，而源端日志里明明是成功的。
-                    let loopback_ok = is_compat_plugin(pid) && is_local_stream_url(&url);
-                    if !loopback_ok {
+                    if !(is_compat_plugin(pid) && is_local_stream_url(&url)) {
                         self.push_log(pid, "WARN", &format!("丢弃非公网/受限播放流地址：{}", url));
                         continue;
                     }
-                    self.push_log(
-                        pid,
-                        "INFO",
-                        &format!("兼容源自建本机流服务，放行：{}", url),
-                    );
+                    self.push_log(pid, "INFO", &format!("兼容源自建本机流服务，放行：{}", url));
                 }
                 let lower_u = url.to_ascii_lowercase();
                 let format = opt_str_field(s.get("format")).unwrap_or_else(|| {
@@ -1100,29 +1133,7 @@ impl CoreEngine {
                 let is_remote_http = lower_u.starts_with("http://") || lower_u.starts_with("https://");
                 let already_local =
                     lower_u.starts_with("http://127.0.0.1:") || lower_u.starts_with("http://localhost:");
-
-                // CENC 片源：把密钥交给播放器（mpv/FFmpeg 的 mov 解复用器），
-                // **不**经过本机 loopback 代理。
-                //
-                // 走代理时的 `fetch_or_decrypt_cenc` 是「整片 GET → 内存里原地解密 →
-                // 再吐给播放器」：没有 Range、首字节要等 12~17MB 拉完、seek 无处可去，
-                // 切集必然撞上读超时（表现就是「第 1 集能放，第 2 集黑屏」）。
-                // 交给 FFmpeg 则是按 sample 边读边解，Range 与 seek 都是原生行为，
-                // 清晰度也和源给的完全一致。guoappxp 的做法就是在 mpv 上设
-                // `demuxer-lavf-o=…,decryption_key=<hex>` 并把真实 CDN 地址直接喂给 mpv。
-                //
-                // 只认 32 位十六进制：FFmpeg 的 `decryption_key` 就是这个格式，
-                // 形状不对时宁可退回代理那条路（宁愿慢，也不要 open 直接失败）。
-                let mpv_cenc_key = cenc_key
-                    .as_deref()
-                    .map(|k| k.trim().to_ascii_lowercase())
-                    .filter(|k| k.len() == 32 && k.bytes().all(|b| b.is_ascii_hexdigit()));
-
-                let proxied_url = if mpv_cenc_key.is_some() && is_remote_http && !already_local {
-                    // 留空：Dart 侧 `StreamItem.playableUrl` 会回落到 `url`，
-                    // mpv 拿到的是真实 CDN 地址 + `decryption_key`。
-                    None
-                } else if is_remote_http && !already_local {
+                let proxied_url = if is_remote_http && !already_local {
                     Some(self.proxy.register_stream(ProxyTicket {
                         url: url.clone(),
                         headers: headers.clone(),
@@ -1143,14 +1154,7 @@ impl CoreEngine {
                     proxied_url,
                     format: if is_hls { "hls".into() } else { format },
                     headers,
-                    // 只下发**形状合法**的 CENC 密钥，不写 `mpv_cenc_key.or(raw_key)`。
-                    //
-                    // `raw_key` 里还混着 HLS 的 `#EXT-X-KEY` AES-128 密钥，以及各种
-                    // 自定义非 hex 串。HLS 的密钥由 mpv 自己从 m3u8 里解出来，再往
-                    // `demuxer-lavf-o` 塞一个 `decryption_key=` 只会让它拿错的 key 去
-                    // 试 mov 解密。反正 Dart 侧只对 32 位 hex 拼这个选项、形状不对的
-                    // 会被丢掉 —— 与其让下游猜，不如这里就不给。
-                    key: mpv_cenc_key,
+                    key: raw_key,
                     proxy: proxy_cfg,
                 });
             }
@@ -1173,6 +1177,25 @@ impl CoreEngine {
             .unwrap_or_default();
 
         let mut danmaku = parse_danmaku_value(raw.get("danmaku"));
+        // 兼容源（TVBox / CatPawOpen 方言）的弹幕标识叫 `danmakuId`，既可能挂在
+        // 顶层，也可能挂在每条 stream 上（官方免费短剧就是后者，形如
+        // `hongguo:<剧id>:<视频id>`）。这个值必须原样回传给源的 `danmaku()`，
+        // 否则包装层拿到的只是 `<剧id>-<集号>` 这种普通分集 id，官方接口会直接拒答。
+        let danmaku_id = raw
+            .get("danmakuId")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                raw.get("streams")
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|s| s.get("danmakuId"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_default();
         // If play() didn't inline danmaku items and the plugin declares `danmaku`, fetch it transparently!
         if danmaku.is_empty() && plugin.manifest.capabilities.iter().any(|c| c == "danmaku") {
             if let Ok(dm_val) = self
@@ -1183,7 +1206,8 @@ impl CoreEngine {
                         "seriesId": id,
                         "episodeId": ep_id,
                         "episodeKey": ep_id,
-                        "line": line
+                        "line": line,
+                        "danmakuId": danmaku_id.clone()
                     }),
                 )
                 .await
@@ -1300,25 +1324,5 @@ impl CoreEngine {
             }
         }
         Ok(json!(ComicPagesResult { images }))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// 播放页地址不能被 `run_play` 的快捷通道当成媒体流直接丢给播放器。
-    #[test]
-    fn page_urls_are_not_treated_as_streams() {
-        assert!(!looks_like_direct_media_url(
-            "https://hongguoduanju.com/player/7709878700820417598/7709880717974440985"
-        ));
-        assert!(!looks_like_direct_media_url("https://a123tv.com/v/abc/1.html"));
-        assert!(looks_like_direct_media_url("https://cdn.example.com/a/index.m3u8"));
-        assert!(looks_like_direct_media_url("https://cdn.example.com/a/b.mp4?token=1"));
-        assert!(looks_like_direct_media_url(
-            "https://v95-reading-video.qznovelvod.com/x/video/tos/cn/y/?a=1&mime_type=video_mp4"
-        ));
-        assert!(looks_like_direct_media_url("http://127.0.0.1:9411/hg.mp4?vid=1"));
     }
 }

@@ -720,6 +720,7 @@ extension AppControllerSourcesExt on AppController {
   bool get isPlayingLive => activeLiveChannelTitle != null;
   double get effectiveVideoRate => AppController.effectiveRateFor(playbackSpeed, isLive: isPlayingLive);
   double get effectiveVideoVolume => videoMuted ? 0.0 : videoVolume.clamp(0.0, 1.0).toDouble();
+  double get effectiveMusicVolume => musicMuted ? 0.0 : musicVolume.clamp(0.0, 1.0).toDouble();
 
   void showToast(String msg) {
     toastMessage = msg;
@@ -847,6 +848,7 @@ extension AppControllerSourcesExt on AppController {
     final eqChanged = next.musicEqPreset != settings.musicEqPreset;
     final speedChanged = (next.defaultPlaybackSpeed - settings.defaultPlaybackSpeed).abs() > 0.01;
     final volChanged = (next.videoVolume - settings.videoVolume).abs() > 0.005;
+    final musicVolChanged = (next.musicVolume - settings.musicVolume).abs() > 0.005;
     final patch = next.changedFieldsSince(settings);
     settings = next;
     if (speedChanged) {
@@ -860,9 +862,14 @@ extension AppControllerSourcesExt on AppController {
       videoMuted = videoVolume <= 0.001;
       unawaited(videoPlayer.setVolume(effectiveVideoVolume * 100.0).catchError((_) {}));
     }
+    if (musicVolChanged) {
+      musicVolume = next.musicVolume.clamp(0.0, 1.0).toDouble();
+      musicMuted = musicVolume <= 0.001;
+      unawaited(musicPlayer.setVolume(effectiveMusicVolume * 100.0).catchError((_) {}));
+    }
     notifyListeners();
     if (hwChanged) {
-      unawaited(_configureMpvProperties(useHardware: next.hardwareDecode, cencKey: _activeStreamKey));
+      unawaited(_configureMpvProperties(useHardware: next.hardwareDecode));
     }
     if (!next.enableTelegram && activeTab == NavTab.telegram) {
       setTab(NavTab.home);

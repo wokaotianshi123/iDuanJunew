@@ -7,6 +7,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
@@ -72,6 +73,7 @@ import coil.compose.AsyncImage
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlin.math.floor
 
 private const val GRID_COLUMNS = 8
 private const val THUMB_WIDTH_DP = 40
@@ -276,13 +278,17 @@ fun TvCollectionScreen(title: String, ids: List<String>) {
     }
 }
 
-/** 海报网格：每行 [GRID_COLUMNS] 张，按前缀生成焦点 key。 */
+/** 海报网格：按可用宽度自适应列数（上限 [GRID_COLUMNS]），按前缀生成焦点 key。 */
 @Composable
 private fun PosterCards(shows: List<HGSeries>, prefix: String, onOpen: (String) -> Unit) {
-    Column(verticalArrangement = Arrangement.spacedBy(TvDimens.spaceXl)) {
-        shows.chunked(GRID_COLUMNS).forEach { rowItems ->
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(TvDimens.spaceLg)) {
-                rowItems.forEach { s -> TvPosterCard(s, key = "$prefix:${s.seriesId}", onClick = { Catalog.rememberPreview(s.seriesId, s.title, s.cover); onOpen(s.seriesId) }, meta = HomeFmt.meta(s), zone = "$prefix:grid") }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val gap = TvDimens.spaceLg
+        val columns = floor((maxWidth + gap) / (TvDimens.posterWidth + gap)).toInt().coerceIn(1, GRID_COLUMNS)
+        Column(verticalArrangement = Arrangement.spacedBy(TvDimens.spaceXl)) {
+            shows.chunked(columns).forEach { rowItems ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(gap)) {
+                    rowItems.forEach { s -> TvPosterCard(s, key = "$prefix:${s.seriesId}", onClick = { Catalog.rememberPreview(s.seriesId, s.title, s.cover); onOpen(s.seriesId) }, meta = HomeFmt.meta(s), zone = "$prefix:grid") }
+                }
             }
         }
     }
@@ -351,11 +357,13 @@ private fun FavoriteGrid(shows: List<HGSeries>, deletion: Int, onOpen: (HGSeries
     }) { measurables, constraints ->
         val horizontalGap = TvDimens.spaceLg.roundToPx()
         val verticalGap = TvDimens.spaceXl.roundToPx()
+        val posterPx = TvDimens.posterWidth.roundToPx()
+        val columns = ((constraints.maxWidth + horizontalGap) / (posterPx + horizontalGap).coerceAtLeast(1)).coerceIn(1, GRID_COLUMNS)
         var x = 0
         var y = 0
         var rowHeight = 0
         val positions = measurables.mapIndexed { index, measurable ->
-            if (index > 0 && index % GRID_COLUMNS == 0) {
+            if (index > 0 && index % columns == 0) {
                 x = 0
                 y += rowHeight + verticalGap
                 rowHeight = 0

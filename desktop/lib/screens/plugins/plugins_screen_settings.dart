@@ -202,6 +202,12 @@ extension _PluginsScreenSettingsExt on _PluginsScreenState {
                 onChanged: (v) => ctrl.updateSettings(ctrl.settings.copyWith(hardwareDecode: v)),
               ),
               _SettingSwitchRow(
+                title: '去广告',
+                subtitle: '剔除播放列表里插播的广告分片（按来源 host/目录识别）；整段贴片无法与正片区分，不做处理',
+                value: ctrl.settings.adBlock,
+                onChanged: (v) => ctrl.updateSettings(ctrl.settings.copyWith(adBlock: v)),
+              ),
+              _SettingSwitchRow(
                 title: 'HDR 色调映射',
                 subtitle: '自动适配 SDR / XDR 桌面显示器，杜绝灰片与过曝',
                 value: ctrl.settings.hdrToneMapping,
@@ -237,7 +243,7 @@ extension _PluginsScreenSettingsExt on _PluginsScreenState {
                     const SizedBox(height: 8),
                     Builder(
                       builder: (_) {
-                        const ratios = [0.24, 0.34, 0.50, 0.72];
+                        const ratios = [0.25, 0.34, 0.50, 0.75, 1.00];
                         int bestIdx = 0;
                         double bestDiff = 99;
                         for (int i = 0; i < ratios.length; i++) {
@@ -248,11 +254,103 @@ extension _PluginsScreenSettingsExt on _PluginsScreenState {
                           }
                         }
                         return YMSegmentedTabs(
-                          labels: const ['1/4 屏', '1/3 屏', '半屏', '3/4 屏'],
+                          labels: const ['1/4 屏', '1/3 屏', '半屏', '3/4 屏', '全屏'],
                           selectedIndex: bestIdx,
                           onChanged: (i) => ctrl.updateSettings(ctrl.settings.copyWith(danmakuTopRatio: ratios[i])),
                         );
                       },
+                    ),
+                    const SizedBox(height: 14),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text(
+                          '默认弹幕字号',
+                          style: TextStyle(color: c.text, fontSize: 14, fontWeight: FontWeight.w600),
+                        ),
+                        Text(
+                          '${ctrl.settings.danmakuFontSize.round()} px',
+                          style: IdjFonts.monoStyle(color: c.accent, fontSize: 12.5, fontWeight: FontWeight.w700),
+                        ),
+                      ],
+                    ),
+                    Slider(
+                      value: ctrl.settings.danmakuFontSize.clamp(kDanmakuMinFontSize, kDanmakuMaxFontSize),
+                      min: kDanmakuMinFontSize,
+                      max: kDanmakuMaxFontSize,
+                      divisions: 40,
+                      activeColor: c.accent,
+                      onChanged: (v) => ctrl.updateSettings(ctrl.settings.copyWith(danmakuFontSize: v.roundToDouble())),
+                    ),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: kDanmakuFontPresets.map((p) {
+                        final on = (ctrl.settings.danmakuFontSize - p.size).abs() < 1.5;
+                        return YMControlSurface(
+                          radius: 999,
+                          height: 28,
+                          focused: on,
+                          padding: const EdgeInsets.symmetric(horizontal: 11),
+                          onTap: () => ctrl.updateSettings(ctrl.settings.copyWith(danmakuFontSize: p.size)),
+                          child: Center(
+                            child: Text(
+                              '${p.label} ${p.size.round()}px',
+                              style: TextStyle(
+                                color: on ? c.accent : c.secondary,
+                                fontSize: 12,
+                                fontWeight: on ? FontWeight.w700 : FontWeight.w500,
+                              ),
+                            ),
+                          ),
+                        );
+                      }).toList(),
+                    ),
+                    const SizedBox(height: 14),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text(
+                          '默认弹幕速度',
+                          style: TextStyle(color: c.text, fontSize: 14, fontWeight: FontWeight.w600),
+                        ),
+                        Text(
+                          danmakuSpeedLabel(ctrl.settings.danmakuSpeed),
+                          style: IdjFonts.monoStyle(color: c.accent, fontSize: 12.5, fontWeight: FontWeight.w700),
+                        ),
+                      ],
+                    ),
+                    Slider(
+                      value: ctrl.settings.danmakuSpeed.clamp(kDanmakuMinSpeed, kDanmakuMaxSpeed),
+                      min: kDanmakuMinSpeed,
+                      max: kDanmakuMaxSpeed,
+                      divisions: 30,
+                      activeColor: c.accent,
+                      onChanged: (v) => ctrl.updateSettings(ctrl.settings.copyWith(danmakuSpeed: (v * 20).round() / 20.0)),
+                    ),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: kDanmakuSpeedPresets.map((p) {
+                        final on = (ctrl.settings.danmakuSpeed - p.speed).abs() < 0.06;
+                        return YMControlSurface(
+                          radius: 999,
+                          height: 28,
+                          focused: on,
+                          padding: const EdgeInsets.symmetric(horizontal: 11),
+                          onTap: () => ctrl.updateSettings(ctrl.settings.copyWith(danmakuSpeed: p.speed)),
+                          child: Center(
+                            child: Text(
+                              '${p.label} ${p.speed.toStringAsFixed(2)}×',
+                              style: TextStyle(
+                                color: on ? c.accent : c.secondary,
+                                fontSize: 12,
+                                fontWeight: on ? FontWeight.w700 : FontWeight.w500,
+                              ),
+                            ),
+                          ),
+                        );
+                      }).toList(),
                     ),
                     const SizedBox(height: 12),
                     Row(

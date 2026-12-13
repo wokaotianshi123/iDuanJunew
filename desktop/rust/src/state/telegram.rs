@@ -17,18 +17,8 @@ struct ChannelLoadFailure {
 }
 
 impl CoreEngine {
-    pub(crate) async fn dispatch_telegram(
-        &self,
-        method: &str,
-        p: Value,
-    ) -> Result<Value, (String, String)> {
-        let str_p = |k: &str| -> String {
-            p.get(k)
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string()
-        };
+    pub(crate) async fn dispatch_telegram(&self, method: &str, p: Value) -> Result<Value, (String, String)> {
+        let str_p = |k: &str| -> String { p.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string() };
 
         match method {
             "tg.state" => {
@@ -69,14 +59,12 @@ impl CoreEngine {
                         TgDeepLink::Invite { .. } => {
                             return Err((
                                 "E_PARSE".into(),
-                                "这是私有邀请链接（t.me/+...），请先登录 TG API 后点击邀请链接直接加入".into(),
+                                "这是私有邀请链接（t.me/+...），请先登录 TG API 后点击邀请链接直接加入"
+                                    .into(),
                             ));
                         }
                         TgDeepLink::Bot { .. } => {
-                            return Err((
-                                "E_PARSE".into(),
-                                "这是机器人链接（?start=），并非公开频道".into(),
-                            ));
+                            return Err(("E_PARSE".into(), "这是机器人链接（?start=），并非公开频道".into()));
                         }
                         TgDeepLink::PrivateChat { .. } => {
                             return Err((
@@ -91,14 +79,10 @@ impl CoreEngine {
                 let username = TgChannel::normalize(&raw).ok_or_else(|| {
                     (
                         "E_PARSE".to_string(),
-                        "无效的 Telegram 频道名称或链接（示例：@durov 或 https://t.me/AV16899）"
-                            .to_string(),
+                        "无效的 Telegram 频道名称或链接（示例：@durov 或 https://t.me/AV16899）".to_string(),
                     )
                 })?;
-                let is_adult = p
-                    .get("isAdult")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                let is_adult = p.get("isAdult").and_then(Value::as_bool).unwrap_or(false);
                 let ad_block = p.get("adBlock").and_then(Value::as_bool).unwrap_or(true);
 
                 {
@@ -123,10 +107,7 @@ impl CoreEngine {
                 ch.ad_block = ad_block;
 
                 // Enrich channel metadata (MTProto-first when logged in, web fallback when logged out)
-                let mtproto_ready = self
-                    .tg
-                    .wait_until_settled(Duration::from_millis(2500))
-                    .await;
+                let mtproto_ready = self.tg.wait_until_settled(Duration::from_millis(2500)).await;
                 let mut fetched_via_mtproto = false;
                 if mtproto_ready {
                     if let Ok(page) = self.tg.channel_page(&username, None, None, 15).await {
@@ -141,9 +122,7 @@ impl CoreEngine {
                     }
                 }
                 if !fetched_via_mtproto {
-                    match fetch_web_channel_page(&base_url, &username, None, None, Some(&self.proxy))
-                        .await
-                    {
+                    match fetch_web_channel_page(&base_url, &username, None, None, Some(&self.proxy)).await {
                         Ok(page) => {
                             if let Some(info) = page.info {
                                 ch.username = info.username;
@@ -153,9 +132,7 @@ impl CoreEngine {
                                 ch.about = info.about;
                             }
                         }
-                        Err(TgWebError::PreviewDisabled {
-                            reason, landing, ..
-                        }) => {
+                        Err(TgWebError::PreviewDisabled { reason, landing, .. }) => {
                             ch.preview_unavailable = Some(reason);
                             if let Some(info) = landing {
                                 if !info.title.is_empty() {
@@ -238,17 +215,11 @@ impl CoreEngine {
 
             "tg.post.resolve" => {
                 let channel = str_p("channel");
-                let msg_id = p
-                    .get("msgId")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0) as i32;
+                let msg_id = p.get("msgId").and_then(Value::as_i64).unwrap_or(0) as i32;
                 if channel.is_empty() || msg_id <= 0 {
                     return Err(("E_PARSE".into(), "缺少有效的 channel 或 msgId".into()));
                 }
-                let mtproto_ready = self
-                    .tg
-                    .wait_until_settled(Duration::from_millis(3500))
-                    .await;
+                let mtproto_ready = self.tg.wait_until_settled(Duration::from_millis(3500)).await;
                 if mtproto_ready {
                     let post = self
                         .tg
@@ -338,18 +309,15 @@ impl CoreEngine {
             }
 
             "tg.rule.suggest" => {
-                let post: TgPost = serde_json::from_value(
-                    p.get("post").cloned().unwrap_or(Value::Null),
-                )
-                .map_err(|e| ("E_PARSE".to_string(), format!("无效的帖子对象：{}", e)))?;
+                let post: TgPost = serde_json::from_value(p.get("post").cloned().unwrap_or(Value::Null))
+                    .map_err(|e| ("E_PARSE".to_string(), format!("无效的帖子对象：{}", e)))?;
                 Ok(json!({ "suggestions": suggest_rules(&post) }))
             }
 
             "tg.filter.config" => {
                 let mut next_base: Option<String> = None;
                 if let Some(b) = p.get("baseUrl").and_then(Value::as_str) {
-                    next_base =
-                        Some(normalize_tg_base_url(b).map_err(|e| ("E_PARSE".to_string(), e))?);
+                    next_base = Some(normalize_tg_base_url(b).map_err(|e| ("E_PARSE".to_string(), e))?);
                 }
                 let mut s = self.store.write();
                 if let Some(mode) = p.get("filterMode").and_then(Value::as_str) {
@@ -393,11 +361,7 @@ impl CoreEngine {
                 Ok(json!(st))
             }
             "tg.auth.start" => {
-                let st = self
-                    .tg
-                    .start()
-                    .await
-                    .map_err(|e| ("E_TG_AUTH".to_string(), e))?;
+                let st = self.tg.start().await.map_err(|e| ("E_TG_AUTH".to_string(), e))?;
                 Ok(json!(st))
             }
             "tg.auth.phone" => {
@@ -419,10 +383,7 @@ impl CoreEngine {
                 Ok(json!(st))
             }
             "tg.auth.password" => {
-                let pw = p
-                    .get("password")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+                let pw = p.get("password").and_then(Value::as_str).unwrap_or("");
                 let st = self
                     .tg
                     .send_password(pw)
@@ -446,10 +407,7 @@ impl CoreEngine {
                 Ok(json!(st))
             }
             "tg.auth.sensitive" => {
-                let enabled = p
-                    .get("enabled")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
+                let enabled = p.get("enabled").and_then(Value::as_bool).unwrap_or(true);
                 let st = self
                     .tg
                     .set_sensitive_content(enabled)
@@ -458,10 +416,7 @@ impl CoreEngine {
                 Ok(json!(st))
             }
             "tg.chats.list" => {
-                let limit = p
-                    .get("limit")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(150) as usize;
+                let limit = p.get("limit").and_then(Value::as_u64).unwrap_or(150) as usize;
                 let chats = self
                     .tg
                     .list_dialogs(limit)
@@ -614,14 +569,8 @@ impl CoreEngine {
                 Err(mt_err) => {
                     // Only attempt web fallback if channel isn't already known to have web preview disabled
                     if prev_unavailable.is_none() {
-                        if let Ok(web_page) = fetch_web_channel_page(
-                            base_url,
-                            username,
-                            before,
-                            query,
-                            Some(&self.proxy),
-                        )
-                        .await
+                        if let Ok(web_page) =
+                            fetch_web_channel_page(base_url, username, before, query, Some(&self.proxy)).await
                         {
                             return Ok(web_page);
                         }
@@ -637,9 +586,7 @@ impl CoreEngine {
 
         match fetch_web_channel_page(base_url, username, before, query, Some(&self.proxy)).await {
             Ok(page) => Ok(page),
-            Err(TgWebError::PreviewDisabled {
-                reason, landing, ..
-            }) => {
+            Err(TgWebError::PreviewDisabled { reason, landing, .. }) => {
                 let msg = format!(
                     "@{} 网页预览受限（{}），请点击右上角「TG API 登录」后直接浏览",
                     username, reason
@@ -684,10 +631,7 @@ impl CoreEngine {
             })
             .unwrap_or_default();
 
-        let mtproto_ready = self
-            .tg
-            .wait_until_settled(Duration::from_millis(3500))
-            .await;
+        let mtproto_ready = self.tg.wait_until_settled(Duration::from_millis(3500)).await;
 
         let (targets, base_url): (Vec<(String, Option<String>)>, String) = {
             let s = self.store.read();
@@ -725,29 +669,29 @@ impl CoreEngine {
 
         let results: Vec<(String, Result<TgChannelPage, Box<ChannelLoadFailure>>)> =
             stream::iter(targets.into_iter().map(|(uname, prev_unavail)| {
-            let before_for_ch = if !single_channel.is_empty() {
-                single_before
-            } else {
-                cursors_in.get(&uname.to_ascii_lowercase()).copied()
-            };
-            let base = base_url.clone();
-            async move {
-                let res = self
-                    .load_single_channel_page(
-                        &uname,
-                        before_for_ch,
-                        None,
-                        mtproto_ready,
-                        &base,
-                        prev_unavail.as_deref(),
-                    )
-                    .await;
-                (uname, res)
-            }
-        }))
-        .buffer_unordered(5)
-        .collect()
-        .await;
+                let before_for_ch = if !single_channel.is_empty() {
+                    single_before
+                } else {
+                    cursors_in.get(&uname.to_ascii_lowercase()).copied()
+                };
+                let base = base_url.clone();
+                async move {
+                    let res = self
+                        .load_single_channel_page(
+                            &uname,
+                            before_for_ch,
+                            None,
+                            mtproto_ready,
+                            &base,
+                            prev_unavail.as_deref(),
+                        )
+                        .await;
+                    (uname, res)
+                }
+            }))
+            .buffer_unordered(5)
+            .collect()
+            .await;
 
         let mut all_posts: Vec<TgPost> = Vec::new();
         let mut next_cursors: HashMap<String, i32> = HashMap::new();
@@ -783,8 +727,7 @@ impl CoreEngine {
                                     sub.avatar = info.avatar;
                                     store_dirty = true;
                                 }
-                                if !info.subscribers.is_empty() && sub.subscribers != info.subscribers
-                                {
+                                if !info.subscribers.is_empty() && sub.subscribers != info.subscribers {
                                     sub.subscribers = info.subscribers;
                                     store_dirty = true;
                                 }
@@ -899,10 +842,7 @@ impl CoreEngine {
             .trim()
             .trim_start_matches('@')
             .to_string();
-        let mtproto_ready = self
-            .tg
-            .wait_until_settled(Duration::from_millis(3500))
-            .await;
+        let mtproto_ready = self.tg.wait_until_settled(Duration::from_millis(3500)).await;
 
         let (targets, base_url): (Vec<(String, Option<String>)>, String) = {
             let s = self.store.read();
@@ -923,30 +863,26 @@ impl CoreEngine {
 
         let results: Vec<(String, Result<TgChannelPage, Box<ChannelLoadFailure>>)> =
             stream::iter(targets.into_iter().map(|(uname, prev_unavail)| {
-            let q = query.clone();
-            let base = base_url.clone();
-            let b = if !single_channel.is_empty() {
-                before
-            } else {
-                None
-            };
-            async move {
-                let res = self
-                    .load_single_channel_page(
-                        &uname,
-                        b,
-                        Some(&q),
-                        mtproto_ready,
-                        &base,
-                        prev_unavail.as_deref(),
-                    )
-                    .await;
-                (uname, res)
-            }
-        }))
-        .buffer_unordered(4)
-        .collect()
-        .await;
+                let q = query.clone();
+                let base = base_url.clone();
+                let b = if !single_channel.is_empty() { before } else { None };
+                async move {
+                    let res = self
+                        .load_single_channel_page(
+                            &uname,
+                            b,
+                            Some(&q),
+                            mtproto_ready,
+                            &base,
+                            prev_unavail.as_deref(),
+                        )
+                        .await;
+                    (uname, res)
+                }
+            }))
+            .buffer_unordered(4)
+            .collect()
+            .await;
 
         let mut all_posts = Vec::new();
         let mut next_before = None;
@@ -976,8 +912,7 @@ fn sanitize_download_filename(raw: &str, url: &str) -> String {
         .trim()
         .chars()
         .map(|c| {
-            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control()
-            {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
                 '_'
             } else {
                 c
@@ -1021,5 +956,10 @@ fn default_downloads_path(file_name: &str) -> PathBuf {
             return alt;
         }
     }
-    downloads.join(format!("{}_{}{}", stem, chrono::Utc::now().timestamp_millis(), ext))
+    downloads.join(format!(
+        "{}_{}{}",
+        stem,
+        chrono::Utc::now().timestamp_millis(),
+        ext
+    ))
 }

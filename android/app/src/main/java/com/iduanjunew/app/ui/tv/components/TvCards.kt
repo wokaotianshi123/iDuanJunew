@@ -26,6 +26,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -38,6 +39,7 @@ import com.iduanjunew.app.ui.theme.IdjThemeColors
 import com.iduanjunew.app.ui.tv.focus.tvFocus
 import com.iduanjunew.app.ui.tv.theme.TvDimens
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 
 private val PosterShape = RoundedCornerShape(TvDimens.posterRadius)
 private val WideShape = RoundedCornerShape(TvDimens.cardRadius)
@@ -65,7 +67,13 @@ fun TvPosterCard(
         Box(Modifier.fillMaxWidth().aspectRatio(3f / 4f).clip(PosterShape).background(c.elevated).border(1.dp, c.cardBorder, PosterShape)) {
             var unavailable by androidx.compose.runtime.remember(series.cover) { androidx.compose.runtime.mutableStateOf(false) }
             if (series.cover.isBlank() || unavailable) TvPosterPlaceholder(series.title)
-            else AsyncImage(series.cover, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop, onError = { unavailable = true })
+            else {
+                val ctx = LocalContext.current
+                val req = androidx.compose.runtime.remember(series.cover) {
+                    ImageRequest.Builder(ctx).data(series.cover).size(240, 320).build()
+                }
+                AsyncImage(req, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop, onError = { unavailable = true })
+            }
             HomeFmt.progress(series)?.let { TvPosterBadge(it, Modifier.align(Alignment.BottomStart).padding(5.dp)) }
             if (rank > 0) TvRankBadge(rank, Modifier.align(Alignment.TopStart).padding(4.dp))
         }
@@ -76,11 +84,40 @@ fun TvPosterCard(
     }
 }
 
-/** 没有封面时的占位：玻璃底 + 居中剧名首两字。 */
+/** 没有封面时的占位：黑曜石渐变底 + 微妙青柠高光 + 居中双字徽章，告别死板灰块。 */
 @Composable
 internal fun TvPosterPlaceholder(title: String, modifier: Modifier = Modifier) {
-    Box(modifier.fillMaxSize().background(IdjThemeColors.elevated), contentAlignment = Alignment.Center) {
-        Text(title.take(2), color = IdjThemeColors.secondary, fontSize = TvDimens.textTitle, fontWeight = FontWeight.Bold)
+    val c = IdjThemeColors
+    Box(
+        modifier
+            .fillMaxSize()
+            .background(
+                Brush.linearGradient(
+                    colors = listOf(Color(0xFF1D1F28), Color(0xFF121319), Color(0xFF0E0F14)),
+                ),
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.radialGradient(
+                        colors = listOf(c.accent.copy(alpha = 0.12f), Color.Transparent),
+                        radius = 220f,
+                    ),
+                ),
+        )
+        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            TvIconView(TvIcon.Movie, tint = c.accent.copy(alpha = 0.55f), size = 20.dp)
+            Text(
+                title.take(2),
+                color = c.text.copy(alpha = 0.78f),
+                fontSize = TvDimens.textBody,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+            )
+        }
     }
 }
 
@@ -125,7 +162,11 @@ fun TvContinueCard(progress: WatchProgress, key: String, onClick: () -> Unit, mo
     val ratio = progress.fraction
     Box(focus.modifier.then(modifier).width(TvDimens.wideCardWidth).aspectRatio(16f / 9f).clip(WideShape).background(c.elevated).border(1.dp, c.cardBorder, WideShape)) {
         val cover = progress.cover.ifEmpty { Catalog.peekCover(progress.seriesId) }
-        AsyncImage(cover, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        val ctx = LocalContext.current
+        val req = androidx.compose.runtime.remember(cover) {
+            ImageRequest.Builder(ctx).data(cover).size(360, 202).build()
+        }
+        AsyncImage(req, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
         Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0.25f to Color.Transparent, 1f to Color.Black.copy(alpha = 0.88f))))
         Column(Modifier.align(Alignment.BottomStart).fillMaxSize().padding(horizontal = TvDimens.spaceLg, vertical = TvDimens.spaceMd), verticalArrangement = Arrangement.Bottom) {
             TvEllipsis(progress.title, color = Color.White, fontSize = TvDimens.textBody, fontWeight = FontWeight.Bold)

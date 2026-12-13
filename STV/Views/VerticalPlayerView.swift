@@ -92,9 +92,9 @@ struct PlayerScreen: View {
         )
     }
 
-    private var landscape: Bool { vClass == .compact || (layoutMetrics.isPad && layoutMetrics.isLandscape) }
+    private var landscape: Bool { vClass == .compact || (layoutMetrics.isTabletCanvas && layoutMetrics.isLandscape) }
     private var canShowPadSplit: Bool {
-        layoutMetrics.isPad && layoutMetrics.isLandscape && layoutMetrics.width >= 840 && aspect < 1.0 && !co.pipActive && !co.episodes.isEmpty
+        layoutMetrics.isTabletCanvas && layoutMetrics.isLandscape && layoutMetrics.width >= 840 && aspect < 1.0 && !co.pipActive && !co.episodes.isEmpty
     }
 
     init(series: HGSeries, startIndex: Int?, detail: HGSeriesDetail? = nil, resolve: ((Int) async throws -> PlaybackCoordinator.Source)? = nil, onSwitchSeries: @escaping (HGSeries) -> Void = { _ in }) {
@@ -480,7 +480,19 @@ struct PlayerScreen: View {
             line: ep?.page ?? lineName,
             streamURL: co.chosen[i]?.url ?? ""
         )
-        return DanmakuOverlay(co: co, seriesId: series.seriesId, vid: vid, source: co.danmakuURL[i], pluginID: series.source.pluginID, pluginContext: ctx, landscape: landscape, laneTop: r.top, laneCount: r.rows, previewActive: previewActive)
+        return DanmakuOverlay(
+            co: co,
+            seriesId: series.seriesId,
+            vid: vid,
+            source: co.danmakuURL[i],
+            pluginID: series.source.pluginID,
+            pluginContext: ctx,
+            landscape: landscape,
+            laneTop: r.top,
+            laneCount: r.rows,
+            previewActive: previewActive,
+            playbackPaused: co.paused || co.waitingForMedia || co.pipActive
+        )
             .onAppear { if ins.top > stableSafeTop { stableSafeTop = ins.top } }
             .compatOnChange(of: ins.top) { newTop in if newTop > stableSafeTop { stableSafeTop = newTop } }
             .frame(width: full.width, height: full.height)
@@ -764,7 +776,9 @@ struct PlayerScreen: View {
                     }
                 }
             }
-            .padding(.horizontal, 16).padding(.top, ins.top)
+            .padding(.leading, max(16, ins.leading))
+            .padding(.trailing, max(16, ins.trailing))
+            .padding(.top, ins.top)
             .opacity(dim)
             .modifier(ChromeFade(on: chrome))
             if showTech {
@@ -842,7 +856,8 @@ struct PlayerScreen: View {
                     .opacity(dim)
                     .modifier(ChromeFade(on: chrome))
                 }
-                .padding(.horizontal, 18)
+                .padding(.leading, max(18, ins.leading))
+                .padding(.trailing, max(18, ins.trailing))
                 .padding(.bottom, max(10, ins.bottom))
             }
         }
@@ -920,7 +935,8 @@ struct PlayerScreen: View {
     /// Title + episode sit beside 返回; tech line, 连播 switch, lock and exit on the right; full-width progress row, then
     /// 跳过片头 on the left and the labelled glass chips on the right. Hidden completely in immersive playback.
     private func landscapeControls(_ full: CGSize, ins: EdgeInsets, chrome: Bool, interactive: Bool) -> some View {
-        let side = max(ins.leading, ins.trailing, 64) + 2
+        let leadSide = layoutMetrics.isTabletCanvas ? max(ins.leading + 12, 24) : (max(ins.leading, ins.trailing, 64) + 2)
+        let trailSide = layoutMetrics.isTabletCanvas ? max(ins.trailing + 12, 24) : (max(ins.leading, ins.trailing, 64) + 2)
         return VStack(spacing: 0) {
             LiquidGlassGroup(spacing: 10) {
                 HStack(spacing: 10) {
@@ -959,15 +975,17 @@ struct PlayerScreen: View {
                                 .accessibilityIdentifier("player.lock")
                             PlayerClusterIcon(symbol: "ellipsis", label: "更多", tint: panel == .more ? STVTheme.accent : .white) { toggle(.more) }
                                 .accessibilityIdentifier("player.more")
-                            PlayerClusterIcon(symbol: "arrow.down.right.and.arrow.up.left", label: "退出横屏") { OrientationGate.exitLandscape(reunlockAfter: !isPortraitVideo); flashChrome() }
-                                .accessibilityIdentifier("player.exitFullscreen")
+                            if !layoutMetrics.isTabletCanvas {
+                                PlayerClusterIcon(symbol: "arrow.down.right.and.arrow.up.left", label: "退出横屏") { OrientationGate.exitLandscape(reunlockAfter: !isPortraitVideo); flashChrome() }
+                                    .accessibilityIdentifier("player.exitFullscreen")
+                            }
                         }
                     }
                     .opacity(dim).modifier(ChromeFade(on: chrome))
                 }
             }
             .frame(height: 44)
-            .padding(.horizontal, side).padding(.top, 16)
+            .padding(.leading, leadSide).padding(.trailing, trailSide).padding(.top, max(ins.top, 16))
             Spacer(minLength: 0)
             if let i = co.current, co.episodes.indices.contains(i) {
                 VStack(spacing: 12) {
@@ -997,7 +1015,8 @@ struct PlayerScreen: View {
                     }
                     .opacity(dim).modifier(ChromeFade(on: chrome))
                 }
-                .padding(.horizontal, side)
+                .padding(.leading, leadSide)
+                .padding(.trailing, trailSide)
                 .padding(.bottom, max(ins.bottom, 8) + 4)
             }
         }

@@ -26,8 +26,7 @@ class _HomeScreenState extends State<HomeScreen> {
   final _scrollCtrl = ScrollController();
   int _heroIdx = 0;
   bool _showBackToTop = false;
-
-  /// 正在导入的内置订阅（首页快速面板里那排 chip）。
+  /// 当前被点中的内置订阅（chip 高亮），导入结束即清空。
   String? _activeBuiltinUrl;
 
   @override
@@ -57,11 +56,7 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _pickLocalPluginOrBackup() async {
     final res = await FilePicker.platform.pickFiles(
       type: Platform.isMacOS ? FileType.any : FileType.custom,
-      allowedExtensions: Platform.isMacOS
-          ? null
-          : [
-              'idjplugin', 'idjbackup', 'json', 'js', 'py', 'zip', 'txt', 'm3u', 'm3u8', 'mp4', 'mkv',
-            ],
+      allowedExtensions: Platform.isMacOS ? null : ['idjplugin', 'idjbackup', 'json', 'js', 'm3u', 'm3u8', 'mp4', 'mkv'],
     );
     final path = res?.files.single.path;
     if (path != null) {
@@ -1077,7 +1072,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     ),
                   ],
                   const SizedBox(height: 14),
-                  // 五个内置订阅：点一下就走和手输地址同一条导入链路。
+                  // 五条内置订阅：点一下就走和手输地址同一条导入链路。
                   BuiltinSubscriptionChips(
                     compact: true,
                     busy: ctrl.importingSource,

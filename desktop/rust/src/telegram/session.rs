@@ -201,10 +201,7 @@ impl Session for JsonFileSession {
         let dc_option = dc_option.clone();
         Box::pin(async move {
             {
-                self.data
-                    .lock()
-                    .dc_options
-                    .insert(dc_option.id, dc_option);
+                self.data.lock().dc_options.insert(dc_option.id, dc_option);
             }
             let _ = self.flush();
             Ok(())

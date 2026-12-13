@@ -1,6 +1,7 @@
 package com.iduanjunew.app.ui.tv.sources
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -59,23 +60,37 @@ fun TvSourcesScreen() {
     val adult = app.cms.adultUnlocked
     val plugins = store.plugins.filter { adult || !it.adult }
     val subscriptions = store.subscriptions.toList()
+    val adultPluginCount = store.plugins.count { it.adult }
+    val adultSubCount = subscriptions.sumOf { sub -> sub.plugins.count { it.adult == true } }
     val updates = newestUpdates(plugins, subscriptions, adult)
     TvPage(routeKey = TvRoutes.SOURCES, initialFocus = { plugins.firstOrNull()?.let { "sources:toggle:${it.id}" } ?: "sources:add:url" }) {
         TvPageShell {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(TvDimens.spaceXxl)) {
-                SourcesAside(plugins, updates.size, subscriptions.size)
-                SourcesMain(plugins, subscriptions, updates, Modifier.weight(1f))
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                if (maxWidth >= 700.dp) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(TvDimens.spaceXxl)) {
+                        SourcesAside(plugins, updates.size, subscriptions.size, Modifier.width(ASIDE_WIDTH_DP.dp))
+                        SourcesMain(plugins, subscriptions, updates, adult, adultPluginCount, adultSubCount, Modifier.weight(1f))
+                    }
+                } else {
+                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(TvDimens.spaceXl)) {
+                        SourcesAside(plugins, updates.size, subscriptions.size, Modifier.fillMaxWidth())
+                        SourcesMain(plugins, subscriptions, updates, adult, adultPluginCount, adultSubCount, Modifier.fillMaxWidth())
+                    }
+                }
             }
         }
     }
 }
 
-/** 右栏：按类型分组的开关、已导入订阅、添加片源、播放设置。 */
+/** 右栏：按类型分组的开关、已导入订阅、添加片源、成人内容开关、播放设置。 */
 @Composable
 private fun SourcesMain(
     plugins: List<PluginStore.Installed>,
     subscriptions: List<PluginSubscription>,
     updates: Map<String, String>,
+    adult: Boolean,
+    adultPluginCount: Int,
+    adultSubCount: Int,
     modifier: Modifier,
 ) {
     val toast = LocalTvToast.current
@@ -89,6 +104,7 @@ private fun SourcesMain(
         pluginGroups(plugins).forEach { (kind, list) -> KindGroup(kind, list, updates, toast) }
         if (subscriptions.isNotEmpty()) SubscriptionsSection(subscriptions, host, scope, toast)
         AddSection(host, onInstall)
+        AdultSection(adult, adultPluginCount, adultSubCount, host, toast)
         PlaybackSection(speed, autoNext, ctx, host, toast)
     }
 }
@@ -263,16 +279,16 @@ private fun newestUpdates(
 
 /** 左栏：标题、说明与健康卡。 */
 @Composable
-private fun SourcesAside(plugins: List<PluginStore.Installed>, updates: Int, subscriptions: Int) {
+private fun SourcesAside(plugins: List<PluginStore.Installed>, updates: Int, subscriptions: Int, modifier: Modifier = Modifier) {
     val c = IdjThemeColors
     val enabled = plugins.count { it.enabled }
     val subCount = maxOf(subscriptions, plugins.count { it.origin.startsWith("订阅") })
-    Column(Modifier.width(ASIDE_WIDTH_DP.dp), verticalArrangement = Arrangement.spacedBy(TvDimens.spaceMd)) {
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(TvDimens.spaceMd)) {
         Text("片源管理", color = c.text, fontSize = TvDimens.textDisplay, fontWeight = FontWeight.ExtraBold)
         Text("启用或停用片源会立即影响首页频道、搜索和找剧。插件在独立沙箱中运行，彼此的 Cookie 与存储互相隔离。", color = c.secondary, fontSize = TvDimens.textMeta)
-        TvHealthCard("$enabled/${plugins.size}", "已启用")
-        TvHealthCard("$updates", "可更新")
-        TvHealthCard("$subCount", "订阅源")
+        TvHealthCard("$enabled/${plugins.size}", "已启用", Modifier.fillMaxWidth())
+        TvHealthCard("$updates", "可更新", Modifier.fillMaxWidth())
+        TvHealthCard("$subCount", "订阅源", Modifier.fillMaxWidth())
     }
 }
 
@@ -320,6 +336,54 @@ private fun AddSection(host: com.iduanjunew.app.ui.tv.components.TvOverlayHost, 
     Column {
         TvGroupHeader("添加片源")
         TvListGroup { TvListRow("sources:add:url", "扫码或从网址添加", { openTextEntry(host, spec) }, icon = TvIcon.Link, subtitle = "支持手机扫码推送或屏幕键盘输入订阅 / 插件地址") }
+    }
+}
+
+/** 成人内容开关：默认隐藏，确认满 18 周岁后在片源列表、订阅、首页与搜索中显示。 */
+@Composable
+private fun AdultSection(
+    adult: Boolean,
+    adultPluginCount: Int,
+    adultSubCount: Int,
+    host: com.iduanjunew.app.ui.tv.components.TvOverlayHost,
+    toast: com.iduanjunew.app.ui.tv.focus.TvToast,
+) {
+    val cms = IdjApp.instance.cms
+    val detailHint = buildList {
+        if (adultPluginCount > 0) add("已装 $adultPluginCount 个")
+        if (adultSubCount > 0) add("订阅含 $adultSubCount 个")
+    }.joinToString(" · ")
+    val subtitle = if (adult) {
+        "已开启显示" + (if (detailHint.isNotEmpty()) "（$detailHint）" else "") + " · 按 OK 立即隐藏"
+    } else {
+        "成人插件 / 采集站 / 订阅条目 · 仅限年满 18 周岁" + (if (detailHint.isNotEmpty()) "（$detailHint）" else "")
+    }
+    Column {
+        TvGroupHeader("成人内容（默认隐藏）")
+        TvListGroup {
+            TvListRow(
+                key = "sources:adult",
+                title = "显示成人片源",
+                onClick = {
+                    if (adult) {
+                        cms.adultUnlocked = false
+                        toast.show("已隐藏成人片源")
+                    } else {
+                        host.confirm(
+                            title = "显示成人片源？",
+                            message = "请确认你已年满 18 周岁。开启后将显示已安装与订阅中的 18+ 片源，随时可在此关闭。",
+                            confirmLabel = "确认已满 18 岁",
+                        ) {
+                            cms.adultUnlocked = true
+                            toast.show("已开启成人片源")
+                        }
+                    }
+                },
+                icon = TvIcon.Movie,
+                subtitle = subtitle,
+                trailing = { TvToggleSwitch(adult) },
+            )
+        }
     }
 }
 

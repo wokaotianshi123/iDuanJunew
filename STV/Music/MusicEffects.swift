@@ -2,6 +2,7 @@ import AVFoundation
 import AVKit
 import Accelerate
 import AudioToolbox
+import MediaPlayer
 import MediaToolbox
 import SwiftUI
 #if canImport(UIKit)
@@ -107,10 +108,132 @@ struct MusicRoutePickerButton: UIViewRepresentable {
         v.tintColor = tint
         v.activeTintColor = UIColor(red: 0.776, green: 0.945, blue: 0.208, alpha: 1.0)
         v.prioritizesVideoDevices = false
+        v.setContentHuggingPriority(.required, for: .horizontal)
+        v.setContentHuggingPriority(.required, for: .vertical)
         return v
     }
     func updateUIView(_ v: AVRoutePickerView, context: Context) {
         v.tintColor = tint
+    }
+    @available(iOS 16.0, *)
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: AVRoutePickerView, context: Context) -> CGSize? {
+        CGSize(width: min(proposal.width ?? 36, 44), height: min(proposal.height ?? 36, 44))
+    }
+}
+
+/// Coda / Apple Music thin capsule volume bar backed by `MPVolumeView` on device (with interactive visual fallback on Simulator).
+struct CodaSystemVolumeBar: View {
+    @StateObject private var observer = SystemVolumeObserver()
+    @State private var simVolume: Double = 0.68
+    @State private var dragging = false
+
+    private final class SystemVolumeObserver: ObservableObject {
+        @Published var level: Double = Double(AVAudioSession.sharedInstance().outputVolume)
+        private var obs: NSKeyValueObservation?
+        init() {
+            obs = AVAudioSession.sharedInstance().observe(\.outputVolume, options: [.initial, .new]) { [weak self] _, _ in
+                DispatchQueue.main.async {
+                    self?.level = Double(AVAudioSession.sharedInstance().outputVolume)
+                }
+            }
+        }
+    }
+
+    private struct VolumeBridge: UIViewRepresentable {
+        func makeUIView(context: Context) -> CompactVolumeView { CompactVolumeView() }
+        func updateUIView(_ uiView: CompactVolumeView, context: Context) {}
+        @available(iOS 16.0, *)
+        func sizeThatFits(_ proposal: ProposedViewSize, uiView: CompactVolumeView, context: Context) -> CGSize? {
+            CGSize(width: proposal.width ?? 220, height: min(proposal.height ?? 30, 32))
+        }
+    }
+
+    private final class CompactVolumeView: MPVolumeView {
+        init() {
+            super.init(frame: CGRect(x: 0, y: 0, width: 220, height: 30))
+            backgroundColor = .clear
+            showsRouteButton = false
+            showsVolumeSlider = true
+            let minImg = Self.capsule(height: 6, color: .white)
+            let maxImg = Self.capsule(height: 6, color: UIColor.white.withAlphaComponent(0.24))
+            let clearThumb = UIImage()
+            let dotThumb = Self.dot(diameter: 14)
+            for st: UIControl.State in [.normal, .highlighted, .disabled] {
+                setMinimumVolumeSliderImage(minImg, for: st)
+                setMaximumVolumeSliderImage(maxImg, for: st)
+                setVolumeThumbImage(st == .highlighted ? dotThumb : clearThumb, for: st)
+            }
+            subviews.compactMap { $0 as? UISlider }.first?.accessibilityLabel = "系统音量"
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        override func volumeSliderRect(forBounds bounds: CGRect) -> CGRect { bounds }
+
+        private static func capsule(height: CGFloat, color: UIColor) -> UIImage {
+            let sz = CGSize(width: height * 2 + 1, height: height)
+            return UIGraphicsImageRenderer(size: sz).image { _ in
+                color.setFill()
+                UIBezierPath(roundedRect: CGRect(origin: .zero, size: sz), cornerRadius: height * 0.5).fill()
+            }.resizableImage(withCapInsets: UIEdgeInsets(top: 0, left: height, bottom: 0, right: height))
+        }
+
+        private static func dot(diameter: CGFloat) -> UIImage {
+            let sz = CGSize(width: diameter + 6, height: diameter + 6)
+            return UIGraphicsImageRenderer(size: sz).image { ctx in
+                ctx.cgContext.setShadow(offset: CGSize(width: 0, height: 1), blur: 4, color: UIColor.black.withAlphaComponent(0.35).cgColor)
+                UIColor.white.setFill()
+                UIBezierPath(ovalIn: CGRect(x: 3, y: 3, width: diameter, height: diameter)).fill()
+            }
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "speaker.fill")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.55))
+                .frame(width: 14)
+
+            #if targetEnvironment(simulator)
+            GeometryReader { geo in
+                let w = max(1, geo.size.width)
+                let h: CGFloat = dragging ? 8 : 5.5
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.white.opacity(0.24))
+                    Capsule().fill(Color.white.opacity(0.92))
+                        .frame(width: w * min(max(simVolume, 0), 1))
+                }
+                .frame(height: h)
+                .frame(maxHeight: .infinity)
+                .animation(.easeOut(duration: 0.14), value: dragging)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { v in
+                            dragging = true
+                            simVolume = min(max(Double(v.location.x / w), 0), 1)
+                        }
+                        .onEnded { _ in dragging = false }
+                )
+            }
+            .frame(height: 28)
+            #else
+            VolumeBridge()
+                .frame(maxWidth: .infinity)
+                .frame(height: 28)
+            #endif
+
+            Image(systemName: "speaker.wave.3.fill")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.55))
+                .frame(width: 16)
+        }
+        .frame(height: 30)
+        .onAppear {
+            if observer.level > 0.01 { simVolume = observer.level }
+        }
     }
 }
 

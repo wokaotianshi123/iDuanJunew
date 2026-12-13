@@ -60,9 +60,10 @@ impl CoreEngine {
             || lower_u.contains("kgimg.com");
         if needs_anti_hotlink {
             if !headers.keys().any(|k| k.eq_ignore_ascii_case("user-agent")) {
+                // Use Chromium desktop UA instead of Safari UA so dynamic CDNs never negotiate HEIC.
                 headers.insert(
                     "User-Agent".to_string(),
-                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15".to_string(),
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36".to_string(),
                 );
             }
             if lower_u.contains("126.net") {

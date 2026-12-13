@@ -3,6 +3,7 @@ package com.iduanjunew.app.ui.tv.discover
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -30,6 +31,7 @@ import com.iduanjunew.app.ui.tv.components.TvPosterCard
 import com.iduanjunew.app.ui.tv.components.TvPosterSkeletonRow
 import com.iduanjunew.app.ui.tv.theme.TvDimens
 import com.iduanjunew.app.ui.tv.source.TvSource
+import kotlin.math.floor
 
 private const val GRID_COLUMNS = 8
 private val LABEL_WIDTH = 40.dp
@@ -131,10 +133,14 @@ private fun FilterGrid(items: List<HGSeries>, error: String?, onOpen: (String) -
         TvEmptyState(title = title, message = message, modifier = modifier)
         return
     }
-    Column(modifier.padding(top = TvDimens.spaceLg), verticalArrangement = Arrangement.spacedBy(TvDimens.spaceXl)) {
-        items.chunked(GRID_COLUMNS).forEach { rowItems ->
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(TvDimens.spaceLg)) {
-                rowItems.forEach { s -> TvPosterCard(s, key = "discover:grid:${s.seriesId}", onClick = { onOpen(s.seriesId) }, zone = "discover:grid") }
+    BoxWithConstraints(modifier.fillMaxWidth().padding(top = TvDimens.spaceLg)) {
+        val gap = TvDimens.spaceLg
+        val columns = floor((maxWidth + gap) / (TvDimens.posterWidth + gap)).toInt().coerceIn(1, GRID_COLUMNS)
+        Column(verticalArrangement = Arrangement.spacedBy(TvDimens.spaceXl)) {
+            items.chunked(columns).forEach { rowItems ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(gap)) {
+                    rowItems.forEach { s -> TvPosterCard(s, key = "discover:grid:${s.seriesId}", onClick = { onOpen(s.seriesId) }, zone = "discover:grid") }
+                }
             }
         }
     }

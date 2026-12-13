@@ -36,14 +36,17 @@ private const val TRANSITION_MS = 160
 fun TvNavHost(nav: NavHostController, modifier: Modifier = Modifier) {
     val legacy = android.os.Build.VERSION.SDK_INT <= android.os.Build.VERSION_CODES.M
     androidx.compose.runtime.CompositionLocalProvider(com.iduanjunew.app.ui.tv.focus.LocalTvNavigate provides { nav.navigate(it) }) {
+    val isTabSwitch: androidx.compose.animation.AnimatedContentTransitionScope<androidx.navigation.NavBackStackEntry>.() -> Boolean = {
+        initialState.destination.route in TvRoutes.TABS && targetState.destination.route in TvRoutes.TABS
+    }
     NavHost(
         navController = nav,
         startDestination = TvRoutes.HOME,
         modifier = modifier,
-        enterTransition = { if (legacy) androidx.compose.animation.EnterTransition.None else fadeIn(tween(TRANSITION_MS)) },
-        exitTransition = { if (legacy) androidx.compose.animation.ExitTransition.None else fadeOut(tween(TRANSITION_MS)) },
-        popEnterTransition = { if (legacy) androidx.compose.animation.EnterTransition.None else fadeIn(tween(TRANSITION_MS)) },
-        popExitTransition = { if (legacy) androidx.compose.animation.ExitTransition.None else fadeOut(tween(TRANSITION_MS)) },
+        enterTransition = { if (legacy || isTabSwitch()) androidx.compose.animation.EnterTransition.None else fadeIn(tween(TRANSITION_MS)) },
+        exitTransition = { if (legacy || isTabSwitch()) androidx.compose.animation.ExitTransition.None else fadeOut(tween(TRANSITION_MS)) },
+        popEnterTransition = { if (legacy || isTabSwitch()) androidx.compose.animation.EnterTransition.None else fadeIn(tween(TRANSITION_MS)) },
+        popExitTransition = { if (legacy || isTabSwitch()) androidx.compose.animation.ExitTransition.None else fadeOut(tween(TRANSITION_MS)) },
     ) {
         composable(TvRoutes.HOME) { TvHomeScreen() }
         composable(TvRoutes.SEARCH) { TvSearchScreen() }
