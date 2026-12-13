@@ -33,6 +33,9 @@ fn default_cookie_path() -> String {
     "/".to_string()
 }
 
+/// `host.parseHtml` 的输入上限，与 guoappxp 侧车 `moduleHTMLBytes` 一致（8 MB）。
+const MAX_MODULE_HTML_BYTES: usize = 8 << 20;
+
 fn is_valid_cookie_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
@@ -904,6 +907,13 @@ impl HostBridgeState {
                 Ok(Value::Null)
             }
             "html.parse" => Ok(json!(self.html.parse(&s("text")))),
+            "html.tree" => {
+                let text = s("text");
+                if text.len() > MAX_MODULE_HTML_BYTES {
+                    return Err(("E_PARSE".into(), "网页内容过大".into()));
+                }
+                Ok(crate::html_host::tree(&text))
+            }
             "html.select" => {
                 let id = a.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
                 let first = a.get("first").and_then(|v| v.as_bool()).unwrap_or(false);
