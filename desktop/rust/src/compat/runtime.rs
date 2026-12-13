@@ -17,6 +17,18 @@ pub const VIRTUAL_ID_PREFIX: &str = "app.idj.compat";
 /// 把兼容源 id（`js:xxx` / `py:xxx` / `xbpq:xxx` / `guoapp:xxx`）映射成稳定的
 /// 反向域名式虚拟插件 id：`app.idj.compat.<16 位十六进制>`。
 /// 用 sha256 取前 8 字节，保证同一源每次映射一致、不同源不碰撞。
+/// 兼容源适配器（`*_source_to_idj1`）的版本号。
+///
+/// 适配器是在**导入时**把源脚本转译成 idj1 虚拟插件并落盘的，之后每次启动都直接用
+/// 磁盘上那份。也就是说改了适配器代码，**老用户已经导入的源不会跟着变** —— 表现就是
+/// 「代码明明修了，界面还是老样子」，必须手工重新导入才生效。
+///
+/// 这里给适配器一个版本号：启动时比对 `compat/adapter.version`，不一致就把所有已导入的
+/// 源按新适配器重注册一遍（一次性开销，之后启动不再做）。
+///
+/// **改动任何 `*_source_to_idj1` 的行为时必须 +1。**
+pub const ADAPTER_VERSION: u32 = 2;
+
 pub fn virtual_plugin_id(compat_id: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(compat_id.as_bytes());
@@ -532,10 +544,27 @@ const __idj_export = {{
     const a = args || {{}};
     const ep = (typeof a.episodeId === 'object') ? a.episodeId : __unroute(a.episodeId);
     const fallback = __text(a.episodeId);
-    if (!ep || !__hasMod('resolveMedia')) {{
-      return {{ streams: __streams(null, fallback) }};
+    if (!ep) return {{ streams: __streams(null, fallback) }};
+    const drama = ep.drama || {{}};
+    const chapter = ep.chapter || {{}};
+    // 模块没导出 resolveMedia 时，分集自己就带直链（采集站常见），直接用；
+    // 参考实现 `ResolveMedia` 也是这么兜底的。
+    if (!__hasMod('resolveMedia')) {{
+      const direct = __text(chapter.videoUrl || chapter.url);
+      return {{ streams: __streams(direct ? {{ url: direct, referer: chapter.referer }} : null, fallback) }};
     }}
-    const raw = await __mod.resolveMedia({{ drama: ep.drama, chapter: ep.chapter, index: ep.index || 0 }});
+    // task 的形状必须和 guoappxp 侧车一致（`models.Task`）：
+    //   {{ dramaId, dramaTitle, chapter, index, total }}
+    // 只给 `drama` 对象是不够的 —— 模块是按 `task.dramaId` 反解站点 id 的
+    // （a123：`dramaId.indexOf(':')` 之后取后半段），拿不到就直接抛
+    // 「播放分集信息无效，请刷新详情」。
+    const raw = await __mod.resolveMedia({{
+      dramaId: __text(drama.id || drama.sourceId || a.id),
+      dramaTitle: __text(drama.title || drama.name),
+      chapter: chapter,
+      index: Number(ep.index) || 0,
+      total: Number(drama.totalEpisode || drama.total) || 0
+    }});
     return {{ streams: __streams(raw, fallback) }};
   }}
 }};
@@ -1700,6 +1729,174 @@ module.exports = {
             "py 源播放地址不像真流（源端软失败没被拦住）：{}",
             url
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 模块适配器传给 `resolveMedia` 的 task 形状必须和 guoappxp 侧车一致
+    /// （`models.Task`：`{dramaId, dramaTitle, chapter, index, total}`）。
+    /// 只给 `drama` 对象时，a123 这类按 `task.dramaId` 反解站点 id 的模块会直接抛
+    /// 「播放分集信息无效，请刷新详情」。
+    #[test]
+    fn module_adapter_passes_guoapp_task_shape() {
+        let script = module_source_to_idj1("module.exports={};", "a123", "{}", "https://a123tv.com");
+        assert!(script.contains("dramaId: __text(drama.id || drama.sourceId || a.id)"));
+        assert!(script.contains("dramaTitle:"));
+        assert!(script.contains("chapter: chapter"));
+        // 没导出 resolveMedia 时用分集自带直链兜底（侧车 ResolveMedia 同样这么做）。
+        assert!(script.contains("chapter.videoUrl || chapter.url"));
+    }
+
+
+    /// 真实已装源的全链路探针：拿本机数据目录的**副本**起引擎，逐个源跑
+    /// home → category → detail → play，把每一步的返回值/错误原样打出来。
+    ///
+    /// 排查「某个源分类有、列表空 / 播放取不到流」时用：
+    /// `IDJ_DATA_DIR=… cargo test --lib -- --ignored real_installed_sources_probe --nocapture`
+    #[test]
+    #[ignore = "需要网络 + 本机已装数据；手工排查用"]
+    fn real_installed_sources_probe() {
+        use crate::CoreEngine;
+        use serde_json::json;
+
+        fn copy_dir(src: &std::path::Path, dst: &std::path::Path) {
+            std::fs::create_dir_all(dst).unwrap();
+            for entry in std::fs::read_dir(src).unwrap() {
+                let entry = entry.unwrap();
+                let to = dst.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy_dir(&entry.path(), &to);
+                } else {
+                    let _ = std::fs::copy(entry.path(), &to);
+                }
+            }
+        }
+
+
+        fn percent_decode(input: &str) -> String {
+            let bytes = input.as_bytes();
+            let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'%' && i + 2 < bytes.len() {
+                    let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                    if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                        out.push(byte);
+                        i += 3;
+                        continue;
+                    }
+                }
+                out.push(bytes[i]);
+                i += 1;
+            }
+            String::from_utf8_lossy(&out).into_owned()
+        }
+
+        let src = std::env::var("IDJ_DATA_DIR").unwrap_or_else(|_| {
+            r"C:/Users/高潮/AppData/Roaming/app.iduanju/iduanju_desktop/iduanju_core".to_string()
+        });
+        let src = std::path::PathBuf::from(src);
+        assert!(src.join("state.json").is_file(), "数据目录不对：{}", src.display());
+        let tmp = std::env::temp_dir().join(format!("idj_probe_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        copy_dir(&src, &tmp);
+
+        let eng = CoreEngine::init(tmp.clone()).expect("起引擎");
+
+        let targets: Vec<(String, String)> = std::env::var("IDJ_PROBE")
+            .unwrap_or_else(|_| {
+                "app.idj.compat.6acc46709d88df9d,app.idj.compat.02b0b41edd44e581".to_string()
+            })
+            .split(',')
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| (s.trim().to_string(), String::new()))
+            .collect();
+
+        for (pid, _) in targets {
+            eprintln!("\n================ {pid} ================");
+            let home = eng.invoke("plugin.home", json!({ "pluginId": pid.clone() }));
+            eprintln!("home ok={} err={:?}", home.ok, home.error);
+            let hd = home.data.clone().unwrap_or(json!({}));
+            let cats = hd["categories"].as_array().cloned().unwrap_or_default();
+            eprintln!("  分类 {} 个：{:?}", cats.len(),
+                cats.iter().take(8).map(|c| format!("{}={}", c["name"], c["id"])).collect::<Vec<_>>());
+            eprintln!("  首页自带 {} 条", hd["items"].as_array().map(|a| a.len()).unwrap_or(0));
+            if cats.is_empty() { continue; }
+
+            let cid = cats[0]["id"].as_str().unwrap_or("").to_string();
+            let cat = eng.invoke("plugin.category", json!({ "pluginId": pid.clone(), "categoryId": cid, "page": 1 }));
+            eprintln!("category({cid}) ok={} err={:?}", cat.ok, cat.error);
+            let cd = cat.data.clone().unwrap_or(json!({}));
+            let items = cd["items"].as_array().cloned().unwrap_or_default();
+            eprintln!("  列表 {} 条", items.len());
+            if let Some(first) = items.first() {
+                eprintln!("  首条 id={:?} title={:?}", first["id"], first["title"]);
+            } else {
+                eprintln!("  列表原始返回：{}", serde_json::to_string(&cd).unwrap_or_default().chars().take(400).collect::<String>());
+                continue;
+            }
+
+            let did = items[0]["id"].as_str().unwrap_or("").to_string();
+            let detail = eng.invoke("plugin.detail", json!({ "pluginId": pid.clone(), "id": did }));
+            eprintln!("detail ok={} err={:?}", detail.ok, detail.error);
+            let dd = detail.data.clone().unwrap_or(json!({}));
+            let lines = dd["lines"].as_array().cloned().unwrap_or_default();
+            eprintln!("  线路 {} 条，title={:?}", lines.len(), dd["title"]);
+            let Some(line0) = lines.first() else {
+                eprintln!("  详情原始返回：{}", serde_json::to_string(&dd).unwrap_or_default().chars().take(400).collect::<String>());
+                continue;
+            };
+            let eps = line0["episodes"].as_array().cloned().unwrap_or_default();
+            eprintln!("  首线路 {:?} 集数 {}", line0["name"], eps.len());
+            let Some(ep0) = eps.first() else { continue; };
+
+            eprintln!("  首集 id 原文：{}", ep0["id"].as_str().unwrap_or(""));
+            if let Some(raw) = ep0["id"].as_str().and_then(|s| s.strip_prefix("idj:")) {
+                let decoded = percent_decode(raw);
+                eprintln!("  首集 route：{}", decoded.chars().take(700).collect::<String>());
+            }
+            let play = eng.invoke("plugin.play", json!({
+                "pluginId": pid.clone(), "id": did,
+                "episodeId": ep0["id"], "line": line0["name"]
+            }));
+            eprintln!("play ok={} err={:?}", play.ok, play.error);
+            let pd = play.data.clone().unwrap_or(json!({}));
+            eprintln!("  play 返回：{}", serde_json::to_string(&pd).unwrap_or_default().chars().take(900).collect::<String>());
+            // 真流探针：侧车把媒体挂在自己的 /api/media/... 上，光看返回的 URL 不够，
+            // 再实际拉一次，确认拿到的是 HLS 而不是空响应。
+            if let Some(url) = pd.get("streams").and_then(|v| v.as_array())
+                .and_then(|a| a.first()).and_then(|s| s.get("url")).and_then(|v| v.as_str())
+                .and_then(|u| u.strip_prefix("http://")) {
+                use std::io::{Read, Write};
+                let (authority, path) = url.split_once('/').unwrap_or((url, ""));
+                let request = format!("GET /{} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", path, authority);
+                match std::net::TcpStream::connect(authority) {
+                    Ok(mut sock) => {
+                        let _ = sock.write_all(request.as_bytes());
+                        let mut body = String::new();
+                        let _ = sock.read_to_string(&mut body);
+                        let status = body.lines().next().unwrap_or("");
+                        eprintln!("  实际拉流：{} | HLS={}", status, body.contains("#EXTM3U"));
+                    }
+                    Err(e) => eprintln!("  实际拉流失败：{}", e),
+                }
+            }
+            let scoped = eng.invoke("logs.list", json!({ "scope": pid.clone() }));
+            if let Some(arr) = scoped.data.and_then(|d| d.as_array().cloned()) {
+                eprintln!("  ---- 该源日志（{} 条）----", arr.len());
+                for l in arr.iter().rev().take(25) {
+                    eprintln!("  [{}] {}", l["level"].as_str().unwrap_or(""), l["message"].as_str().unwrap_or(""));
+                }
+            }
+        }
+
+        let logs = eng.invoke("logs.list", json!({}));
+        if let Some(arr) = logs.data.and_then(|d| d.as_array().cloned()) {
+            eprintln!("\n---------------- 最近日志 ----------------");
+            for l in arr.iter().rev().take(60) {
+                eprintln!("[{}] {} {}", l["level"].as_str().unwrap_or(""), l["scope"].as_str().unwrap_or(""), l["message"].as_str().unwrap_or(""));
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

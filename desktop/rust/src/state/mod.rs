@@ -106,6 +106,8 @@ impl CoreEngine {
                 APP_VERSION, engine.proxy.port
             ),
         );
+        // 适配器升级后把已导入的兼容源按新适配器重注册一遍（版本没变时直接跳过）。
+        engine.compat_rehydrate_if_needed();
         Ok(engine)
     }
 

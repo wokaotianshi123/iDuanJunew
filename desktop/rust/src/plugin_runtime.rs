@@ -668,16 +668,35 @@ const IDJ1_PRELUDE: &str = r#"
     randomBytes: (n) => __hexBytes(call('crypto.random', { n: Number(n) || 16 })),
     gunzip: (b) => __b64Bytes(call('codec.gunzip', { data: __bytesB64(__bytesArg(b)) })),
     resolveUrl: (base, rel) => call('url.resolve', { base: String(base), rel: String(rel) }),
-    // 小果模块方言的 HTML 入口是**顶层** `host.parseHtml(text)`，不是 idj1 的
-    // `host.html.parse`。两者返回同一棵 {tag, attrs, text, children[]} 树，
-    // 所以这里直接转调，不复制实现。
-    // 不补这一条时，模块里 `host.parseHtml(...)` 是 undefined，
-    // 报的是 `[E_INTERNAL] host.parseHtml is not a function` —— 分类能出
-    // （静态数组，不解析页面），列表/详情全军覆没，看起来像"站点改版"。
-    parseHtml: (text, baseUrl) => node(call('html.parse', {
+    // 小果模块方言的 HTML 入口是**顶层** `host.parseHtml(text)`，返回的是整棵
+    // `{tag, attrs, text, children[]}` 对象树（guoappxp 侧车 `moduleHTMLTree` 的形状）。
+    //
+    // **不能**转调 `host.html.parse`：那条返回的是句柄 id，`node(id)` 包出来的是
+    // idj1 的 `{select, attr, text}` 包装器。a123 这类模块直接读
+    // `node.tag` / `node.attrs[name]` / `node.children`，拿到包装器时全是 undefined，
+    // `findAll` 一个元素都找不到 —— 症状是「HTTP 200、列表 0 条」，极易误判成站点改版。
+    parseHtml: (text, baseUrl) => call('html.tree', {
       text: text == null ? '' : String(text),
       base: baseUrl ? String(baseUrl) : ''
-    })),
+    }),
+    // 模块缓存：`cacheGet` 没命中返回 null（侧车语义），`cacheSet` 的 ttl 单位是毫秒。
+    // 用 storage 存 `{v, exp}`，过期即视为未命中；模块里通常包了 try/catch，
+    // 但给对了形状才能真的缓存住（2048 模块用它缓存动态 API 域名）。
+    cacheGet: (key) => {
+      const raw = call('storage.get', { k: 'compat:cache:' + String(key) });
+      if (!raw || typeof raw !== 'object' || raw.v === undefined) return null;
+      if (raw.exp && Number(raw.exp) > 0 && Date.now() > Number(raw.exp)) return null;
+      return raw.v;
+    },
+    cacheSet: (key, value, ttl) => {
+      const text = value == null ? '' : String(value);
+      const ms = Number(ttl) || 0;
+      call('storage.set', {
+        k: 'compat:cache:' + String(key),
+        v: { v: text, exp: ms > 0 ? Date.now() + ms : 0 }
+      });
+      return true;
+    },
     // ---- 小果模块方言里额外用到、但 idj1 host 没有的几个 ----
     // 互斥执行：模块用它串行化共享状态（分页游标、缓存）。单线程 JS 里
     // 同步执行本身就是串行的，这里只需防重入。
@@ -747,6 +766,11 @@ delete globalThis.__host;
 "#;
 
 const DEFAULT_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15";
+
+/// `host.parseHtml` 的输入上限，与 guoappxp 侧车 `moduleHTMLBytes` 一致（8 MB）。
+/// 整树要序列化成 JSON 再进 QuickJS，不设上限的话一个超长页面就能把 64 MB 的
+/// 沙箱内存顶爆。
+const MAX_MODULE_HTML_BYTES: usize = 8 << 20;
 
 pub type LogSink = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
 
@@ -903,6 +927,15 @@ impl HostBridgeState {
                 Ok(Value::Null)
             }
             "html.parse" => Ok(json!(self.html.parse(&s("text")))),
+            // 小果模块方言的整树入口：和 `html.parse`（返回句柄 id）不是一回事，
+            // 模块要的是能直接读 `tag/attrs/children` 的对象树。
+            "html.tree" => {
+                let text = s("text");
+                if text.len() > MAX_MODULE_HTML_BYTES {
+                    return Err(("E_PARSE".into(), "网页内容过大".into()));
+                }
+                Ok(crate::html_host::tree(&text))
+            }
             "html.select" => {
                 let id = a.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
                 let first = a.get("first").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1564,6 +1597,36 @@ impl HostBridgeState {
             }
             if obj.get("noRedirect").and_then(|v| v.as_bool()).unwrap_or(false) {
                 obj.insert("redirect".into(), json!("manual"));
+            }
+            // 模块方言的 `referer` / `userAgent` / `cookie` 是**顶层字段**（guoappxp
+            // 侧车 `jsTextRequest` 的形状），而 `http_request` 只认 `headers`。
+            // 不在这里翻译，模块设的请求头就整条丢掉 —— a123 的详情页
+            // `/v/{slug}.html` 没有 Referer 直接 403，于是「列表 36 条、详情一条都没有」。
+            // 显式写在 headers 里的同名键优先，不覆盖。
+            for (field, header) in [
+                ("referer", "Referer"),
+                ("referrer", "Referer"),
+                ("userAgent", "User-Agent"),
+                ("user_agent", "User-Agent"),
+                ("cookie", "Cookie"),
+            ] {
+                let Some(value) = obj
+                    .get(field)
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let headers = obj
+                    .entry("headers".to_string())
+                    .or_insert_with(|| json!({}));
+                if let Some(map) = headers.as_object_mut() {
+                    if !map.keys().any(|k| k.eq_ignore_ascii_case(header)) {
+                        map.insert(header.to_string(), json!(value));
+                    }
+                }
+                obj.remove(field);
             }
             if let Some(headers) = obj.get_mut("headers").and_then(|v| v.as_object_mut()) {
                 for value in headers.values_mut() {

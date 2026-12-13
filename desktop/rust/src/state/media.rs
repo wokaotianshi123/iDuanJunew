@@ -44,6 +44,38 @@ fn is_local_stream_url(raw: &str) -> bool {
     h == "localhost" || h == "::1" || h.starts_with("127.") || h == "0.0.0.0"
 }
 
+
+/// 分集 id 里的地址是不是**可以直接交给播放器**的媒体流。
+///
+/// `run_play` 有一条「分集 id 本身就是 http(s) 地址 → 直接当播放流」的快捷通道。
+/// 它对「分集 id 就是直链」的源是对的，但对兼容源是**致命**的：红果 js 源的分集 id 是
+/// 播放页地址 `https://hongguoduanju.com/player/{剧id}/{视频id}`，源自己的 `spider.play`
+/// 会调官方接口把它换成真流；快捷通道一插队，播放页 HTML 就被原样塞给 mpv ——
+/// 表现是「插件未返回有效播放流」或 mpv 报 `Failed to recognize file format`。
+///
+/// 所以只有**看起来就是媒体**的地址才走快捷通道，其余一律回源里问一次。
+fn looks_like_direct_media_url(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    if is_local_stream_url(raw) {
+        return true;
+    }
+    [
+        ".m3u8", ".mp4", ".m4v", ".flv", ".ts", ".mpd", ".mkv", ".avi", ".mov", ".webm", ".mp3", ".m4a",
+    ]
+    .iter()
+    .any(|ext| lower.contains(ext))
+        || [
+            "mime_type=video",
+            "mime=video",
+            "format=mp4",
+            "format=m3u8",
+            "type=video",
+            "/video/tos/",
+        ]
+        .iter()
+        .any(|hint| lower.contains(hint))
+}
+
 impl CoreEngine {
     // ==================== Video / ShortDrama / Actor / Filter ====================
 
@@ -907,7 +939,9 @@ impl CoreEngine {
         ep_id: &str,
         line: &str,
     ) -> Result<Value, (String, String)> {
-        if ep_id.starts_with("http://") || ep_id.starts_with("https://") {
+        if (ep_id.starts_with("http://") || ep_id.starts_with("https://"))
+            && looks_like_direct_media_url(ep_id)
+        {
             let fmt = if ep_id.to_ascii_lowercase().contains(".m3u8") {
                 "hls"
             } else {
@@ -1266,5 +1300,25 @@ impl CoreEngine {
             }
         }
         Ok(json!(ComicPagesResult { images }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 播放页地址不能被 `run_play` 的快捷通道当成媒体流直接丢给播放器。
+    #[test]
+    fn page_urls_are_not_treated_as_streams() {
+        assert!(!looks_like_direct_media_url(
+            "https://hongguoduanju.com/player/7709878700820417598/7709880717974440985"
+        ));
+        assert!(!looks_like_direct_media_url("https://a123tv.com/v/abc/1.html"));
+        assert!(looks_like_direct_media_url("https://cdn.example.com/a/index.m3u8"));
+        assert!(looks_like_direct_media_url("https://cdn.example.com/a/b.mp4?token=1"));
+        assert!(looks_like_direct_media_url(
+            "https://v95-reading-video.qznovelvod.com/x/video/tos/cn/y/?a=1&mime_type=video_mp4"
+        ));
+        assert!(looks_like_direct_media_url("http://127.0.0.1:9411/hg.mp4?vid=1"));
     }
 }

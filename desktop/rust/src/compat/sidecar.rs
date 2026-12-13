@@ -126,10 +126,56 @@ pub fn call_action(
         .as_mut()
         .ok_or_else(|| ("E_SIDECAR".into(), "侧车未启动".into()))?;
     let reply = client.request(payload)?;
-    Ok(match reply.get("data") {
+    let base = client.base.clone();
+    let mut data = match reply.get("data") {
         Some(inner) if !inner.is_null() => inner.clone(),
         _ => reply,
-    })
+    };
+    absolutize_sidecar_stream_urls(&mut data, &base);
+    Ok(data)
+}
+
+/// 侧车的 resolve 会把真流挂在自己身上做本机中转，回给宿主的是相对地址
+/// （`/api/media/<hash>/<hash>.m3u8`）。它必须与侧车的 `base` 拼成完整 URL 才能播：
+/// 直接转给播放器只会拿到一个没有 scheme 的路径，`is_safe_playback_url` 会把它
+/// 判成非法地址丢掉，表现就是「列表、详情都正常，点播放 streams 为空」。
+///
+/// 只处理 `streams[].url`，不动封面/详情里的其它 url —— 那些是站点上的相对链接，
+/// 拼到 127.0.0.1 就错了。
+fn absolutize_sidecar_stream_urls(value: &mut Value, base: &str) {
+    if base.is_empty() {
+        return;
+    }
+    let base = base.trim_end_matches('/');
+
+    // 侧车 resolve 既可能回 `streams:[{url}]`，也可能直接回 `{url}`（适配器
+    // 两种都吃）。顶层只认它自己的媒体代理路径，避免把封面之类的站点相对
+    // 链接错误地拼到 127.0.0.1 上。
+    for field in ["url", "playUrl", "streamUrl"] {
+        let Some(raw) = value.get(field).and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let raw = raw.trim();
+        if raw.starts_with("/api/media/") {
+            value[field] = json!(format!("{}{}", base, raw));
+        }
+    }
+
+    let Some(streams) = value.get_mut("streams").and_then(|v| v.as_array_mut()) else {
+        return;
+    };
+    for stream in streams {
+        for field in ["url", "playUrl", "streamUrl"] {
+            let Some(raw) = stream.get(field).and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let raw = raw.trim();
+            // `//host/path` 是协议相对地址，不是侧车本地路径。
+            if raw.starts_with('/') && !raw.starts_with("//") {
+                stream[field] = json!(format!("{}{}", base, raw));
+            }
+        }
+    }
 }
 
 fn with_sidecar<'a>(
@@ -268,4 +314,44 @@ impl Drop for SidecarClient {
 
 fn trim(text: &str) -> String {
     text.chars().take(200).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 侧车返回的 `/api/media/...` 必须拼上自己的监听地址，否则播放时会因
+    /// 「非公网/受限地址」被丢掉，用户看到的就是 streams 为空。
+    #[test]
+    fn absolutizes_sidecar_media_streams() {
+        let mut value = json!({
+            "streams": [
+                { "url": "/api/media/aaa/bbb.m3u8", "headers": { "Referer": "https://example.com/" } },
+                { "url": "https://cdn.example.com/live.m3u8" },
+                { "url": "//cdn.example.com/protocol-relative.m3u8" }
+            ],
+            "cover": "/poster.jpg",
+            "url": "/api/media/direct/index.m3u8"
+        });
+        absolutize_sidecar_stream_urls(&mut value, "http://127.0.0.1:34567");
+
+        assert_eq!(
+            value["url"],
+            "http://127.0.0.1:34567/api/media/direct/index.m3u8"
+        );
+        assert_eq!(
+            value["streams"][0]["url"],
+            "http://127.0.0.1:34567/api/media/aaa/bbb.m3u8"
+        );
+        assert_eq!(
+            value["streams"][1]["url"],
+            "https://cdn.example.com/live.m3u8"
+        );
+        assert_eq!(
+            value["streams"][2]["url"],
+            "//cdn.example.com/protocol-relative.m3u8"
+        );
+        // 封面等站点相对路径不能拼到侧车地址上。
+        assert_eq!(value["cover"], "/poster.jpg");
+    }
 }

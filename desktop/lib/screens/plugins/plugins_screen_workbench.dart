@@ -90,6 +90,12 @@ extension _PluginsScreenWorkbenchExt on _PluginsScreenState {
     final enabledPlugins = ctrl.plugins.where((p) => p.enabled).length;
     final brokenPlugins = ctrl.plugins.where((p) => (p.lastError ?? '').trim().isNotEmpty).length;
     final totalSubPlugins = ctrl.subscriptions.fold<int>(0, (acc, s) => acc + s.pluginCount);
+    // 采集站也是「装进频道工作台」的源：之前只统计 plugins，68 个采集站一个都没算进去，
+    // 「已启用 / 总计」和频道工作台的计数都对不上，很容易以为采集站没导入成功。
+    final cmsTotal = ctrl.maccmsSites.length;
+    final cmsEnabled = ctrl.maccmsSites.where((s) => s.enabled).length;
+    final totalSources = totalPlugins + cmsTotal;
+    final enabledSources = enabledPlugins + cmsEnabled;
 
     // Prune stale selections when plugins were removed
     final installedIds = ctrl.plugins.map((e) => e.id).toSet();
@@ -107,10 +113,14 @@ extension _PluginsScreenWorkbenchExt on _PluginsScreenState {
                   child: _buildHealthCard(
                     c,
                     label: '已启用 / 总计',
-                    value: '$enabledPlugins',
-                    suffix: ' / $totalPlugins',
-                    sub: totalPlugins == 0 ? '零内置空壳 · 点击右上角导入' : '覆盖 ${_countActiveBuckets(ctrl.plugins)} 个内容频道',
-                    dotColor: enabledPlugins > 0 ? c.ok : c.tertiary,
+                    value: '$enabledSources',
+                    suffix: ' / $totalSources',
+                    sub: totalSources == 0
+                        ? '零内置空壳 · 点击右上角导入'
+                        : cmsTotal > 0
+                        ? '插件 $totalPlugins · 采集站 $cmsTotal · 覆盖 ${_countActiveBuckets(ctrl.plugins)} 个频道'
+                        : '覆盖 ${_countActiveBuckets(ctrl.plugins)} 个内容频道',
+                    dotColor: enabledSources > 0 ? c.ok : c.tertiary,
                     active: activeMode == 0 && _pluginFilter == 'enabled',
                     onTap: () => _rebuild(() {
                       _pluginMode = 0;
@@ -172,7 +182,7 @@ extension _PluginsScreenWorkbenchExt on _PluginsScreenState {
                       _buildModePill(
                         c,
                         '频道工作台',
-                        count: totalPlugins,
+                        count: totalSources,
                         active: activeMode == 0,
                         onTap: () {
                           _rebuild(() => _pluginMode = 0);
@@ -656,6 +666,10 @@ extension _PluginsScreenWorkbenchExt on _PluginsScreenState {
             ],
           ],
         ),
+        if (ctrl.maccmsSites.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          _buildCmsSummaryRow(c, ctrl),
+        ],
         const SizedBox(height: 12),
 
         // Virtualized Channel Buckets & Plugin Rows
@@ -708,6 +722,61 @@ extension _PluginsScreenWorkbenchExt on _PluginsScreenState {
                 ),
         ),
       ],
+    );
+  }
+
+  /// 采集站汇总行：采集站不在插件桶里（它们走 maccms 通道），但计数已经并进
+  /// 「频道工作台」。这里给一行入口，数字对得上，也能一键跳到采集站页管理。
+  Widget _buildCmsSummaryRow(IdjColors c, AppController ctrl) {
+    final total = ctrl.maccmsSites.length;
+    final enabled = ctrl.maccmsSites.where((s) => s.enabled).length;
+    final adult = ctrl.maccmsSites.where((s) => s.adult).length;
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: GestureDetector(
+        onTap: () => _rebuild(() {
+          _pluginMode = 2;
+          _batchMode = false;
+          _selectedIds.clear();
+        }),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+          decoration: BoxDecoration(
+            color: c.surface,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: c.hairline),
+          ),
+          child: Row(
+            children: [
+              Icon(Icons.dns_rounded, size: 16, color: c.accentWarm),
+              const SizedBox(width: 8),
+              Text(
+                '采集站',
+                style: TextStyle(color: c.text, fontSize: 13.5, fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(width: 8),
+              Text(
+                '$enabled / $total',
+                style: TextStyle(
+                  color: c.secondary,
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700,
+                  fontFamily: IdjFonts.mono,
+                  fontFamilyFallback: IdjFonts.monoFallback,
+                ),
+              ),
+              if (adult > 0) ...[
+                const SizedBox(width: 8),
+                Text('18+ $adult', style: TextStyle(color: c.tertiary, fontSize: 11.5)),
+              ],
+              const Spacer(),
+              Text('点击管理采集站', style: TextStyle(color: c.tertiary, fontSize: 11.5)),
+              const SizedBox(width: 4),
+              Icon(Icons.chevron_right_rounded, size: 16, color: c.tertiary),
+            ],
+          ),
+        ),
+      ),
     );
   }
 

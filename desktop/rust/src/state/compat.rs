@@ -269,6 +269,50 @@ impl CoreEngine {
         Ok((path, source))
     }
 
+    /// 启动时的一次性适配器刷新。
+    ///
+    /// 兼容源在导入时就被转译成 idj1 虚拟插件落盘，之后每次启动直接复用磁盘上那份；
+    /// 所以适配器（`compat::runtime::*_source_to_idj1`）改了以后，老用户已导入的源
+    /// 不会自动跟着变。这里用 `compat/adapter.version` 记录上次注册时用的适配器版本，
+    /// 不一致就把全部源重注册一遍——**只在升级后跑一次**，日常启动零开销。
+    ///
+    /// 失败只记日志：个别源重注册失败不能挡住启动。
+    pub(super) fn compat_rehydrate_if_needed(&self) {
+        let Some(store) = self.compat_store() else {
+            return;
+        };
+        let marker = store.dir.join("adapter.version");
+        let current = crate::compat::runtime::ADAPTER_VERSION.to_string();
+        let previous = std::fs::read_to_string(&marker).unwrap_or_default();
+        if previous.trim() == current {
+            return;
+        }
+        let metas = store.list();
+        if !metas.is_empty() {
+            self.push_log(
+                "compat",
+                "INFO",
+                &format!(
+                    "适配器升级（{} → {}），重注册 {} 个兼容源",
+                    if previous.trim().is_empty() { "无" } else { previous.trim() },
+                    current,
+                    metas.len()
+                ),
+            );
+        }
+        for meta in &metas {
+            let id = meta.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let carrier = meta.get("carrier").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if id.is_empty() || carrier.is_empty() {
+                continue;
+            }
+            self.register_compat_runtime(&id, &carrier, meta);
+        }
+        if let Err(e) = std::fs::write(&marker, current.as_bytes()) {
+            self.push_log("compat", "WARN", &format!("写适配器版本标记失败：{}", e));
+        }
+    }
+
     /// 按载体分派执行层注册。失败只记日志，绝不影响源已落库。
     fn register_compat_runtime(&self, id: &str, carrier: &str, meta: &Value) {
         let result = match carrier {
