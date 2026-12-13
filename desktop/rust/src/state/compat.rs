@@ -1189,6 +1189,41 @@ async fn fetch_remote(url: &str) -> Result<Vec<u8>, String> {
     )
     .build()
     .map_err(|e| e.to_string())?;
+
+    let first = fetch_bytes(&client, url).await;
+    if let Ok(bytes) = &first {
+        if bytes.len() <= MAX_REMOTE_BYTES {
+            return Ok(bytes.clone());
+        }
+        return Err("脚本超过 8 MB，拒绝导入".into());
+    }
+    // 镜像/加速前缀（`https://ghproxy.net/https://raw.…`）对**大文件**经常回
+    // 502 或直接挂住不响应：实测 `hongguo.js`（443 KB）走 ghproxy 三次全 502，
+    // 裸 raw 立刻 200。订阅里的相对路径是按订阅地址的目录拼的，会继承同一个
+    // 镜像前缀，于是整条订阅的脚本全部取不到——所以这里对内嵌地址再直连一次。
+    match inner_url_of(url) {
+        Some(inner) => {
+            let host = url::Url::parse(&inner)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string))
+                .unwrap_or_default();
+            if is_blocked_private_host(&host) {
+                return first;
+            }
+            let bytes = fetch_bytes(&client, &inner)
+                .await
+                .map_err(|e| format!("{e}（镜像前缀直连回退也失败：{inner}）"))?;
+            if bytes.len() > MAX_REMOTE_BYTES {
+                return Err("脚本超过 8 MB，拒绝导入".into());
+            }
+            Ok(bytes)
+        }
+        None => first,
+    }
+}
+
+/// 取一个 URL 的字节，非 2xx 直接报错。`fetch_remote` 的两次尝试共用。
+async fn fetch_bytes(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, String> {
     let resp = client
         .get(url)
         .send()
@@ -1198,10 +1233,31 @@ async fn fetch_remote(url: &str) -> Result<Vec<u8>, String> {
         return Err(format!("下载失败 HTTP {}", resp.status().as_u16()));
     }
     let bytes = resp.bytes().await.map_err(|e| format!("读取失败：{}", e))?;
-    if bytes.len() > MAX_REMOTE_BYTES {
-        return Err("脚本超过 8 MB，拒绝导入".into());
-    }
     Ok(bytes.to_vec())
+}
+
+/// 从「加速前缀 + 内嵌完整地址」里取出内嵌那一层。
+///
+/// `https://ghproxy.net/https://raw.githubusercontent.com/a/b.json`
+///   → `Some("https://raw.githubusercontent.com/a/b.json")`
+/// 不是拼接形态（只有一个 `://`）时返回 `None`。
+fn inner_url_of(url: &str) -> Option<String> {
+    let first = url.find("://")?;
+    let rest_start = first + 3;
+    let rest = &url[rest_start..];
+    // 内嵌地址在 `://` 之后，找它自己那一段 `http(s)://` 的起点。
+    let rel = match (rest.find("https://"), rest.find("http://")) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
+    let inner = url[rest_start + rel..].trim_end_matches('/');
+    if inner.len() <= "https://".len() {
+        None
+    } else {
+        Some(inner.to_string())
+    }
 }
 
 /// 在线仓库清单里 `repo`/`path`/`tag` → 实际可下载的模块包地址。
@@ -1640,6 +1696,32 @@ mod sub_tests {
             &crate::maccms_tvbox::normalize_maccms_api(&sites[0].base),
         );
         assert_eq!(k1, k2, "key 对归一化前后要一致");
+    }
+
+    /// 加速前缀拼接：把内嵌的完整地址取出来，供镜像失败的直连回退用。
+    #[test]
+    fn inner_url_of_unwraps_accelerator_prefix() {
+        assert_eq!(
+            super::inner_url_of(
+                "https://ghproxy.net/https://raw.githubusercontent.com/a/b/main/x/y.js"
+            )
+            .as_deref(),
+            Some("https://raw.githubusercontent.com/a/b/main/x/y.js")
+        );
+        // 普通地址不含内嵌层。
+        assert_eq!(
+            super::inner_url_of("https://raw.githubusercontent.com/a/b.js"),
+            None
+        );
+        assert_eq!(super::inner_url_of("https://t.8090kaifu.com"), None);
+        // 采集站的「加速域 + 真实站」也是拼接形态，同样能拆出内层。
+        assert_eq!(
+            super::inner_url_of(
+                "https://cfkua.wokaotianshi.eu.org/https://caiji.maotaizy.cc/api.php/provide/vod/at/xml"
+            )
+            .as_deref(),
+            Some("https://caiji.maotaizy.cc/api.php/provide/vod/at/xml")
+        );
     }
 
     /// 采集站落库：同一份合集导入两次，第二次必须一条都不新增（按归一化 API 判重）。
