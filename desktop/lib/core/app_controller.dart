@@ -647,21 +647,25 @@ class AppController extends ChangeNotifier {
             debugPrint('[mpv] 忽略形状非法的 CENC 密钥: $cencKey');
           }
         }
-        // 三段是给 lavf 的探测/协议开关（实测用 libmpv 2 逐项验过，均非必需但不害）：
+        // 三段是给 lavf 的探测/协议开关：
         //   `strict=experimental` —— mov 解复用器允许非规范结构（CENC 片源的
         //       `sinf/senc` 常被标成 free/skip，严格模式会直接判成非法）；
-        //   `allowed_extensions=ALL` —— 红果的 CDN 地址是
-        //       `https://host/<hex>/<hex>/video/tos/cn/...?a=..&...`，**没有 .mp4 扩展名**；
-        //   `protocol_whitelist=[…,crypto,…]` —— 加密片源必须显式放行 `crypto`。
+        //   `allowed_extensions=ALL` —— 红果 CDN 地址没有 .mp4 扩展名；
+        //   `protocol_whitelist=http,https,...` —— 加密片源必须显式放行 `crypto`。
         //
-        // ⚠ `protocol_whitelist` 里的逗号必须转义成 `\,`。
-        // `demuxer-lavf-o` 是 mpv 的 OPT_KEYVALUELIST，按**逗号**切 key=value；
-        // 裸写 `[http,https,tls,crypto,…]` 会被切碎，实测 readback 变成
-        //   `protocol_whitelist=http,https,tcp,tls,crypto,data,file`
-        // 即方括号消失、只剩第一个值生效，后面的 `crypto` 变成**没有值的裸 key**。
-        // （`mpv_set_property_string` 传裸 `[],` 虽然 rc=0 但同样被切碎）
+        // ⚠ proto whitelist 的逗号**不要**转义成 `\,`。
+        // `demuxer-lavf-o` 是 mpv 的 OPT_KEYVALUELIST，方括号 `[]` 会把里面的值当作
+        // 一个整体解析，readback 中方括号被剥掉是正常现象：
+        //   `[http,https,...]` → readback `http,https,...`（正确）。
+        // 若把内部逗号转义成 `\,`，readback 会保留字面反斜杠 `http\,https\,...`，
+        // FFmpeg 收到的协议名全部带反斜杠、匹配失败，hls demuxer 打不开 URL，
+        // mpv 随即回退到 playlist demuxer 把 m3u8 当普通播放列表逐片打开 ——
+        // 表现为 duration 只剩一个分片的时长（2/4/8 秒）、播几秒就卡一次。
+        // 实测（libmpv 2，setProperty 路径，a123 源）：
+        //   转义 → fmt=mpegts / playlist-count=3319 / dur=3.1；
+        //   裸逗号 → fmt=hls / playlist-count=1 / dur=6634。
         demuxerOpts.write(',strict=experimental,allowed_extensions=ALL');
-        demuxerOpts.write(',protocol_whitelist=[http\\,https\\,tcp\\,tls\\,crypto\\,data\\,file]');
+        demuxerOpts.write(',protocol_whitelist=[http,https,tcp,tls,crypto,data,file]');
         await _setMpvProp(platform, 'demuxer-lavf-o', demuxerOpts.toString());
         await _setMpvProp(platform, 'stream-lavf-o', lavfReconnect);
       }
