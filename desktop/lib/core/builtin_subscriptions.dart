@@ -78,6 +78,11 @@ const List<BuiltinSubscription> kBuiltinSubscriptions = [
   ),
 ];
 
-/// 供测试/校验用：拼出某个 GitHub 仓库路径的镜像地址。
+/// 拼出某个 GitHub 仓库路径的镜像地址。
+///
+/// 插值必须用 `${…}` 花括号：写成 `'$kGithubRawMirrorhttps://…'` 时 Dart 会把
+/// `$kGithubRawMirrorhttps` 当成一个标识符（`$` 后的标识符一直吃到非标识符字符
+/// 为止），编译直接报 `Undefined name 'kGithubRawMirrorhttps'`。
+/// 曾在 `builtinRawUrl` 里踩过这个坑，导致 Windows release 构建失败。
 String builtinRawUrl(String path) =>
-    '$kGithubRawMirrorhttps://raw.githubusercontent.com/$path';
+    '${kGithubRawMirror}https://raw.githubusercontent.com/$path';
