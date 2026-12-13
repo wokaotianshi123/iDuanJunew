@@ -1158,6 +1158,65 @@ mod tests {
         assert_eq!(items[0].id, "101");
         assert_eq!(items[0].title, "测试剧");
     }
+
+    /// 第五个内置订阅（`jgcj/hongguo.json`）里的站点是「加速前缀 + 真实采集端点」，
+    /// 归一化后必须整段保留，否则请求会打到加速站首页而不是 `api.php`。
+    #[test]
+    fn spliced_collect_endpoint_survives_normalize() {
+        let raw = "https://cfkua.wokaotianshi.eu.org/https://caiji.maotaizy.cc/api.php/provide/vod/at/xml";
+        let norm = normalize_maccms_api(raw);
+        eprintln!("归一化：{raw}\n     → {norm}");
+        assert_eq!(norm.matches("://").count(), 2, "加速拼接的第二段不能丢：{norm}");
+        assert!(norm.contains("/api.php/provide/vod/at/xml"), "端点路径不能丢：{norm}");
+        // 查询参数照旧被清掉（`ac/t/pg/wd/ids/h` 是请求期参数，不是端点的一部分）。
+        let with_ac = normalize_maccms_api(&format!("{raw}?ac=list&pg=2"));
+        assert!(!with_ac.contains("ac=list"), "瞬时参数要清掉：{with_ac}");
+        assert!(!with_ac.contains("pg=2"), "瞬时参数要清掉：{with_ac}");
+        // key 稳定：同一端点重复导入必须命中同一个 key（覆盖而不是新增）。
+        assert_eq!(
+            cms_site_key(raw),
+            cms_site_key(&format!("{raw}?ac=list")),
+            "key 应只由归一化地址决定"
+        );
+    }
+
+    /// 真实取流闭环：分类 → 列表 → 详情 → 第一条 m3u8。
+    /// 手工跑：`cargo test --lib -- --ignored real_spliced_collect_endpoint_plays`
+    /// （站点自己可能限流，故默认 ignore）
+    #[test]
+    #[ignore = "需要网络且上游可能限流；手工核对采集链时跑"]
+    fn real_spliced_collect_endpoint_plays() {
+        let api =
+            "https://cfkua.wokaotianshi.eu.org/https://caiji.maotaizy.cc/api.php/provide/vod/at/xml";
+        let site = MacCmsSite {
+            key: cms_site_key(api),
+            name: "茅台资源站采集接口".into(),
+            api: api.into(),
+            adult: false,
+            enabled: true,
+            origin: Some("test".into()),
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let home = rt.block_on(maccms_home(&site)).expect("取首页失败");
+        eprintln!("分类 {} 个，列表 {} 条", home.categories.len(), home.items.len());
+        assert!(home.categories.len() > 2 && !home.items.is_empty(), "首页要能出分类和条目");
+        let first = &home.items[0];
+        let detail = rt
+            .block_on(maccms_detail(&site, &first.id))
+            .expect("取详情失败");
+        eprintln!("详情 {} 条线路", detail.lines.len());
+        assert!(!detail.lines.is_empty(), "详情要能出播放线路");
+        let ep = &detail.lines[0].episodes[0];
+        eprintln!("首集 {} → {}", ep.name, ep.id);
+        assert!(
+            ep.id.contains(".m3u8") || ep.id.contains(".mp4"),
+            "首集地址不像真流：{}",
+            ep.id
+        );
+    }
 }
 
 /// Probes an IPTV stream URL latency via HEAD/GET connect timing.
