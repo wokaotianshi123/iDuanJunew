@@ -80,6 +80,20 @@ _pending = {}
 _pending_lock = threading.Lock()
 _host_seq = 0
 _host_key = ""
+# 内嵌宿主（Android Chaquopy / iOS CPython）注入的同步回调，签名 fn(name, args_json) -> {"v":…}|{"e":…}。
+# 桌面端为 None：走 stdio RPC；单测/无父进程时走 `_host_call_local` 的 urllib 直连。
+_host_handler = None
+
+
+def set_host_handler(fn):
+    """注入宿主回调；传 None 恢复默认（stdio RPC / 本地直连）。
+
+    两个移动端都没有 `python` 子进程可起，但 Spider 源码里 `_idj_http` / `Crypto` shim
+    仍会 `call("http"|"inflate"|"cipher"|"hash"|"rsa", …)`。把回调接到它们各自的
+    Kotlin/Swift HTTP+加密实现上，py 源才真正可用（否则只会出分类、列表全空）。
+    """
+    global _host_handler
+    _host_handler = fn
 
 
 # ---------------------------------------------------------------- 通道
@@ -129,9 +143,21 @@ def _reader():
 def _host_call(name, args_json):
     """同步宿主回调：发请求、等父进程回包。"""
     global _host_seq
+    handler = _host_handler
+    if handler is not None:
+        result = handler(name, args_json)
+        return result if isinstance(result, dict) else {"e": "宿主返回了无效结果"}
     # 非 RPC 模式（被 `handle()` 直接调用 / 单元测试）没有父进程通道，
     # 用本地直连兜底，否则蜘蛛一发请求就死在 _rpc_out 为 None 上。
     if _rpc_out is None:
+        # iOS 的 `_idj_host` 是 CPythonHost 注册的原生模块（App 的 HTTP/加解密实现）。
+        # 它不是本文件装的 shim，所以这一步能自动把回调接回宿主，不用 Swift 侧再包一层。
+        native = sys.modules.get("_idj_host")
+        if native is not None and native is not _host_module:
+            try:
+                return json.loads(native.call(str(name), str(args_json or "{}")))
+            except Exception as error:  # noqa: BLE001
+                return {"e": "宿主调用失败：%s" % error}
         return _host_call_local(name, args_json)
     with _pending_lock:
         _host_seq += 1

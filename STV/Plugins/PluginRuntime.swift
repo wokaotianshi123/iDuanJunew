@@ -76,6 +76,10 @@ final class PluginHostContext: @unchecked Sendable {
     static let storageLimit = 1 << 20
     var learnedUA: String?
 
+    /// 兼容源虚拟插件的执行器（py 沙箱 / 规则引擎）。仅 `app.idj.compat.*` 插件被注入；
+    /// nil 时 `compat.*` 分支会明确报 E_UNSUPPORTED，不静默返回空。
+    var compat: CompatExec?
+
     init(manifest: PluginManifest, dir: URL, settings: [String: String], extraDomains: [String], learnedUA: String?) {
         id = manifest.id
         self.manifest = manifest
@@ -128,8 +132,15 @@ final class PluginHostContext: @unchecked Sendable {
             switch name {
             case "host.version": return .success(try out(["app": AppInfo.pluginCompatVersion, "spec": "idj1"]))
             case "host.has":
-                let caps: Set<String> = ["http", "http.direct", "http.cookies", "cookie", "cookieShare", "html", "crypto.hash", "crypto.hmac", "crypto.aes", "crypto.rsa", "codec", "m3u8", "storage", "settings", "url",
+                var caps: Set<String> = ["http", "http.direct", "http.cookies", "cookie", "cookieShare", "html", "crypto.hash", "crypto.hmac", "crypto.aes", "crypto.rsa", "codec", "m3u8", "storage", "settings", "url",
                                          "image.stripes", "image.aes"]
+                // 只有真的接了执行器才声明能力：缺 py 运行时必须让源显式报 unsupported，
+                // 而不是拿到一个「能调但永远空」的 compat.py。
+                if let compat {
+                    caps.insert("compat")
+                    if compat.pyAvailable { caps.insert("compat.py") }
+                    if compat.xbpqAvailable { caps.insert("compat.xbpq") }
+                }
                 return .success(try out(caps.contains(str("cap"))))
             case "http.request": return .success(try out(try httpRequest(a)))
             case "http.allowed": return .success(try out(URL(string: str("url")).map(net.allowed) ?? false))
@@ -208,6 +219,14 @@ final class PluginHostContext: @unchecked Sendable {
             case "log":
                 PluginLog.add(id, "📝 " + String(str("m").prefix(500)))
                 return .success(nil)
+            // ---- 兼容层（小果模块 / JS / PY / XBPQ 虚拟插件专用）----
+            case "compat.meta": return .success(try out(compatMeta(str("key")) ?? NSNull()))
+            case "compat.id":
+                let kind = str("kind"), did = str("id"), ckey = str("key")
+                return .success(try out(kind == "chapter" ? "\(manifest.name):\(did):\(ckey)" : "\(manifest.name):\(did)"))
+            case "compat.fetch": return .success(try out(try compatFetch(a)))
+            case "compat.pyCall": return .success(try out(try compatPyCall(a)))
+            case "compat.xbpq": return .success(try out(try compatXbpq(a)))
             default:
                 throw PluginError.runtime(code: "E_UNSUPPORTED", message: "未知的宿主能力 \(name)")
             }
@@ -294,6 +313,185 @@ final class PluginHostContext: @unchecked Sendable {
             if r.contains(token) { r = r.replacingOccurrences(of: token, with: PluginSecrets.get(id, st.key) ?? "") }
         }
         return r
+    }
+
+    // MARK: - 兼容层（与 Android `PluginHost.compat*` 逐函数对齐）
+
+    /// `idj-compat-context:{…}` 塞在 manifest.description 里（与 desktop `state/compat.rs` 同约定），
+    /// 不额外改持久化 schema。
+    private lazy var compatContext: [String: Any] = {
+        let text = manifest.description ?? ""
+        guard text.hasPrefix("idj-compat-context:") else { return [:] }
+        let json = String(text.dropFirst("idj-compat-context:".count))
+        return (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] ?? [:]
+    }()
+
+    private func compatMeta(_ key: String) -> Any? {
+        if key.isEmpty { return compatContext }
+        if let value = compatContext[key] { return value }
+        switch key {
+        case "source": return manifest.name
+        case "preferredSite": return (compatContext["baseUrl"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        default: return nil
+        }
+    }
+
+    /// 模块方言的抓取：`referer`/`userAgent`/`cookie` 是**顶层字段**（guoappxp `jsTextRequest` 的形状），
+    /// `http.request` 只认 `headers` —— 不翻译就会把请求头整条丢掉（a123 详情页没 Referer 直接 403）。
+    private func compatFetch(_ a: [String: Any]) throws -> [String: Any] {
+        var req = a
+        if let timeout = a["timeoutMs"] as? Int { req["timeout"] = timeout }
+        if (a["noRedirect"] as? Bool) == true { req["redirect"] = "manual" }
+        var headers = (a["headers"] as? [String: Any]) ?? [:]
+        func fill(_ field: String, _ header: String) {
+            let value = (a[field] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !value.isEmpty else { return }
+            if !headers.keys.contains(where: { $0.caseInsensitiveCompare(header) == .orderedSame }) { headers[header] = value }
+            req.removeValue(forKey: field)
+        }
+        fill("referer", "Referer")
+        fill("referrer", "Referer")
+        fill("userAgent", "User-Agent")
+        fill("user_agent", "User-Agent")
+        fill("cookie", "Cookie")
+        let binary = (a["binary"] as? Bool) ?? false
+        req.removeValue(forKey: "binary")
+        if (req["responseType"] as? String ?? "").isEmpty { req["responseType"] = binary ? "base64" : "text" }
+        req["headers"] = headers
+        return try httpRequest(req)
+    }
+
+    private func compatPyCall(_ a: [String: Any]) throws -> Any {
+        guard let compat else { throw PluginError.runtime(code: "E_UNSUPPORTED", message: "本端未接入兼容层执行器") }
+        guard compat.pyAvailable else {
+            throw PluginError.runtime(code: "E_PY_UNSUPPORTED", message: "本版本未包含 Python 运行时，py 源无法执行")
+        }
+        let path = a["path"] as? String ?? ""
+        guard !path.isEmpty else { throw PluginError.runtime(code: "E_PY_PATH", message: "py 源脚本路径为空") }
+        let request = (a["request"] as? [String: Any]) ?? [:]
+        let value = try compat.pyCall(path: path, request: request) { name, args in
+            self.pyHostCall(name, args)
+        }
+        return value ?? NSNull()
+    }
+
+    private func compatXbpq(_ a: [String: Any]) throws -> Any {
+        guard let compat else { throw PluginError.runtime(code: "E_UNSUPPORTED", message: "本端未接入兼容层执行器") }
+        guard compat.xbpqAvailable else { throw PluginError.runtime(code: "E_XBPQ_UNSUPPORTED", message: "本版本未包含 XBPQ 规则引擎") }
+        let rule = a["rule"] as? String ?? ""
+        guard !rule.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw PluginError.runtime(code: "E_XBPQ", message: "XBPQ 规则为空")
+        }
+        return try compat.xbpq(rule: rule, name: a["name"] as? String ?? "兼容源", payload: a) ?? NSNull()
+    }
+
+    /// py 源的宿主回调（桌面 `py_host_exec` 的 iOS 等价）。`_idj_http` / `Crypto` shim
+    /// 会 `call("http"|"inflate"|"cipher"|"hash"|"rsa", …)`：HTTP 走本类已有实现
+    /// （UA/Referer/Cookie/SSRF 白名单与 js 源完全一致），加解密复用 `crypto.*` 分支。
+    private func pyHostCall(_ name: String, _ argsJSON: String) -> String {
+        func ok(_ value: Any) -> String { CompatRuntime.json(["ok": true, "data": value]) }
+        func fail(_ message: String) -> String { CompatRuntime.json(["ok": false, "error": message]) }
+        let args = RT.object(argsJSON) ?? [:]
+        do {
+            switch name {
+            case "http": return ok(try pyHTTP(args))
+            case "inflate": return ok(try pyInflate(args))
+            case "cipher", "hash", "rsa": return ok(try pyCrypto(name, args))
+            default: return fail("宿主不支持的回调：\(name)")
+            }
+        } catch {
+            return fail(error.localizedDescription)
+        }
+    }
+
+    private func pyHTTP(_ a: [String: Any]) throws -> [String: Any] {
+        var req: [String: Any] = [
+            "url": a["url"] as? String ?? "",
+            "method": a["method"] as? String ?? "GET",
+            "timeout": min(max((a["timeout"] as? Int) ?? 25_000, 1_000), 55_000),
+            "redirect": ((a["redirect"] as? Bool) ?? true) ? "follow" : "manual",
+            "responseType": "base64",
+        ]
+        if let headers = a["headers"] as? [String: Any] { req["headers"] = headers }
+        if let body = a["bodyB64"] as? String, !body.isEmpty {
+            req["body"] = body
+            req["bodyType"] = "base64"
+        }
+        let r = try httpRequest(req)
+        // py ABI 要求 name -> [values]（多值），`set-cookie` 依赖它逐条还原。
+        var headers: [String: [String]] = [:]
+        for (k, v) in (r["headers"] as? [String: String]) ?? [:] { headers[k] = [v] }
+        let status = r["status"] as? Int ?? 0
+        return [
+            "status": status,
+            "code": status,           // 两个 ABI 版本：早期 i短剧读 code，iDuanJu/guoappxp 读 status
+            "url": r["url"] as? String ?? "",
+            "headers": headers,
+            "body": r["body"] as? String ?? "",
+        ]
+    }
+
+    private func pyInflate(_ a: [String: Any]) throws -> String {
+        guard let raw = Data(base64Encoded: a["b64"] as? String ?? "") else {
+            throw PluginError.runtime(code: "E_PY", message: "inflate 输入不是合法 base64")
+        }
+        let kind = a["kind"] as? String ?? "gzip"
+        let out: Data
+        switch kind {
+        case "gzip": out = try PluginCrypto.gunzip(raw)
+        case "deflate": out = try (raw as NSData).decompressed(using: .zlib) as Data
+        default: throw PluginError.runtime(code: "E_UNSUPPORTED", message: "不支持的压缩格式：\(kind)")
+        }
+        return out.base64EncodedString()
+    }
+
+    private func pyCrypto(_ name: String, _ a: [String: Any]) throws -> Any {
+        switch name {
+        case "cipher":
+            let alg = a["alg"] as? String ?? "aes"
+            guard alg.caseInsensitiveCompare("aes") == .orderedSame else {
+                throw PluginError.runtime(code: "E_UNSUPPORTED", message: "py 源只接入了 AES 分组算法，收到 \(alg)")
+            }
+            let pad = a["pad"] as? String ?? "pkcs7"
+            var req: [String: Any] = [
+                "op": ((a["encrypt"] as? Bool) ?? true) ? "encrypt" : "decrypt",
+                "mode": a["mode"] as? String ?? "cbc",
+                "padding": (pad.caseInsensitiveCompare("none") == .orderedSame || pad.caseInsensitiveCompare("zero") == .orderedSame) ? "none" : "pkcs7",
+                "key": a["keyB64"] as? String ?? "",
+                "keyEncoding": "base64",
+                "data": a["dataB64"] as? String ?? "",
+                "in": "base64",
+                "out": "base64",
+            ]
+            if let iv = a["ivB64"] as? String, !iv.isEmpty { req["iv"] = iv; req["ivEncoding"] = "base64" }
+            return try cryptoRPC("crypto.aes", req)
+        case "hash":
+            // ABI 约定这一支返回 hex（py 侧 `bytes.fromhex(call("hash", …))`）。
+            return try cryptoRPC("crypto.hash", [
+                "alg": a["alg"] as? String ?? "md5",
+                "data": a["b64"] as? String ?? "",
+                "in": "base64",
+                "out": "hex",
+            ])
+        default:
+            var req: [String: Any] = [
+                "op": a["op"] as? String ?? "encrypt",
+                "publicKeyPem": a["key"] as? String ?? "",
+                "data": a["dataB64"] as? String ?? "",
+                "in": "base64",
+                "out": "base64",
+                "hash": a["hash"] as? String ?? "sha256",
+                "padding": a["pad"] as? String ?? "pkcs1",
+            ]
+            if let sig = a["sigB64"] as? String, !sig.isEmpty { req["signature"] = sig }
+            return try cryptoRPC("crypto.rsa", req)
+        }
+    }
+
+    /// 复用 `handle()` 里已有的 crypto 分支，省掉一份加解密实现。
+    private func cryptoRPC(_ name: String, _ args: [String: Any]) throws -> Any {
+        guard let text = try handle(name, CompatRuntime.json(args)).get(), !text.isEmpty else { return NSNull() }
+        return (try? JSONSerialization.jsonObject(with: Data(text.utf8), options: [.fragmentsAllowed])) ?? NSNull()
     }
 
     private func httpRequest(_ a: [String: Any]) throws -> [String: Any] {
@@ -403,6 +601,8 @@ final class PluginInstance: @unchecked Sendable {
     init(manifest: PluginManifest, source: String, dir: URL, settings: [String: String], extraDomains: [String], learnedUA: String?) throws {
         self.manifest = manifest
         host = PluginHostContext(manifest: manifest, dir: dir, settings: settings, extraDomains: extraDomains, learnedUA: learnedUA)
+        // 兼容源虚拟插件才注入执行器：原生插件看不到 compat.*，也不会因缺运行时被误判。
+        if manifest.id.hasPrefix(CompatRuntime.virtualIDPrefix + ".") { host.compat = CompatLayer.exec }
         thread = PluginThread(name: "plugin." + manifest.id)
         thread.start()
         var failure: PluginError?

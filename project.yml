@@ -30,6 +30,13 @@ targets:
       - path: shared/tvbox
         type: folder
         buildPhase: resources
+      # 兼容层三端共用的 JS 模板（bundle folder "compat-js"）与 py 宿主（"py-host"）。
+      - path: shared/compat-js
+        type: folder
+        buildPhase: resources
+      - path: shared/py-host
+        type: folder
+        buildPhase: resources
     dependencies:
       - package: TDLibKit
       - package: QuickJS
@@ -103,6 +110,9 @@ targets:
         type: folder
       # Cases both platforms agree on (cases.json).
       - path: shared/tvbox
+        type: folder
+      # Compat store/export tests read the shared JS templates directly from the test bundle.
+      - path: shared/compat-js
         type: folder
     dependencies:
       - target: STV

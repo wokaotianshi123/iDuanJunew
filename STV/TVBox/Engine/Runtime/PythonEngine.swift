@@ -29,13 +29,15 @@ final class PythonEngine: PyEngine, @unchecked Sendable {
         }
     }
 
-    func load(key: String, source: String, ext: String, siteKey: String, url: String, host: ScriptHosting) throws {
+    /// `runner` 默认是 TVBox 的 `idj_runner`；兼容层 py 源用 `idj_compat_runner`
+    /// （它把 `idj_py_host.handle` 暴露成同一套 load/call 协议）。
+    func load(key: String, source: String, ext: String, siteKey: String, url: String, host: ScriptHosting, runner: String = "idj_runner") throws {
         guard PythonRuntime.isAvailable else { throw TVBoxError(PythonRuntime.missingMessage) }
         connect()
         set(key, host)
         do {
             let runtime = self.runtime
-            try RT.wait { try await runtime.load(key: key, source: source, ext: ext, siteKey: siteKey, url: url, timeout: Self.limit) }
+            try RT.wait { try await runtime.load(key: key, source: source, ext: ext, siteKey: siteKey, url: url, timeout: Self.limit, runner: runner) }
         } catch {
             set(key, nil)
             throw Self.readable(error, "脚本加载失败：")

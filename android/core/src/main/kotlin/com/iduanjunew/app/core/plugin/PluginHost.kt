@@ -44,6 +44,8 @@ class PluginHost(
     extraDomains: List<String> = emptyList(),
     private val secrets: (String) -> String? = { null },
     val log: (String) -> Unit = {},
+    /** 兼容源虚拟插件的执行器（py 沙箱 / XBPQ 引擎）；原生插件为 null。 */
+    private val compat: com.iduanjunew.app.core.compat.CompatExec? = null,
 ) {
     val id get() = manifest.id
     private val extraDomainsSet = LinkedHashSet(extraDomains.mapNotNull { DomainRule.parse(it)?.text })
@@ -339,6 +341,251 @@ class PluginHost(
         }
     }
 
+    // ---------------------------------------------------------------- 兼容层
+
+    /**
+     * 兼容源上下文：注册虚拟插件时写在 `manifest.description` 的
+     * `idj-compat-context:{…}` 里（与 desktop `state/compat.rs` 同约定），
+     * 不额外改持久化 schema。
+     */
+    private val compatContext: JSONObject by lazy {
+        val d = manifest.description ?: ""
+        if (!d.startsWith("idj-compat-context:")) JSONObject()
+        else runCatching { JSONObject(d.removePrefix("idj-compat-context:")) }.getOrElse { JSONObject() }
+    }
+
+    private fun compatMeta(key: String): Any? {
+        val ctx = compatContext
+        if (key.isEmpty()) return ctx
+        if (ctx.has(key) && !ctx.isNull(key)) return ctx.get(key)
+        return when (key) {
+            "source" -> manifest.name
+            "preferredSite" -> ctx.optString("baseUrl", "").ifEmpty { null }
+            else -> null
+        }
+    }
+
+    /** 兼容源的稳定内部 id（`<source>:<id>[:<key>]`），模块按它反解站点 id。 */
+    private fun compatId(kind: String, id: String, key: String): String =
+        if (kind == "chapter") "${manifest.name}:$id:$key" else "${manifest.name}:$id"
+
+    /**
+     * 模块方言的抓取：`referer`/`userAgent`/`cookie` 是**顶层字段**（guoappxp
+     * `jsTextRequest` 的形状），`http.request` 只认 `headers` —— 不翻译就会把
+     * 请求头整条丢掉（a123 详情页没 Referer 直接 403）。
+     */
+    private fun compatFetch(a: JSONObject): Any {
+        val req = JSONObject(a.toString())
+        if (req.has("timeoutMs")) req.put("timeout", req.optInt("timeoutMs"))
+        if (req.optBoolean("noRedirect")) req.put("redirect", "manual")
+        val headers = req.optJSONObject("headers") ?: JSONObject().also { req.put("headers", it) }
+        fun fill(field: String, header: String) {
+            val v = req.optString(field, "").trim()
+            if (v.isEmpty()) return
+            if (!headers.keys().asSequence().any { it.equals(header, true) }) headers.put(header, v)
+            req.remove(field)
+        }
+        fill("referer", "Referer")
+        fill("referrer", "Referer")
+        fill("userAgent", "User-Agent")
+        fill("user_agent", "User-Agent")
+        fill("cookie", "Cookie")
+        val binary = req.optBoolean("binary")
+        req.remove("binary")
+        if (req.optString("responseType").isEmpty()) req.put("responseType", if (binary) "base64" else "text")
+        return httpRequest(req)
+    }
+
+    private fun compatPyCall(a: JSONObject): Any? {
+        val exec = compat ?: throw PluginException("E_UNSUPPORTED", "本端未接入兼容层执行器")
+        if (!exec.pyAvailable) {
+            throw PluginException("E_PY_UNSUPPORTED", "本版本未包含 Python 运行时，py 源无法执行")
+        }
+        val path = a.optString("path")
+        if (path.isEmpty()) throw PluginException("E_PY_PATH", "py 源脚本路径为空")
+        val request = a.optJSONObject("request") ?: JSONObject()
+        // 兼容层抛 PluginError；JS 桥只认 PluginException，这里转一次，避免错误冒泡成崩溃。
+        return try {
+            exec.pyCall(path, request) { name, args -> pyHostCall(name, args) }
+        } catch (e: com.iduanjunew.app.core.compat.PluginError) {
+            throw PluginException(e.code, e.message ?: "兼容源执行失败")
+        }
+    }
+
+    /**
+     * py 源的宿主回调（桌面 `py_host_exec` 的移动端等价）。`_idj_http` / `Crypto` shim
+     * 会 `call("http"|"inflate"|"cipher"|"hash"|"rsa", …)`：HTTP 走本类已有实现
+     * （UA/Referer/Cookie/SSRF 白名单与 js 源完全一致），加解密复用 `crypto.*` 分支，
+     * 避免在 Python 侧另建一套网络栈。
+     *
+     * 返回 py ABI 的字符串信封：`{"ok":true,"data":…}` / `{"ok":false,"error":…}`。
+     */
+    private fun pyHostCall(name: String, argsJson: String): String {
+        fun ok(v: Any?) = JSONObject().put("ok", true).put("data", v).toString()
+        fun fail(m: String) = JSONObject().put("ok", false).put("error", m).toString()
+        val args = runCatching { JSONTokener(argsJson).nextValue() as? JSONObject }.getOrNull() ?: JSONObject()
+        return try {
+            when (name) {
+                "http" -> ok(pyHttp(args))
+                "inflate" -> ok(pyInflate(args))
+                "cipher" -> ok(pyCipher(args))
+                "hash" -> ok(pyHash(args))
+                "rsa" -> ok(pyRsa(args))
+                else -> fail("宿主不支持的回调：$name")
+            }
+        } catch (e: Exception) {
+            fail(e.message ?: "宿主调用失败")
+        }
+    }
+
+    /** 把 py 侧 `{url,method,headers,timeout,redirect,bodyB64}` 翻成 `http.request` 的参数。 */
+    private fun pyHttp(a: JSONObject): JSONObject {
+        val req = JSONObject()
+            .put("url", a.optString("url"))
+            .put("method", a.optString("method", "GET"))
+            .put("timeout", a.optInt("timeout", 25_000).coerceIn(1_000, 55_000))
+            .put("redirect", if (a.optBoolean("redirect", true)) "follow" else "manual")
+            .put("responseType", "base64")
+        a.optJSONObject("headers")?.let { req.put("headers", it) }
+        val body = a.optString("bodyB64", "")
+        if (body.isNotEmpty()) req.put("body", body).put("bodyType", "base64")
+        val r = httpRequest(req)
+        // py ABI 要求 name -> [values]（多值），`set-cookie` 依赖它逐条还原。
+        val src = r.optJSONObject("headers") ?: JSONObject()
+        val headers = JSONObject()
+        for (k in src.keys()) headers.put(k, JSONArray().put(src.optString(k)))
+        val status = r.optInt("status")
+        return JSONObject()
+            .put("status", status)
+            .put("code", status)          // 两个 ABI 版本：早期 i短剧读 code，iDuanJu/guoappxp 读 status
+            .put("url", r.optString("url"))
+            .put("headers", headers)
+            .put("body", r.optString("body"))
+    }
+
+    private fun pyInflate(a: JSONObject): String {
+        val raw = Base64Codec.decode(a.optString("b64"))
+        val out = when (val kind = a.optString("kind", "gzip")) {
+            "gzip" -> GZIPInputStream(ByteArrayInputStream(raw)).use { it.readBytes() }
+            "deflate" -> java.util.zip.InflaterInputStream(ByteArrayInputStream(raw)).use { it.readBytes() }
+            else -> throw PluginException("E_UNSUPPORTED", "不支持的压缩格式：$kind")
+        }
+        return Base64Codec.encode(out)
+    }
+
+    private fun pyCipher(a: JSONObject): Any? {
+        val alg = a.optString("alg", "aes")
+        if (!alg.equals("aes", true)) throw PluginException("E_UNSUPPORTED", "py 源只接入了 AES 分组算法，收到 $alg")
+        val pad = a.optString("pad", "pkcs7")
+        val req = JSONObject()
+            .put("op", if (a.optBoolean("encrypt", true)) "encrypt" else "decrypt")
+            .put("mode", a.optString("mode", "cbc"))
+            .put("padding", if (pad.equals("none", true) || pad.equals("zero", true)) "none" else "pkcs7")
+            .put("key", a.optString("keyB64"))
+            .put("keyEncoding", "base64")
+            .put("data", a.optString("dataB64"))
+            .put("in", "base64")
+            .put("out", "base64")
+        val iv = a.optString("ivB64", "")
+        if (iv.isNotEmpty()) req.put("iv", iv).put("ivEncoding", "base64")
+        return cryptoRpc("crypto.aes", req)
+    }
+
+    /** ABI 约定这一支返回 hex（py 侧 `bytes.fromhex(call("hash", …))`）。 */
+    private fun pyHash(a: JSONObject): Any? = cryptoRpc(
+        "crypto.hash",
+        JSONObject()
+            .put("alg", a.optString("alg", "md5"))
+            .put("data", a.optString("b64"))
+            .put("in", "base64")
+            .put("out", "hex"),
+    )
+
+    private fun pyRsa(a: JSONObject): Any? {
+        val req = JSONObject()
+            .put("op", a.optString("op", "encrypt"))
+            .put("publicKeyPem", a.optString("key"))
+            .put("data", a.optString("dataB64"))
+            .put("in", "base64")
+            .put("out", "base64")
+            .put("hash", a.optString("hash", "sha256"))
+            .put("padding", a.optString("pad", "pkcs1"))
+        val sig = a.optString("sigB64", "")
+        if (sig.isNotEmpty()) req.put("signature", sig)
+        return cryptoRpc("crypto.rsa", req)
+    }
+
+    /** 复用 `handle()` 里已有的 crypto 分支，省掉一份加解密实现。 */
+    private fun cryptoRpc(name: String, args: JSONObject): Any? {
+        val text = handle(name, args.toString()) ?: return JSONObject.NULL
+        return runCatching { JSONTokener(text).nextValue() }.getOrDefault(text)
+    }
+
+    /**
+     * XBPQ 规则引擎：跟宿主实例走（每次插件调用一个宿主），抓取复用 [httpRequest]，
+     * 所以域名白名单、UA、Cookie、限流、Cloudflare 处理与 js 源完全一致 —— 规则引擎
+     * 不允许自建 HTTP 通道，否则白名单形同虚设。
+     */
+    private val xbpqRunner: com.iduanjunew.app.core.compat.XbpqRunner by lazy {
+        com.iduanjunew.app.core.compat.XbpqEngine { spec, referer, headers -> xbpqFetch(spec, referer, headers) }
+    }
+
+    private fun compatXbpq(a: JSONObject): Any? {
+        val runner = xbpqRunner
+        if (!runner.available) throw PluginException("E_XBPQ_UNSUPPORTED", "本版本未包含 XBPQ 规则引擎")
+        val rule = a.optString("rule")
+        if (rule.isBlank()) throw PluginException("E_XBPQ", "XBPQ 规则为空")
+        return try {
+            runner.run(rule, a.optString("name", "兼容源"), JSONObject(a.toString()))
+        } catch (e: com.iduanjunew.app.core.compat.PluginError) {
+            throw PluginException(e.code, e.message ?: "XBPQ 规则执行失败")
+        }
+    }
+
+    /**
+     * XBPQ 规则的抓取出口：`spec` 形如 `url` 或 `url;post;body`，返回**已按页面
+     * charset 解码**的文本（GBK 站点不转码，后面所有截取都是乱码）。
+     */
+    private fun xbpqFetch(spec: String, referer: String, headers: Map<String, String>): String {
+        val parts = spec.trim().split(";")
+        val address = parts.firstOrNull()?.trim().orEmpty()
+        if (address.isEmpty()) throw PluginException("E_XBPQ", "规则地址为空")
+        val post = parts.size > 1 && parts[1].trim().equals("post", true)
+        val outHeaders = JSONObject()
+        for ((key, value) in headers) outHeaders.put(key, value)
+        fun hasHeader(name: String) = outHeaders.keys().asSequence().any { it.equals(name, true) }
+        if (referer.isNotEmpty() && !hasHeader("Referer")) outHeaders.put("Referer", referer)
+        val request = JSONObject().put("url", address).put("headers", outHeaders).put("responseType", "base64")
+        if (post) {
+            request.put("method", "POST")
+            request.put("body", if (parts.size > 2) parts.subList(2, parts.size).joinToString(";") else "")
+            request.put("bodyType", "text")
+            if (!hasHeader("Content-Type")) outHeaders.put("Content-Type", "application/x-www-form-urlencoded")
+        }
+        val response = httpRequest(request)
+        val bytes = runCatching { Base64Codec.decode(response.optString("body")) }.getOrNull()
+            ?: throw PluginException("E_XBPQ", "站点返回了无法解码的响应")
+        return decodePageCharset(bytes, response.optJSONObject("headers")?.optString("content-type"))
+    }
+
+    /** GBK/GB2312 页面转 UTF-8：先看 Content-Type，再看页面 meta 声明。 */
+    private fun decodePageCharset(bytes: ByteArray, contentType: String?): String {
+        val ct = (contentType ?: "").lowercase()
+        val declared = when {
+            ct.contains("gbk") || ct.contains("gb2312") || ct.contains("gb18030") -> "GB18030"
+            ct.contains("big5") -> "Big5"
+            else -> null
+        }
+        if (declared != null) return String(bytes, java.nio.charset.Charset.forName(declared))
+        val head = String(bytes, 0, minOf(bytes.size, 4096), Charsets.ISO_8859_1).lowercase()
+        if (head.contains("charset=gbk") || head.contains("charset=gb2312") || head.contains("charset=gb18030") ||
+            head.contains("charset=\"gbk\"") || head.contains("charset=\"gb2312\"")
+        ) {
+            return String(bytes, java.nio.charset.Charset.forName("GB18030"))
+        }
+        return String(bytes, Charsets.UTF_8)
+    }
+
     private fun secretsIn(s: String): String {
         if (!s.contains("@@secret:")) return s
         var r = s
@@ -357,7 +604,28 @@ class PluginHost(
         }
         return when (name) {
             "host.version" -> out(JSONObject().put("app", PluginManifest.APP_VERSION).put("spec", "idj1"))
-            "host.has" -> out(str("cap") in setOf("http", "http.direct", "http.cookies", "cookie", "cookieShare", "html", "crypto.hash", "crypto.hmac", "crypto.aes", "crypto.rsa", "codec", "m3u8", "storage", "settings", "url"))
+            "host.has" -> {
+                val caps = setOf(
+                    "http", "http.direct", "http.cookies", "cookie", "cookieShare", "html",
+                    "crypto.hash", "crypto.hmac", "crypto.aes", "crypto.rsa", "codec", "m3u8",
+                    "storage", "settings", "url",
+                ).toMutableSet()
+                // 只有真的接了执行器才声明能力：缺 py 运行时必须让源显式报 unsupported，
+                // 而不是拿到一个「能调但永远空」的 compat.py。
+                if (compat != null) {
+                    caps.add("compat")
+                    if (compat.pyAvailable) caps.add("compat.py")
+                    // XBPQ 由 Kotlin 规则引擎提供，与 py 运行时无关（nopython 包也能跑）。
+                    if (xbpqRunner.available) caps.add("compat.xbpq")
+                }
+                out(str("cap") in caps)
+            }
+            // ---- 兼容层（小果模块 / JS / PY / XBPQ 虚拟插件专用）----
+            "compat.meta" -> out(compatMeta(str("key")))
+            "compat.id" -> out(compatId(str("kind"), str("id"), str("key")))
+            "compat.fetch" -> out(compatFetch(a))
+            "compat.pyCall" -> out(compatPyCall(a))
+            "compat.xbpq" -> out(compatXbpq(a))
             "http.request" -> out(httpRequest(a))
             "http.allowed" -> out(allowed(str("url")))
             "cookie.get" -> out(cookieGet(a))

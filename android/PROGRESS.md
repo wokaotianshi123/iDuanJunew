@@ -1,5 +1,14 @@
 # Android 进度
 
+## 2026-12-14 · 兼容层：XBPQ 规则引擎 Kotlin 移植
+
+- 新增 `core/compat/XbpqRule.kt`（规则字段 + 五族内置模板 + 请求头集合 + URL 渲染）、`XbpqCut.kt`（`&&`/`||`/`+` 截取、`*` 惰性通配与 `\$ \# \& \* \[ \]` 转义、`[包含/不包含/替换/序号/排序]` 修饰符、`j:` JSON 路径、`Base64`、`p:`/`jsoup:` 选择器子集）、`XbpqEngine.kt`（`categories` / `catalog` / 搜索 / `detail` / `resolve`）。
+- 与桌面 Go 侧车 `provider_xbpq.go`、`provider_xbpq_json.go`、`provider_xbpq_template.go` 逐函数对齐：字段归一化、别名顺序、模板家族合并顺序、`$$$` 多线路 + 分隔符自适应、`详情url` 数字 ID / `u` 前缀整链 ID 均同语义。
+- `host.compat.xbpq` 改由 `PluginHost` 自带的 Kotlin 引擎执行，**不再依赖 Python**（nopython 包也能跑 XBPQ 源）；抓取统一走 `httpRequest`，域名白名单 / UA / Cookie / 限流 / Cloudflare 与 js 源一致，另补 GBK/GB2312 页面转码。
+- 端上刻意简化三处（只影响取流兜底深度，不影响规则命中）：不做多线路并发预解析、不移植 macplus 加密串云端解析、不移植 `p.`/`c1.` 密文目录名解码。
+- 新增 `XbpqEngineTest`（10 例）：分类串/子分类、`&&` 列表截取与绝对化、`$$$` 线路 + 分隔符自适应、`j:` JSON 模式、`player_aaaa` 取流、直链分集、模板补齐、空筛选段清洗、通配与转义。
+- 未验证：本机无 JDK/Gradle，Kotlin 与测试仅静态自查；iOS 侧 XBPQ 引擎尚未移植（当前如实报 `E_XBPQ_UNSUPPORTED`，不会静默空列表）。
+
 ## 2026-11-17 · 小说榜单 / 缓存 / 换源
 
 - 当前源码新增受限 Rhino 书源脚本执行、发现分组及封面排名布局、前台章节下载 / 预取、按来源与章节 URL 隔离的缓存、同名同作者候选换源及进度映射。

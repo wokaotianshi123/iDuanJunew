@@ -433,6 +433,16 @@ struct PluginsView: View {
                         .accessibilityIdentifier("plugins.cms.add")
                     }
                     Divider()
+                    Menu {
+                        Button("小果模块合集 (.zip)") { exportCompat("moduleBundle") }
+                        Button("XBPQ 规则合集 (.json)") { exportCompat("xbpqBatch") }
+                        Button("JS 订阅包 (.zip)") { exportCompat("jsSubscription") }
+                        Button("PY 订阅包 (.zip)") { exportCompat("pySubscription") }
+                    } label: {
+                        Label("导出兼容源", systemImage: "square.and.arrow.up")
+                    }
+                    .accessibilityIdentifier("plugins.compat.export")
+                    Divider()
                     Toggle("允许不安全的订阅/插件地址", isOn: Binding(
                         get: { PluginInstaller.allowInsecureURLs },
                         set: { PluginInstaller.allowInsecureURLs = $0 }
@@ -1336,7 +1346,27 @@ struct PluginsView: View {
                     mode = .subs
                     message = "已添加订阅源，点击可按分类挑装插件"
                 case .tvbox(let text): await importTVBox { try await TVBoxStore.shared.importText(text) }
+                case .compat(let r):
+                    let skipped = r.skipped.isEmpty ? "" : "，跳过 \(r.skipped.count) 个"
+                    message = "已导入兼容源 \(r.imported.count) 个（\(r.kind)）\(skipped)，已注册为可播放插件"
                 }
+            } catch { message = error.localizedDescription }
+            busy = nil
+        }
+    }
+
+    /// 兼容源导出：CompatExport 备好五种形态，这里只负责落临时文件 + 系统分享。
+    private func exportCompat(_ carrier: String) {
+        busy = "prepare"; message = nil
+        Task {
+            do {
+                let result = try await Task.detached {
+                    try CompatLayer.store.export(carrier: carrier, ids: [])
+                }.value
+                let url = FileManager.default.temporaryDirectory.appendingPathComponent(result.0)
+                try result.1.write(to: url, options: .atomic)
+                await SystemFilePicker.shareFile(url)
+                message = "已导出 \(result.0)（\(max(1, result.1.count / 1024)) KB）"
             } catch { message = error.localizedDescription }
             busy = nil
         }

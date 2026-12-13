@@ -79,6 +79,11 @@ class IdjApp : Application(), coil.ImageLoaderFactory {
         cms = com.iduanjunew.app.data.CMSStore(this)
         tvbox = com.iduanjunew.app.tvbox.TVBoxStore(this)
         plugins = com.iduanjunew.app.plugin.PluginStore(this)
+        // 兼容层执行器：py 源走内嵌 CPython（无 python 的包如实报 E_PY_UNSUPPORTED），
+        // XBPQ 规则引擎由 Kotlin 侧提供（不依赖 Python）。装完再按适配器版本重注册，
+        // 否则已导入的兼容源在 App 重启后不会被识别为虚拟插件。
+        plugins.compatExec = com.iduanjunew.app.plugin.CompatPyExec(this)
+        plugins.rehydrateCompat()
         pluginAccounts = com.iduanjunew.app.plugin.PluginAccountManager(this)
         tdlib = com.iduanjunew.app.tg.TDLibService(this)
         tdlib.bootstrapAsync()

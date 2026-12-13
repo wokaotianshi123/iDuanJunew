@@ -251,7 +251,8 @@ private struct PythonFiles {
         executable = app.executablePath ?? root + "/python"
         let stdlib = home + "/lib/stdlib.pyz", dynload = home + "/lib/python3.13/lib-dynload"
         guard [library, stdlib, dynload].allSatisfy(FileManager.default.fileExists(atPath:)) else { return nil }
-        searchPath = [stdlib, dynload, root + "/tvbox/py", root + "/tvbox/py/ios_site"]
+        // `py-host`：兼容层 py 宿主（`idj_py_host.py` / `idj_compat_runner.py`），与桌面端同一份文件。
+        searchPath = [stdlib, dynload, root + "/tvbox/py", root + "/tvbox/py/ios_site", root + "/py-host"]
     }
 }
 

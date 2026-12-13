@@ -598,6 +598,36 @@ enum CompatDetect {
         return "xbpq:\(hex)"
     }
 
+    /// 采集端点判定（`/api.php` / `/provide/vod`）：这类 base 即使没有规则也能直接跑。
+    static func isCollectEndpoint(_ base: String) -> Bool {
+        let lower = base.lowercased()
+        return lower.contains("/api.php") || lower.contains("/provide/vod")
+    }
+
+    /// 从规则文本里抓站点根（`主页url` / `首页url` / `分类url` … 取第一个像 URL 的）。
+    /// 与 `desktop/rust/src/compat/detect.rs::rule_site_base` 同语义。
+    static func ruleSiteBase(_ rule: String) -> String {
+        let trimmedRule = rule.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let parsed = try? JSONSerialization.jsonObject(with: Data(trimmedRule.utf8)) else { return "" }
+        var objects: [[String: Any]] = []
+        if let one = parsed as? [String: Any] { objects.append(one) }
+        if let list = parsed as? [Any] { for item in list { if let one = item as? [String: Any] { objects.append(one) } } }
+        let keys = ["主页url", "首页url", "请求", "分类url", "分类Url", "搜索url", "base", "baseUrl"]
+        for key in keys {
+            for obj in objects {
+                guard let raw = obj[key] as? String else { continue }
+                let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard value.hasPrefix("http://") || value.hasPrefix("https://") else { continue }
+                var clean = value
+                if let brace = clean.firstIndex(of: "{") { clean = String(clean[clean.startIndex..<brace]) }
+                while clean.hasSuffix("/") { clean.removeLast() }
+                clean = clean.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty { return clean }
+            }
+        }
+        return ""
+    }
+
     private static func xbpqIdsOf(_ sites: [Any]) -> [String] {
         sites.compactMap { row in
             guard let row = mapOrNil(row) else { return nil }

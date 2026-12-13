@@ -570,6 +570,38 @@ object CompatDetect {
         return ids
     }
 
+    /** 采集接口形态（苹果 CMS）：`/api.php` 或 `/provide/vod`。空 rule 时必须命中才值得落库。 */
+    fun isCollectEndpoint(base: String): Boolean {
+        val lower = base.lowercase()
+        return lower.contains("/api.php") || lower.contains("/provide/vod")
+    }
+
+    /**
+     * 从规则文本里抓站点根（`主页url` / `首页url` / `分类url` … 取第一个像 URL 的）。
+     * 与 `desktop/rust/src/compat/detect.rs::rule_site_base` 同语义。
+     */
+    fun ruleSiteBase(rule: String): String {
+        val parsed = runCatching { org.json.JSONTokener(rule.trim()).nextValue() }.getOrNull() ?: return ""
+        val objects = ArrayList<JSONObject>()
+        when (parsed) {
+            is JSONObject -> objects.add(parsed)
+            is JSONArray -> for (i in 0 until parsed.length()) (parsed.opt(i) as? JSONObject)?.let { objects.add(it) }
+        }
+        val keys = listOf("主页url", "首页url", "请求", "分类url", "分类Url", "搜索url", "base", "baseUrl")
+        for (key in keys) {
+            for (obj in objects) {
+                val raw = if (obj.has(key) && !obj.isNull(key)) obj.get(key) as? String ?: continue else continue
+                val trimmed = raw.trim()
+                if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+                    val clean = trimmed.substringBefore('{').trimEnd('/')
+                    if (clean.isNotEmpty()) return clean
+                }
+            }
+        }
+        return ""
+    }
+
+
     // ---------------------------------------------------------------- 代码分支
 
     private fun classifyCode(text: String, fileName: String): DetectResult? {

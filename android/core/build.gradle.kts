@@ -28,3 +28,8 @@ tasks.test {
 }
 
 sourceSets.test { resources.srcDirs("../../shared/legado-port", "../../shared/tvbox") }
+// 兼容层 JS 模板与桌面/iOS 共用一份（shared/compat-js），不允许端上各写一份。
+sourceSets.main {
+    resources.srcDir("../../shared")
+    resources.include("compat-js/**")
+}

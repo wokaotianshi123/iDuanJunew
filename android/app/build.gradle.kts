@@ -90,6 +90,9 @@ val copyTVBoxScripts by tasks.registering(Sync::class) {
 }
 val copyTVBoxPython by tasks.registering(Sync::class) {
     from(rootProject.file("../shared/tvbox/py")) { exclude("ios_site/**", "**/__pycache__/**") }
+    // 兼容层 py 宿主：与桌面端共用一份 `shared/py-host/idj_py_host.py`，App 内的
+    // `idj_compat_py.py` 只负责把宿主回调接到 Kotlin（见 core/compat/CompatPyExec.kt）。
+    from(rootProject.file("../shared/py-host")) { include("*.py") }
     from("src/python/py")
     into(layout.buildDirectory.dir("generated/tvbox-py"))
 }

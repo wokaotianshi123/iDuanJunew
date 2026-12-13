@@ -178,6 +178,7 @@ fun PluginsScreen(onBack: () -> Unit) {
             withContext(Dispatchers.Main) { mode = PluginWorkbenchMode.SUBS }
             "已添加订阅（${r.sub.plugins.size} 个插件 / ${r.sub.cms.size} 个采集站），点击订阅按分类挑装"
         }
+        is PluginStore.Pasted.Compat -> "已导入兼容源 ${r.count} 个（${r.kind}），已注册为可播放插件"
         is PluginStore.Pasted.TVBox -> when (val t = withContext(Dispatchers.Main) { IdjApp.instance.tvbox.importText(r.source) }) {
             is ImportResult.Imported -> "已导入 TVBox 配置「${t.repo.name}」（${t.repo.sites.size} 个站点 / ${t.repo.lives.size} 个直播），在 TVBox 页使用"
             is ImportResult.Depot -> "已添加多仓「${t.depot.name}」（${t.depot.entries.size} 个配置），在 TVBox 页选择"
@@ -213,6 +214,23 @@ fun PluginsScreen(onBack: () -> Unit) {
                 "批量导入完成：成功 $ok 个" + if (failed > 0) "，失败 $failed 个" else ""
             }
         }
+    }
+
+    // 兼容源导出：CompatExport 已把五种形态都备好，这里只负责「挑形态 → SAF 落盘」。
+    var pendingExport by remember { mutableStateOf<Pair<String, ByteArray>?>(null) }
+    val exporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
+        val pending = pendingExport
+        pendingExport = null
+        if (uri == null || pending == null) return@rememberLauncherForActivityResult
+        runCatching {
+            ctx.contentResolver.openOutputStream(uri)?.use { it.write(pending.second) } ?: error("写入失败")
+        }.onSuccess { report("已导出 ${pending.first}", null) }
+            .onFailure { report(null, "导出失败：${it.message}") }
+    }
+    fun exportCompat(carrier: String) {
+        runCatching { store.compat.export(carrier, emptyList()) }
+            .onSuccess { (name, bytes) -> pendingExport = name to bytes; exporter.launch(name) }
+            .onFailure { report(null, it.message ?: "导出失败") }
     }
 
     val installed = store.plugins.filter { !it.adult || adult }
@@ -293,6 +311,7 @@ fun PluginsScreen(onBack: () -> Unit) {
                     enableCMS = ia.settings.enableCMS,
                     addMenuOpen = addMenuOpen,
                     onToggleAddMenu = { addMenuOpen = it },
+                    onExportCompat = { carrier -> if (!busy) exportCompat(carrier) },
                     allowInsecure = allowInsecure,
                     onToggleInsecure = { on ->
                         store.setAllowInsecureImports(on)
@@ -526,6 +545,7 @@ private fun PluginsTopBarTrailing(
     enableCMS: Boolean,
     addMenuOpen: Boolean,
     onToggleAddMenu: (Boolean) -> Unit,
+    onExportCompat: (String) -> Unit,
     allowInsecure: Boolean,
     onToggleInsecure: (Boolean) -> Unit,
     onRefreshSub: (PluginSubscription) -> Unit,
@@ -561,6 +581,11 @@ private fun PluginsTopBarTrailing(
                     if (enableCMS) {
                         GlassMenuItem("添加采集站（苹果 CMS）", icon = ProfileIcons.server) { onToggleAddMenu(false); onOpenDialog("cms") }
                     }
+                    GlassMenuDivider()
+                    GlassMenuItem("导出小果模块合集（.zip）", icon = ProfileIcons.file) { onToggleAddMenu(false); onExportCompat("moduleBundle") }
+                    GlassMenuItem("导出 XBPQ 规则合集（.json）", icon = ProfileIcons.link) { onToggleAddMenu(false); onExportCompat("xbpqBatch") }
+                    GlassMenuItem("导出 JS 订阅包（.zip）", icon = ProfileIcons.file) { onToggleAddMenu(false); onExportCompat("jsSubscription") }
+                    GlassMenuItem("导出 PY 订阅包（.zip）", icon = ProfileIcons.file) { onToggleAddMenu(false); onExportCompat("pySubscription") }
                     GlassMenuDivider()
                     GlassMenuItem(
                         "允许不安全的订阅/插件地址",

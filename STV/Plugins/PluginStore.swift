@@ -129,6 +129,8 @@ final class PluginStore: ObservableObject {
         if let data = try? Data(contentsOf: indexURL), let list = try? JSONDecoder().decode([InstalledPlugin].self, from: data) { plugins = list }
         subscriptions = d.data(forKey: Self.subsKey).flatMap { try? JSONDecoder().decode([PluginSubscription].self, from: $0) } ?? []
         publish()
+        // 适配器升级后把已导入的兼容源按新脚本重注册一遍（后台跑，不阻塞启动）。
+        Task.detached(priority: .utility) { await PluginStore.rehydrateCompat() }
         #if DEBUG
         DebugPlugins.seedIfRequested(self)
         #endif
@@ -144,6 +146,11 @@ final class PluginStore: ObservableObject {
     private func save() {
         if let data = try? JSONEncoder().encode(plugins) { try? data.write(to: indexURL, options: .atomic) }
         publish()
+    }
+
+    /// 按适配器版本重注册已导入的兼容源（适配器没变时是一次文件读，开销可以忽略）。
+    nonisolated static func rehydrateCompat() async {
+        await CompatLayer.store.rehydrate(installer: CompatLayer.installer)
     }
 
     func reloadFromDisk() {
@@ -584,15 +591,27 @@ enum PluginInstaller {
 
     /// Text pasted / scanned by the user: a manifest URL, a subscription URL, an M3U URL, a bundle JSON or an M3U list.
     /// `tvbox` carries the address or text for `TVBoxStore.importText`.
-    enum Pasted { case plugin(PendingInstall), subscription(String), tvbox(String) }
+    enum Pasted {
+        case plugin(PendingInstall)
+        case subscription(String)
+        case tvbox(String)
+        /// 兼容层已落库并注册成虚拟插件（js/py/xbpq/小果模块/订阅包）。
+        case compat(CompatStore.ImportResult)
+    }
     static func interpret(_ text: String) async throws -> Pasted {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if M3UImport.isChannelList(t) { return .plugin(try prepareM3U(t, url: nil, name: nil, origin: "粘贴")) }
         if TVBoxConfig.isConfig(t) { return .tvbox(t) }
+        // 兼容域优先：命中 js/py/xbpq/小果模块/订阅包就落库并注册，其余原样交回既有逻辑。
+        if let compat = try await compatImport(t, origin: "粘贴") { return compat }
         if t.hasPrefix("http://") || t.hasPrefix("https://") {
             let data = try await download(t, limit: 2 << 20)
             if let list = String(data: data, encoding: .utf8), M3UImport.isChannelList(list) {
                 return .plugin(try prepareM3U(list, url: t, name: nil, origin: t))
+            }
+            if let body = String(data: data, encoding: .utf8),
+               let compat = try await compatImport(body, origin: t, fileName: URL(string: t)?.lastPathComponent ?? "") {
+                return compat
             }
             if let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                 if o["plugins"] != nil || o["cms"] != nil { return .subscription(t) }
@@ -604,6 +623,46 @@ enum PluginInstaller {
         }
         guard let data = t.data(using: .utf8) else { throw PluginError.install("无法识别") }
         return .plugin(try prepare(bundle: data, origin: "粘贴"))
+    }
+
+    /// 兼容域分流：探测器认定是兼容载体才走这一步，否则返回 nil（不改动任何状态）。
+    /// 已确认是兼容源却导入失败时**抛错**，不能悄悄落回原生安装入口 —— 那样用户只会看到
+    /// 「不是合法的 .idjplugin」这种误导性提示。
+    static func compatImport(_ text: String, origin: String, fileName: String = "") async throws -> Pasted? {
+        let probe = CompatDetect.detect(text: text, fileName: fileName)
+        let supported: Set<Carrier> = [
+            .jsScript, .pyScript, .xbpqRule, .xbpqBatch, .xbpqList, .hgxPackage,
+            .moduleZip, .moduleBundle, .jsSubscription, .pySubscription, .jsSubscriptionZip, .pySubscriptionZip,
+        ]
+        guard supported.contains(probe.carrier) else { return nil }
+        let result = try await CompatLayer.store.importPayload(
+            text: text, fileName: fileName, origin: origin,
+            installer: CompatLayer.installer,
+            fetcher: { url in try fetchTextBlocking(url) }
+        )
+        return .compat(result)
+    }
+
+    /// 订阅条目拉取（导入是用户主动操作，允许同步等待；可在后台线程调用）。
+    static func fetchTextBlocking(_ url: String, limit: Int = 8 << 20) throws -> String {
+        guard let u = URL(string: url), let scheme = u.scheme?.lowercased(), scheme == "https" || scheme == "http" else {
+            throw PluginError.install("订阅条目地址无效：\(url)")
+        }
+        final class Box: @unchecked Sendable { var data: Data?; var error: Error? }
+        let box = Box()
+        let sem = DispatchSemaphore(value: 0)
+        var req = URLRequest(url: u)
+        req.timeoutInterval = 30
+        URLSession.shared.dataTask(with: req) { data, response, error in
+            box.data = data
+            box.error = error ?? ((response as? HTTPURLResponse).flatMap { (200..<300).contains($0.statusCode) ? nil : PluginError.install("订阅条目下载失败 HTTP \($0.statusCode)") })
+            sem.signal()
+        }.resume()
+        guard sem.wait(timeout: .now() + 35) == .success else { throw PluginError.install("订阅条目拉取超时") }
+        if let error = box.error { throw error }
+        let data = box.data ?? Data()
+        guard data.count <= limit else { throw PluginError.install("订阅条目太大（>\(limit / 1024)KB）") }
+        return String(decoding: data, as: UTF8.self)
     }
 
     /// A reviewed M3U channel list becomes a static video plugin, under the same rules as scripts/source-compat/m3u_to_idj.py.

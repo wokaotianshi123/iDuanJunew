@@ -58,6 +58,19 @@ enum PluginPrelude {
       remove: (k) => { call('storage.remove', { k: String(k) }); }
     },
     settings: call('settings.all') || {},
+    // 兼容层（小果模块 / JS 源）需要的三个成员；Android 与 desktop 的 prelude 同名同形状。
+    prepareWebMedia: (media) => media,
+    parseUrl: (u) => {
+      const m = /^([a-z][a-z0-9+.-]*):\/\/([^\/?#]*)([^?#]*)(\?[^#]*)?(#.*)?$/i.exec(String(u || ''));
+      if (!m) return { href: String(u || ''), scheme: '', host: '', path: '', query: '', fragment: '' };
+      return { href: String(u), scheme: m[1].toLowerCase(), host: m[2], path: m[3] || '/',
+               query: (m[4] || '').replace(/^\?/, ''), fragment: (m[5] || '').replace(/^#/, '') };
+    },
+    compat: {
+      meta: (key) => call('compat.meta', { key: key == null ? '' : String(key) }),
+      pyCall: async (o) => call('compat.pyCall', o || {}),
+      xbpq: async (o) => call('compat.xbpq', o || {})
+    },
     error: (code, message) => { const e = new Error(String(message == null ? code : message)); e.code = String(code); return e; },
     log: (...a) => { call('log', { m: a.map(x => typeof x === 'string' ? x : JSON.stringify(x)).join(' ') }); }
   };

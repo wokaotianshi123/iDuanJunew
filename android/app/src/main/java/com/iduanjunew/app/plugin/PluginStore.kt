@@ -506,7 +506,14 @@ class PluginStore(private val ctx: Context,
         val b = PluginBundle.parse(text)
         refreshDanmakuCap(id, b)
         val initialExtra = extraDomains(id)
-        val host = PluginHost(b.manifest, File(root, id), extraDomains = initialExtra, log = { log(id, it) }).apply {
+        val host = PluginHost(
+            b.manifest,
+            File(root, id),
+            extraDomains = initialExtra,
+            log = { log(id, it) },
+            // 兼容源虚拟插件才注入执行器：原生插件拿到它反而会多出 host.has('compat') 的假能力。
+            compat = if (isCompatVirtual(id)) compatExec else null,
+        ).apply {
             onVerifyRequired = { url ->
                 val probeUrls = authorizedCookieProbeUrls(id)
                 com.iduanjunew.app.ui.components.SiteVerifyHost.requestUserVerificationBlocking(
@@ -630,12 +637,65 @@ class PluginStore(private val ctx: Context,
         data class Subscription(val sub: PluginSubscription) : Pasted()
         /** A TVBox config (its text, or its address so relative paths resolve): the TVBox store imports the whole of it. */
         data class TVBox(val source: String) : Pasted()
+        /** 兼容源（js/py/xbpq/小果模块/订阅包）：已落库并注册成虚拟插件。 */
+        data class Compat(val count: Int, val kind: String) : Pasted()
     }
+
+    /** 兼容源落库与虚拟插件注册（与 desktop `state/compat.rs` 同构）。 */
+    val compat: com.iduanjunew.app.core.compat.CompatStore by lazy {
+        com.iduanjunew.app.core.compat.CompatStore(ctx.filesDir)
+    }
+
+    private val compatInstaller = object : com.iduanjunew.app.core.compat.CompatStore.VirtualInstaller {
+        override fun installArchive(archive: String, virtualId: String) {
+            install(archive, "compat")
+        }
+
+        override fun uninstallPlugin(virtualId: String) {
+            remove(virtualId)
+        }
+    }
+
+    /** 启动时按适配器版本把已导入的兼容源重注册一遍（适配器改了才有开销）。 */
+    fun rehydrateCompat() {
+        runCatching { compat.rehydrate(compatInstaller) }
+    }
+
+    /** 这个插件是不是兼容源虚拟插件（决定要不要注入 compat 执行器）。 */
+    private fun isCompatVirtual(id: String) = id.startsWith("app.idj.compat.")
+
+    /** 兼容源执行器（py 沙箱；XBPQ 引擎未接时 pyAvailable 仍为真、xbpqAvailable 为假）。 */
+    var compatExec: com.iduanjunew.app.core.compat.CompatExec? = null
+
+    /**
+     * 兼容域优先分流：命中 js/py/xbpq/小果模块/订阅包就走兼容层，其余原样交回既有逻辑。
+     * 返回 null 表示「不是兼容源」，不改动任何状态。
+     */
+    private fun compatImport(text: String, origin: String?, name: String?): Pasted.Compat? {
+        val probe = runCatching {
+            com.iduanjunew.app.core.compat.CompatDetect.detect(text = text, fileName = name ?: "")
+        }.getOrNull() ?: return null
+        val supported = with(com.iduanjunew.app.core.compat.CompatDetect.Carrier) {
+            setOf(JsScript, PyScript, XbpqRule, HgxPackage, ModuleZip, ModuleBundle, XbpqBatch, XbpqList,
+                JsSubscription, PySubscription, JsSubscriptionZip, PySubscriptionZip)
+        }
+        if (probe.carrier !in supported) return null
+        val result = compat.importPayload(
+            text = text,
+            fileName = name ?: "",
+            origin = origin ?: "manual",
+            installer = compatInstaller,
+            fetcher = { url -> runCatching { download(url) }.getOrNull() },
+        )
+        return Pasted.Compat(result.imported.size, result.kind)
+    }
+
     /** iOS PluginInstaller.interpret: an https manifest / .idjplugin / subscription / M3U URL, or a pasted bundle or M3U. Blocking. */
     fun interpret(text: String, origin: String? = null, name: String? = null): Pasted {
         val t = text.trim()
         if (M3UImport.isChannelList(t)) return Pasted.Plugin(installM3U(t, null, name, origin ?: "paste"))
         if (!t.startsWith("https://", ignoreCase = true) && !t.startsWith("http://", ignoreCase = true)) {
+            compatImport(t, origin, name)?.let { return it }
             if (isTVBox(t)) return Pasted.TVBox(t)
             val decoded = runCatching { com.iduanjunew.app.core.tvbox.TVBoxDecoder.decode(t.toByteArray()) }.getOrNull()
             if (decoded != null && isTVBox(decoded)) return Pasted.TVBox(decoded)
@@ -643,6 +703,7 @@ class PluginStore(private val ctx: Context,
         }
         val body = download(t)
         if (M3UImport.isChannelList(body)) return Pasted.Plugin(installM3U(body, t, name, origin ?: t))
+        compatImport(body, origin ?: t, name)?.let { return it }
         if (isTVBox(body)) return Pasted.TVBox(t)
         val decodedBody = runCatching { com.iduanjunew.app.core.tvbox.TVBoxDecoder.decode(body.toByteArray()) }.getOrNull()
         if (decodedBody != null && isTVBox(decodedBody)) return Pasted.TVBox(t)
