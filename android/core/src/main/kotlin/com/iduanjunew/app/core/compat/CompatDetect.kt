@@ -212,8 +212,36 @@ object CompatDetect {
                         entries = names.size,
                     )
                 }
+                // manifest 用 `entry` 指向非 main.js 的入口（真实小果模块常见 `index.js` / `src/index.js`）。
+                // 没有这一条就会被 @Z04 判成「清单有 id 但缺少 main.js」→ 用户看到「无法识别」。
+                val declaredEntry = manifest.optString("entry").trim().trimStart('/')
+                if (!hasMain && declaredEntry.isNotEmpty() && declaredEntry.lowercase() in lower) {
+                    // @Z03b
+                    return DetectResult(
+                        Carrier.ModuleZip,
+                        "根目录 manifest.json + 清单声明的入口 $declaredEntry",
+                        name = strOr(manifest, "name", strOr(manifest, "id", "")),
+                        sourceIds = idIfPresent(manifest, "id"),
+                        score = 96,
+                        entries = names.size,
+                    )
+                }
                 if (!hasMain && hasId) {
                     // @Z04 只有清单：可能是资源包，也可能漏了入口脚本。
+                    // 有任一 .js 就当模块包（入口名由 manifest.entry 或 unpackModules 兜底解析），
+                    // 否则才是真的缺入口。
+                    val anyJs = names.any { it.lowercase().endsWith(".js") }
+                    if (anyJs) {
+                        // @Z04b
+                        return DetectResult(
+                            Carrier.ModuleZip,
+                            "根目录 manifest.json + 其它 .js 入口（清单未声明 entry 或与 main.js 不同名）",
+                            name = strOr(manifest, "name", strOr(manifest, "id", "")),
+                            sourceIds = idIfPresent(manifest, "id"),
+                            score = 92,
+                            entries = names.size,
+                        )
+                    }
                     return DetectResult(
                         Carrier.Unknown,
                         "清单有 id 但缺少 main.js",

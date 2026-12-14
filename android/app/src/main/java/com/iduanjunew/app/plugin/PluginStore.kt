@@ -197,7 +197,10 @@ class PluginStore(private val ctx: Context,
         synchronized(live) { live.remove(b.manifest.id)?.inst?.close() }
         refreshDanmakuCap(b.manifest.id, b)
         val m = b.manifest
-        var rec: Installed? = null
+        // 跨 lambda 赋值的 var 在 Kotlin 里拿不到 smart-cast，直接 `rec!!` 会在
+        // 主线程投递失败/时序异常时抛「Required value was null」——用户看到的正是这句话。
+        // 用 holder 让编译器与运行时都看得见赋值结果，null 时给可诊断的错误而不是裸 NPE。
+        val rec = java.util.concurrent.atomic.AtomicReference<Installed?>(null)
         onMainSync {
             val prev = plugins.firstOrNull { it.id == m.id }
             val r = Installed(
@@ -219,10 +222,10 @@ class PluginStore(private val ctx: Context,
             com.iduanjunew.app.ui.home.BoardCache.invalidate(m.id)
             com.iduanjunew.app.ui.search.clearSearchHotCache()
             com.iduanjunew.app.ui.profile.invalidateActorRanking()
-            rec = r
+            rec.set(r)
         }
         log(m.id, "✓ 已安装 ${m.name} ${m.version}")
-        return rec!!
+        return rec.get() ?: throw PluginException("E_INSTALL", "插件已落盘但未能加入列表（${m.id}），请重启 App 后重试")
     }
 
     fun remove(id: String) {
@@ -680,6 +683,7 @@ class PluginStore(private val ctx: Context,
             CompatDetect.Carrier.JsScript, CompatDetect.Carrier.PyScript,
             CompatDetect.Carrier.XbpqRule, CompatDetect.Carrier.XbpqBatch, CompatDetect.Carrier.XbpqList,
             CompatDetect.Carrier.HgxPackage, CompatDetect.Carrier.ModuleZip, CompatDetect.Carrier.ModuleBundle,
+            CompatDetect.Carrier.ModuleIndex, CompatDetect.Carrier.ModuleRepositories,
             CompatDetect.Carrier.JsSubscription, CompatDetect.Carrier.PySubscription,
             CompatDetect.Carrier.JsSubscriptionZip, CompatDetect.Carrier.PySubscriptionZip,
         )
@@ -690,6 +694,7 @@ class PluginStore(private val ctx: Context,
             origin = origin ?: "manual",
             installer = compatInstaller,
             fetcher = { url -> runCatching { download(url) }.getOrNull() },
+            binaryFetcher = { url -> runCatching { downloadBytes(url) }.getOrNull() },
         )
         return Pasted.Compat(result.imported.size, result.kind)
     }
@@ -774,7 +779,10 @@ class PluginStore(private val ctx: Context,
             return u
         }
         /** Validate every redirect BEFORE fetching it; no implicit HTTPS downgrade or private target. */
-        fun download(url:String):String {
+        fun download(url:String):String = String(downloadBytes(url), Charsets.UTF_8)
+
+        /** 二进制下载：模块 zip 必须原样拿字节，走 [download] 的 UTF-8 转换会破坏压缩流。 */
+        fun downloadBytes(url:String):ByteArray {
             var next=url
             for(hop in 0..5){
                 val u=checkedDownloadURL(next)
@@ -788,7 +796,7 @@ class PluginStore(private val ctx: Context,
                         if(!r.isSuccessful)throw PluginException("E_INSTALL","下载失败 HTTP ${r.code}")
                         val b=r.body?.byteStream()?.use{PluginHost.readCapped(it,(2 shl 20)+1)}?:ByteArray(0)
                         if(b.size>2 shl 20)throw PluginException("E_INSTALL","插件文件超过 2MB")
-                        return String(b,Charsets.UTF_8)
+                        return b
                     }
                 }
             }

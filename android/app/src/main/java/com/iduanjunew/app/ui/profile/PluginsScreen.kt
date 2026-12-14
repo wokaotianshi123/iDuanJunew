@@ -462,8 +462,10 @@ fun PluginsScreen(onBack: () -> Unit) {
     when (dialog) {
         "url", "sub" -> InputDialog(
             if (dialog == "url") "从网址添加" else "添加订阅地址",
-            if (dialog == "url") "插件 / manifest / 订阅列表的 https 链接" else "订阅列表 https 链接",
+            if (dialog == "url") "插件 / manifest / 订阅列表的 https 链接" else "订阅列表 https 链接，或直接点下面的推荐订阅",
             onDismiss = { dialog = null },
+            // 「添加订阅地址」带内置订阅快捷选择：五条实测可用的固定来源，点一下即导入。
+            showBuiltinSubscriptions = dialog == "sub",
         ) { text ->
             dialog = null; run { describe(store.interpret(text)) }
         }

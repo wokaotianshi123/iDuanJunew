@@ -49,6 +49,8 @@ import com.iduanjunew.app.core.plugin.PluginException
 import com.iduanjunew.app.core.plugin.PluginManifest
 import com.iduanjunew.app.core.plugin.PluginSubscription
 import com.iduanjunew.app.data.CMSStore
+import com.iduanjunew.app.plugin.BUILTIN_SUBSCRIPTIONS
+import com.iduanjunew.app.plugin.BuiltinSubscription
 import com.iduanjunew.app.plugin.PluginAccountManager
 import com.iduanjunew.app.plugin.PluginStore
 import com.iduanjunew.app.tvbox.ImportResult
@@ -948,13 +950,74 @@ internal fun PluginLogDialog(
 private val UrlKeyboard = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done, autoCorrectEnabled = false)
 
 @Composable
-internal fun InputDialog(title: String, hint: String, onDismiss: () -> Unit, onDone: (String) -> Unit) {
+internal fun InputDialog(
+    title: String,
+    hint: String,
+    onDismiss: () -> Unit,
+    /** 传 true 时在输入框下面显示内置订阅快捷选择（「添加订阅地址」弹窗用）。 */
+    showBuiltinSubscriptions: Boolean = false,
+    onDone: (String) -> Unit,
+) {
     var text by remember { mutableStateOf("") }
     val trimmed = text.trim()
     val ready = trimmed.isNotEmpty()
     GlassConfirm(onDismiss, title, "添加", { onDone(trimmed) }, message = hint, confirmEnabled = ready) {
         GlassTextField(text, { text = it }, placeholder = "https://…", keyboardOptions = UrlKeyboard, keyboardActions = KeyboardActions(onDone = { if (ready) onDone(trimmed) }))
+        if (showBuiltinSubscriptions) {
+            Spacer(Modifier.height(14.dp))
+            BuiltinSubscriptionPicker(
+                onPick = { sub ->
+                    // 点一下等于「把地址填进输入框 + 立刻导入」，走完全相同的 interpret 路径，
+                    // 所以这里不判格式、不做特殊处理，只负责省掉一次复制粘贴。
+                    text = sub.url
+                    onDone(sub.url)
+                },
+            )
+        }
     }
+}
+
+/** 内置推荐订阅的快捷导入区（与桌面 `BuiltinSubscriptionChips` 同清单同语义）。 */
+@Composable
+private fun BuiltinSubscriptionPicker(onPick: (BuiltinSubscription) -> Unit) {
+    val c = IdjThemeColors
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Icon(Icons.Outlined.AutoAwesome, null, tint = c.accent, modifier = Modifier.size(14.dp))
+            Text("推荐订阅 · 点一下直接导入", color = c.text, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+        }
+        Text("五个来源已逐个实测可用", color = c.tertiary, fontSize = 11.sp)
+        for (sub in BUILTIN_SUBSCRIPTIONS) {
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+                    .clickable { onPick(sub) }
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(builtinIcon(sub.kind), null, tint = c.accent, modifier = Modifier.size(15.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(sub.label, color = c.text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(sub.hint, color = c.tertiary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                Text(
+                    sub.kind,
+                    color = c.secondary,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.clip(RoundedCornerShape(5.dp)).background(c.hairline).padding(horizontal = 5.dp, vertical = 1.dp),
+                )
+            }
+        }
+    }
+}
+
+private fun builtinIcon(kind: String): ImageVector = when {
+    kind.contains("py") -> Icons.Outlined.Code
+    kind.contains("js") -> Icons.Outlined.Code
+    kind.contains("XBPQ") -> Icons.Outlined.TravelExplore
+    kind.contains("模块") -> Icons.Outlined.Extension
+    else -> Icons.Outlined.Dns
 }
 
 @Composable

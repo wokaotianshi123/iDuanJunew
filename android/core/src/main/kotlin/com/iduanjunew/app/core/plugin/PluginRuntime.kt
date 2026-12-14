@@ -49,14 +49,37 @@ globalThis.__host = (function (hr) { return function (n, a) {
 })();
 """
 
-    /** ES module `export default {…}` → global (plugins may not import/export anything else; iOS sandbox has no loader either). */
+    /**
+     * ES module `export default {…}` → global (plugins may not import/export anything else; iOS sandbox has no loader either).
+     *
+     * 兼容层（`CompatRuntime.*SourceToIdj1`）生成的是 **`const __idj_export = {…}`** 形态，
+     * 与桌面 `plugin_runtime.rs::wrap_idj1_script` 一致：那边先
+     * `script.replace("export default", "const __idj_export =")`，再
+     * `return typeof __idj_export !== 'undefined' ? __idj_export : module.exports`。
+     *
+     * 这里以前只认 `export default`，于是**所有**兼容源虚拟插件都在安装期报
+     * 「入口文件必须 export default 一个对象」→ `CompatStore.commit` 把异常吞成
+     * `meta.note` → 用户看到「已导入」但工作台里没有（py / js / 小果模块全中招）。
+     * 现在同时接受 `export default` 与 `__idj_export` / `module.exports` 三种形态。
+     */
     fun script(source: String): String {
         if (Regex("^\\s*import\\s", RegexOption.MULTILINE).containsMatchIn(source)) throw PluginException("E_INSTALL", "插件不能使用 import")
         val n = Regex("^(\\s*)export\\s+default\\s+", RegexOption.MULTILINE)
-        if (!n.containsMatchIn(source)) throw PluginException("E_INSTALL", "入口文件必须 export default 一个对象")
-        val s = n.replaceFirst(source, "$1globalThis.__plugin = ")
-        if (Regex("^\\s*export\\s", RegexOption.MULTILINE).containsMatchIn(s)) throw PluginException("E_INSTALL", "入口文件只能有一个 export default")
-        return "(function(){'use strict';\n$s\n})();"
+        val esm = n.containsMatchIn(source)
+        val compat = Regex("\\bconst\\s+__idj_export\\s*=").containsMatchIn(source)
+        val cjs = Regex("\\bmodule\\.exports\\s*=").containsMatchIn(source)
+        if (!esm && !compat && !cjs) throw PluginException("E_INSTALL", "入口文件必须 export default 一个对象")
+        if (esm) {
+            val s = n.replaceFirst(source, "$1globalThis.__plugin = ")
+            if (Regex("^\\s*export\\s", RegexOption.MULTILINE).containsMatchIn(s)) throw PluginException("E_INSTALL", "入口文件只能有一个 export default")
+            return "(function(){'use strict';\n$s\n})();"
+        }
+        // 兼容层形态：脚本自己声明 __idj_export / module.exports，这里补 module shim 并取回对象。
+        return "(function(){'use strict';\n" +
+            "const module = { exports: {} }; const exports = module.exports;\n" +
+            source + "\n" +
+            "globalThis.__plugin = (typeof __idj_export !== 'undefined') ? __idj_export : module.exports;\n" +
+            "})();"
     }
 
     const val PRELUDE = """

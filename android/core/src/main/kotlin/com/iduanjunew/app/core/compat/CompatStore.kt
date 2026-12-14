@@ -79,6 +79,8 @@ class CompatStore(private val root: File) {
         origin: String = "manual",
         installer: VirtualInstaller? = null,
         fetcher: ((String) -> String?)? = null,
+        /** 二进制拉取（模块 zip）。文本 [fetcher] 走 UTF-8 会破坏 zip 字节，必须分开。 */
+        binaryFetcher: ((String) -> ByteArray?)? = null,
     ): ImportResult {
         val payload = bytes ?: (text ?: "").toByteArray(Charsets.UTF_8)
         if (payload.isEmpty()) throw PluginError("E_INVALID", "内容为空")
@@ -100,8 +102,10 @@ class CompatStore(private val root: File) {
                 val modules = unpackModules(payload, fileName)
                 if (modules.isEmpty()) throw PluginError("E_LAYOUT", "模块包里没有可用的 main.js + manifest.json")
                 for (m in modules) {
-                    val id = "guoapp:" + slug(m.name.ifEmpty { m.sourceId })
-                    val meta = baseMeta(id, carrier, "guoapp", "小果模块", m.name.ifEmpty { id }, origin, m.files, m.entry)
+                    // id 用 manifest 的机器名（`beabox`），显示名用中文（`笔盒`）：
+                    // slug() 会把中文滤成空，只拿中文名当 id 会变成 `guoapp:source-<hash>`。
+                    val id = "guoapp:" + slug(m.sourceId.ifEmpty { m.name })
+                    val meta = baseMeta(id, carrier, "guoapp", "小果模块", m.name.ifEmpty { m.sourceId.ifEmpty { id } }, origin, m.files, m.entry)
                     imported += commit(meta, m.payloads, installer)
                 }
             }
@@ -138,6 +142,50 @@ class CompatStore(private val root: File) {
                 }
             }
 
+            // 在线仓库清单（`format:数字` + `modules[]`）：每条只有 `{repo, tag, sha256}`，
+            // 没有脚本直链，必须自己拼成模块包再取。以前落到 else 直接抛「不是兼容源格式」，
+            // 用户看到的就是「导入小果模块订阅显示无法识别」。
+            CompatDetect.Carrier.ModuleIndex, CompatDetect.Carrier.ModuleRepositories -> {
+                // origin 形如 `url:https://…/index.json`，`path` 形态的相对地址要按它的目录拼。
+                val baseOrigin = origin.removePrefix("url:").takeIf { it.startsWith("http") } ?: ""
+                val rows = ModuleIndex.entries(String(payload, Charsets.UTF_8), baseOrigin)
+                if (rows.isEmpty()) throw PluginError("E_UNRECOGNIZED", "仓库清单里没有可下载的模块")
+                for (row in rows) {
+                    val link = row.url
+                    val body = try {
+                        (binaryFetcher?.invoke(link)
+                            ?: fetcher?.invoke(link)?.toByteArray(Charsets.ISO_8859_1))
+                            ?: throw PluginError("E_NETWORK", "模块包需要联网拉取：$link")
+                    } catch (e: Exception) {
+                        skipped += row.name
+                        notes += "${row.name} 拉取失败：${e.message}"
+                        continue
+                    }
+                    val modules = try {
+                        unpackModules(body, row.fileName)
+                    } catch (e: Exception) {
+                        skipped += row.name
+                        notes += "${row.name} 解包失败：${e.message}"
+                        continue
+                    }
+                    if (modules.isEmpty()) {
+                        skipped += row.name
+                        notes += "${row.name} 包里没有 manifest.json + 入口脚本"
+                        continue
+                    }
+                    for (m in modules) {
+                        val id = "guoapp:" + slug(m.sourceId.ifEmpty { row.id.ifEmpty { m.name } })
+                        val meta = baseMeta(id, "moduleZip", "guoapp", "小果模块", m.name.ifEmpty { row.id.ifEmpty { id } }, origin, m.files, m.entry)
+                        meta.put("moduleId", row.id)
+                        meta.put("moduleRepo", link)
+                        imported += commit(meta, m.payloads, installer)
+                    }
+                }
+                if (imported.isEmpty()) {
+                    throw PluginError("E_NETWORK", notes.firstOrNull() ?: "仓库里的模块都没拉下来")
+                }
+            }
+
             else -> throw PluginError("E_NATIVE", "这不是兼容源格式（${result.carrier}），请走原安装入口")
         }
 
@@ -147,11 +195,28 @@ class CompatStore(private val root: File) {
     /** 启动时按 adapter 版本重注册（老用户已导入的源不会自动跟着适配器变）。 */
     fun rehydrate(installer: VirtualInstaller) {
         val current = synchronized(lock) { runCatching { versionFile.readText().trim().toInt() }.getOrDefault(0) }
-        if (current == CompatRuntime.ADAPTER_VERSION) return
-        for (meta in list()) {
-            runCatching { register(meta, installer) }
+        // 版本一致也要兜一遍：注册失败过的源（runnable=false）不会因为版本没变就自己好起来。
+        val pending = list().filter { current != CompatRuntime.ADAPTER_VERSION || !it.optBoolean("runnable") }
+        if (pending.isEmpty()) {
+            if (current != CompatRuntime.ADAPTER_VERSION) {
+                synchronized(lock) { versionFile.writeText(CompatRuntime.ADAPTER_VERSION.toString()) }
+            }
+            return
         }
-        synchronized(lock) { versionFile.writeText(CompatRuntime.ADAPTER_VERSION.toString()) }
+        val items = list().toMutableList()
+        for (meta in pending) {
+            val id = meta.optString("id")
+            val ok = runCatching { register(meta, installer) }
+                .onFailure { meta.put("note", "注册失败：${it.message}") }
+                .isSuccess
+            meta.put("runnable", ok)
+            val at = items.indexOfFirst { it.optString("id") == id }
+            if (at >= 0) items[at] = meta else items.add(meta)
+        }
+        synchronized(lock) {
+            saveIndex(items)
+            versionFile.writeText(CompatRuntime.ADAPTER_VERSION.toString())
+        }
     }
 
     // ---------------------------------------------------------------- 注册
@@ -223,10 +288,16 @@ class CompatStore(private val root: File) {
         meta.put("virtualId", vpid)
 
         var runnable = false
+        var failure: String? = null
         if (installer != null) {
             runCatching { register(meta, installer) }
                 .onSuccess { runnable = true }
-                .onFailure { meta.put("note", "注册失败：${it.message}") }
+                .onFailure {
+                    // 注册失败绝不能静默：以前只写进 meta.note 就照常返回 imported，
+                    // 用户看到「已导入」却在工作台里找不到（py/js/模块全都中招）。
+                    failure = it.message ?: it.javaClass.simpleName
+                    meta.put("note", "注册失败：$failure")
+                }
         }
         meta.put("runnable", runnable)
 
@@ -234,8 +305,7 @@ class CompatStore(private val root: File) {
             val items = list().filter { it.optString("id") != id } + meta
             saveIndex(items)
         }
-        // 版本标记：首次导入后即视为已按当前适配器注册
-        synchronized(lock) { versionFile.writeText(CompatRuntime.ADAPTER_VERSION.toString()) }
+        failure?.let { throw PluginError("E_REGISTER", "源已落库但注册成插件失败：$it") }
         return id
     }
 
@@ -302,6 +372,9 @@ class CompatStore(private val root: File) {
     /**
      * 小果模块 zip：根目录或一级子目录里的 `manifest.json` + 入口 `.js`。
      * 每个模块一个源，路径保留相对布局（脚本里可能按相对路径读同级文件）。
+     *
+     * 入口解析顺序：`manifest.entry` → `main.js` → 包内任意 `.js`（取层级最浅的那个）。
+     * 真实小果模块不少用 `index.js` / `src/index.js`，只认 main.js 会整包判成「无法识别」。
      */
     private fun unpackModules(bytes: ByteArray, fileName: String): List<ModulePackage> {
         if (!CompatZip.isZip(bytes)) return emptyList()
@@ -315,8 +388,9 @@ class CompatStore(private val root: File) {
             val manifestBytes = CompatZip.readEntryByName(bytes, mf, entries) ?: continue
             val manifestText = manifestBytes.toString(Charsets.UTF_8)
             val manifest = runCatching { JSONObject(manifestText) }.getOrElse { JSONObject() }
-            val entryName = manifest.optString("entry", "main.js")
-            val entryPath = prefix + entryName
+            val scoped = names.filter { it.startsWith(prefix) }.map { it.removePrefix(prefix) }
+            val entryName = pickEntry(manifest.optString("entry").trim().trimStart('/'), scoped)
+            if (entryName.isEmpty()) continue
             val payloads = names.filter { it.startsWith(prefix) }.mapNotNull { n ->
                 val body = CompatZip.readEntryByName(bytes, n, entries) ?: return@mapNotNull null
                 n.removePrefix(prefix) to body
@@ -331,6 +405,16 @@ class CompatStore(private val root: File) {
             )
         }
         return out
+    }
+
+    /** 入口文件名解析：清单声明 → main.js → 层级最浅的 .js。都找不到返回空串。 */
+    private fun pickEntry(declared: String, scoped: List<String>): String {
+        if (declared.isNotEmpty() && scoped.any { it == declared }) return declared
+        if (scoped.any { it == "main.js" }) return "main.js"
+        return scoped
+            .filter { it.lowercase().endsWith(".js") }
+            .minByOrNull { it.count { ch -> ch == '/' } }
+            .orEmpty()
     }
 
     // ---------------------------------------------------------------- 导出
@@ -443,6 +527,81 @@ class CompatStore(private val root: File) {
 class PluginError(val code: String, message: String) : Exception(message)
 
 /** XBPQ 批量合集拆站（`format=duanju-custom-sources`）。 */
+/**
+ * 在线模块仓库清单解析（`desktop/rust/src/state/compat.rs::compat_import_module_index` 的 Kotlin 同构）。
+ *
+ * 两种形态：
+ * - `format:数字` + `modules:[{id,name,repo,tag,sha256,path}]` —— 模块仓库本体；
+ * - `items:[{name,url}]` —— 仓库列表，每条 url 指向一份上面的 index.json。
+ *
+ * 每条都没有脚本直链，下载地址要自己拼：
+ * `repo` 是 `owner/name` 时 → `https://github.com/<repo>/archive/[refs/tags/<tag>|HEAD].zip`；
+ * 否则用 `path`（相对清单地址）或 `repo` 本身就是 http 直链。
+ */
+internal object ModuleIndex {
+    data class Entry(val id: String, val name: String, val url: String, val fileName: String)
+
+    private const val MAX_ROWS = 200
+
+    fun entries(text: String, baseOrigin: String = ""): List<Entry> {
+        val root = runCatching { org.json.JSONTokener(text.trim()).nextValue() }.getOrNull() as? JSONObject
+            ?: return emptyList()
+        val out = ArrayList<Entry>()
+        val modules = root.optJSONArray("modules")
+        if (modules != null) {
+            for (i in 0 until minOf(modules.length(), MAX_ROWS)) {
+                val row = modules.optJSONObject(i) ?: continue
+                val id = row.optString("id").trim()
+                val name = row.optString("name").trim().ifEmpty { id }
+                val url = downloadUrl(row, baseOrigin) ?: continue
+                out += Entry(id, name, url, fileNameOf(url))
+            }
+            return out
+        }
+        val items = root.optJSONArray("items")
+        if (items != null) {
+            for (i in 0 until minOf(items.length(), MAX_ROWS)) {
+                val row = items.optJSONObject(i) ?: continue
+                val url = row.optString("url").trim()
+                if (url.isEmpty()) continue
+                val name = row.optString("name").trim().ifEmpty { fileNameOf(url) }
+                out += Entry(row.optString("id").trim().ifEmpty { name }, name, url, fileNameOf(url))
+            }
+        }
+        return out
+    }
+
+    private fun downloadUrl(row: JSONObject, baseOrigin: String): String? {
+        val repo = row.optString("repo").trim()
+        val tag = row.optString("tag").trim()
+        val path = row.optString("path").trim()
+        if (repo.startsWith("http://") || repo.startsWith("https://")) return repo
+        if (repo.isNotEmpty() && repo.count { it == '/' } == 1 && !repo.endsWith(".zip")) {
+            val slug = repo.trim('/')
+            return if (tag.isEmpty()) "https://github.com/$slug/archive/HEAD.zip"
+            else "https://github.com/$slug/archive/refs/tags/$tag.zip"
+        }
+        if (path.isNotEmpty()) {
+            if (path.startsWith("http://") || path.startsWith("https://")) return path
+            if (baseOrigin.isNotEmpty()) {
+                // baseOrigin 是**清单文件**的地址，相对路径要按它的目录拼，否则会拼成
+                // `.../index.json/pkg/a.zip`（多出一层文件名）。
+                val dir = baseOrigin.substringBefore('?').substringBefore('#').substringBeforeLast('/', "")
+                val rel = path.trimStart('.', '/', '\\')
+                return if (dir.isEmpty()) rel else dir.trimEnd('/') + "/" + rel
+            }
+        }
+        if (repo.isNotEmpty()) {
+            return if (tag.isEmpty()) "https://github.com/$repo/archive/HEAD.zip"
+            else "https://github.com/$repo/archive/refs/tags/$tag.zip"
+        }
+        return null
+    }
+
+    private fun fileNameOf(url: String): String =
+        url.substringBefore('?').substringAfterLast('/').ifEmpty { "module.zip" }
+}
+
 internal object XbpqBatch {
     data class Site(val name: String, val base: String, val rule: String)
 
