@@ -159,6 +159,59 @@ globalThis.__host = (function (hr) { return function (n, a) {
   Object.defineProperty(globalThis, 'host', { value: host, enumerable: false, writable: false, configurable: false });
   const con = Object.freeze({ log: host.log, info: host.log, warn: host.log, error: host.log });
   Object.defineProperty(globalThis, 'console', { value: con, enumerable: false, writable: false, configurable: false });
+
+  // CatPawOpen / TVBox 方言的源普遍直接用 `fetch(url, {headers, method, body, timeoutMs})`，
+  // 而 idj1 只提供 `host.http.request`。缺这个 shim，凡是写 `await fetch(...)` 的源
+  // （官方免费短剧、国产剧网…）在第一次请求就 ReferenceError: fetch is not defined，
+  // 表现是「导入成功但分类空 / 列表空 / 取流失败」。
+  //
+  // 返回对象必须同时满足三种常见用法：
+  //   - `await res.text()` / `res.json()`
+  //   - `res.status` / `res.body`（字符串）
+  //   - `res.headers.get('content-type')` —— 官方源用它做 HEAD 健康检查，缺了会误判
+  //     MEDIA_TYPE_INVALID，把好地址当成坏地址。
+  const resHeaders = (o) => {
+    const src = (o && typeof o === 'object') ? o : {};
+    const lower = {};
+    for (const k of Object.keys(src)) {
+      const v = src[k];
+      lower[String(k).toLowerCase()] = Array.isArray(v) ? v.join(', ') : String(v == null ? '' : v);
+    }
+    return {
+      get: (n) => { const v = lower[String(n).toLowerCase()]; return v === undefined ? null : v; },
+      has: (n) => Object.prototype.hasOwnProperty.call(lower, String(n).toLowerCase()),
+      forEach: (fn) => { for (const k of Object.keys(lower)) fn(lower[k], k); }
+    };
+  };
+  globalThis.fetch = async function (input, init) {
+    const i = init || {};
+    const url = (input && typeof input === 'object' && input.url) ? String(input.url) : String(input);
+    const method = String(i.method || (input && input.method) || 'GET').toUpperCase();
+    const req = { url: url, method: method, responseType: 'base64' };
+    if (i.headers) req.headers = i.headers;
+    if (i.body !== undefined && i.body !== null) req.body = i.body;
+    if (i.timeoutMs) req.timeoutMs = i.timeoutMs;
+    const r = call('http.request', req) || {};
+    const b64 = r.body == null ? '' : String(r.body);
+    let textCache = null;
+    const decode = () => {
+      if (textCache !== null) return textCache;
+      textCache = b64 === '' ? '' : (call('codec.convert', { data: b64, from: 'base64', to: 'utf8' }) || '');
+      return textCache;
+    };
+    const res = {
+      ok: Number(r.status) >= 200 && Number(r.status) < 300,
+      status: Number(r.status) || 0,
+      url: String(r.url || url),
+      headers: resHeaders(r.headers),
+      text: async () => decode(),
+      json: async () => JSON.parse(decode()),
+      arrayBuffer: async () => new Uint8Array(0)
+    };
+    // 部分源读 `res.body`（字符串），与 `text()` 同值
+    Object.defineProperty(res, 'body', { get: decode, enumerable: true });
+    return res;
+  };
 })(globalThis.__host);
 delete globalThis.__host;
 """
