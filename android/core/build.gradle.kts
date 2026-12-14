@@ -29,7 +29,12 @@ tasks.test {
 
 sourceSets.test { resources.srcDirs("../../shared/legado-port", "../../shared/tvbox") }
 // 兼容层 JS 模板与桌面/iOS 共用一份（shared/compat-js），不允许端上各写一份。
-sourceSets.main {
-    resources.srcDir("../../shared")
-    resources.include("compat-js/**")
+// 用 Sync 搬进 build/ 再挂资源目录：目录名 compat-js 必须保留（CompatRuntime 读 `/compat-js/<name>`），
+// 而 resources.include(...) 是**全局过滤器**，会把 src/main/resources 的 novel-prelude.js /
+// medusa_tables.bin 一起滤掉（历史回归，测试会大面积 NPE）。
+val syncCompatJs by tasks.registering(Sync::class) {
+    from("../../shared/compat-js")
+    into(layout.buildDirectory.dir("generated/compat-js-res/compat-js"))
 }
+sourceSets.main { resources.srcDir(layout.buildDirectory.dir("generated/compat-js-res")) }
+tasks.named<ProcessResources>("processResources") { dependsOn(syncCompatJs) }

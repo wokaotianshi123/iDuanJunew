@@ -25,7 +25,7 @@ final class XbpqEngineTests: XCTestCase {
         }
     }
 
-    private func engine(_ pages: [String: String]) -> (XbpqEngine, Stub) {
+    private func makeEngine(_ pages: [String: String]) -> (XbpqEngine, Stub) {
         let stub = Stub(pages)
         return (XbpqEngine(fetch: stub.fetch), stub)
     }
@@ -45,7 +45,7 @@ final class XbpqEngineTests: XCTestCase {
     }
 
     func testCategoriesKeepMainAndSubEntries() throws {
-        let (engine, _) = engine([:])
+        let (engine, _) = makeEngine([:])
         let rule = ruleJSON([
             ("主页url", "https://demo.test"),
             ("分类url", "https://demo.test/list/{cateId}/{catePg}.html"),
@@ -65,7 +65,7 @@ final class XbpqEngineTests: XCTestCase {
           <li class="item"><a href="/detail/2.html" title="第二季"><img data-src="/c2.jpg"></a><span>全12集</span></li>
         </ul></body></html>
         """#
-        let (engine, stub) = engine([pageUrl: html])
+        let (engine, stub) = makeEngine([pageUrl: html])
         let rule = ruleJSON([
             ("主页url", "https://demo.test"),
             ("分类url", "https://demo.test/list/{cateId}/{catePg}.html"),
@@ -97,7 +97,7 @@ final class XbpqEngineTests: XCTestCase {
           <li><a href="/play/7-2.html">第2集</a></li>
         </ul></body></html>
         """#
-        let (engine, _) = engine([detailUrl: html])
+        let (engine, _) = makeEngine([detailUrl: html])
         let rule = ruleJSON([
             ("主页url", "https://demo.test"),
             ("分类url", "https://demo.test/list/{cateId}/{catePg}.html"),
@@ -129,7 +129,7 @@ final class XbpqEngineTests: XCTestCase {
           </div>
         </body></html>
         """#
-        let (engine, _) = engine([detailUrl: html])
+        let (engine, _) = makeEngine([detailUrl: html])
         let rule = ruleJSON([
             ("主页url", "https://demo.test"),
             ("分类url", "https://demo.test/list/{cateId}/{catePg}.html"),
@@ -156,7 +156,7 @@ final class XbpqEngineTests: XCTestCase {
           {"vod_id":102,"vod_name":"乙","vod_pic":"https://img.test/b.jpg","vod_remarks":"全10集"}
         ]}}
         """#
-        let (engine, _) = engine([apiUrl: body])
+        let (engine, _) = makeEngine([apiUrl: body])
         let rule = ruleJSON([
             ("主页url", "https://demo.test"),
             ("分类url", "https://demo.test/api.php/provide/vod/?ac=list&pg={catePg}"),
@@ -181,7 +181,7 @@ final class XbpqEngineTests: XCTestCase {
         let html = #"""
         <html><body><script>var player_aaaa={"url":"https:\/\/cdn.test\/v\/a.m3u8","from":"ck"};</script></body></html>
         """#
-        let (engine, _) = engine([playUrl: html])
+        let (engine, _) = makeEngine([playUrl: html])
         let rule = ruleJSON([
             ("主页url", "https://demo.test"),
             ("分类url", "https://demo.test/list/{cateId}/{catePg}.html"),
@@ -199,7 +199,7 @@ final class XbpqEngineTests: XCTestCase {
     }
 
     func testDirectMediaChapterSkipsPageFetch() throws {
-        let (engine, stub) = engine([:])
+        let (engine, stub) = makeEngine([:])
         let rule = ruleJSON([
             ("主页url", "https://demo.test"),
             ("分类url", "https://demo.test/list/{cateId}/{catePg}.html"),
