@@ -676,9 +676,16 @@ class PluginStore(private val ctx: Context,
      * 返回 null 表示「不是兼容源」，不改动任何状态。
      */
     private fun compatImport(text: String, origin: String?, name: String?): Pasted.Compat? {
-        val probe = runCatching {
+        // 识别阶段的异常不能吞成「不是兼容源」：那会把真实错误（比如格式损坏）伪装成
+        // 后续分支的「这个链接不是插件 manifest」，用户完全无从判断。
+        val probe = try {
             com.iduanjunew.app.core.compat.CompatDetect.detect(text = text, fileName = name ?: "")
-        }.getOrNull() ?: return null
+        } catch (e: Exception) {
+            if (looksLikeCompatText(text)) {
+                throw PluginException("E_COMPAT", "兼容源识别失败：${e.message ?: e.javaClass.simpleName}")
+            }
+            return null
+        }
         val supported = setOf(
             CompatDetect.Carrier.JsScript, CompatDetect.Carrier.PyScript,
             CompatDetect.Carrier.XbpqRule, CompatDetect.Carrier.XbpqBatch, CompatDetect.Carrier.XbpqList,
@@ -699,7 +706,41 @@ class PluginStore(private val ctx: Context,
         return Pasted.Compat(result.imported.size, result.kind)
     }
 
+    /** 粗判这段文本「像不像」兼容源，只用于把识别异常升级成可诊断错误。 */
+    private fun looksLikeCompatText(text: String): Boolean {
+        val head = text.trimStart().take(2048)
+        if (head.isEmpty()) return false
+        return head.startsWith("{") || head.startsWith("[") ||
+            head.contains("class Spider") || head.contains("def categoryContent") ||
+            head.contains("var spider") || head.contains("module.exports") ||
+            head.contains("主页url") || head.contains("duanju-custom-sources")
+    }
+
     /** iOS PluginInstaller.interpret: an https manifest / .idjplugin / subscription / M3U URL, or a pasted bundle or M3U. Blocking. */
+    /**
+     * 文件导入（SAF 选中的字节 + 显示名）。
+     *
+     * 与 [interpret] 的区别：zip 是**二进制**，绝不能先转 UTF-8 文本再识别 ——
+     * 之前单文件分支就是这么做的，于是小果模块 zip 必然解包失败。
+     * 这里按「是否 zip / 是否备份」分流，其余仍走文本链路。
+     */
+    fun interpretFile(bytes: ByteArray, fileName: String?): Pasted {
+        val name = fileName?.trim().orEmpty()
+        val baseName = name.substringBeforeLast('.', name).ifEmpty { null }
+        if (com.iduanjunew.app.core.compat.CompatZip.isZip(bytes)) {
+            val r = compat.importPayload(
+                bytes = bytes,
+                fileName = name,
+                origin = "file",
+                installer = compatInstaller,
+                fetcher = { url -> runCatching { download(url) }.getOrNull() },
+                binaryFetcher = { url -> runCatching { downloadBytes(url) }.getOrNull() },
+            )
+            return Pasted.Compat(r.imported.size, r.kind)
+        }
+        return interpret(bytes.toString(Charsets.UTF_8), "file", baseName)
+    }
+
     fun interpret(text: String, origin: String? = null, name: String? = null): Pasted {
         val t = text.trim()
         if (M3UImport.isChannelList(t)) return Pasted.Plugin(installM3U(t, null, name, origin ?: "paste"))

@@ -77,6 +77,35 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+/**
+ * 文件导入要显示的类型。
+ *
+ * SAF 的 `OpenMultipleDocuments` 按 MIME 过滤，而 `.js` / `.py` / `.json` 在多数 ROM 上
+ * 根本没有注册 MIME（或被归到 `application/octet-stream`），只传通配 MIME 时部分 ROM 会把
+ * 它们隐藏掉 —— 表现就是「选择框里看不到 js/py 文件」。
+ *
+ * 这里把每种扩展名对应的 MIME 都列出来；通配放最后兜底，个别 ROM 只认它。
+ */
+internal val ImportMimeTypes = arrayOf(
+    // 脚本源
+    "text/javascript", "application/javascript", "application/x-javascript",
+    "text/x-python", "application/x-python", "application/x-python-code",
+    // 模块包 / 插件包
+    "application/zip", "application/x-zip-compressed", "application/x-zip",
+    "application/octet-stream",
+    // 配置 / 规则 / 订阅 / 备份
+    "application/json", "text/json", "text/plain",
+    // 兜底：必须放最后
+    "*/*",
+)
+
+/** SAF 里的显示名；拿不到就返回 null（调用方按「无扩展名」处理）。 */
+internal fun displayName(ctx: android.content.Context, uri: android.net.Uri): String? =
+    runCatching {
+        ctx.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { cur -> if (cur.moveToFirst()) cur.getString(0) else null }
+    }.getOrNull()
+
 internal enum class PluginWorkbenchMode(val label: String) {
     WORKBENCH("频道工作台"),
     SUBS("订阅"),
@@ -194,9 +223,7 @@ fun PluginsScreen(onBack: () -> Unit) {
                 if (com.iduanjunew.app.data.AppBackup.isBackupData(rawBytes)) {
                     return@run com.iduanjunew.app.data.AppBackup.restore(ctx, rawBytes).toastText
                 }
-                val text = rawBytes.toString(Charsets.UTF_8)
-                val name = ctx.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cur -> if (cur.moveToFirst()) cur.getString(0) else null }
-                describe(store.interpret(text, "file", name?.substringBeforeLast('.')))
+                describe(store.interpretFile(rawBytes, displayName(ctx, uri)))
             } else {
                 var ok = 0; var failed = 0
                 for (uri in uris) {
@@ -205,9 +232,7 @@ fun PluginsScreen(onBack: () -> Unit) {
                         if (com.iduanjunew.app.data.AppBackup.isBackupData(rawBytes)) {
                             com.iduanjunew.app.data.AppBackup.restore(ctx, rawBytes)
                         } else {
-                            val text = rawBytes.toString(Charsets.UTF_8)
-                            val name = ctx.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cur -> if (cur.moveToFirst()) cur.getString(0) else null }
-                            describe(store.interpret(text, "file", name?.substringBeforeLast('.')))
+                            describe(store.interpretFile(rawBytes, displayName(ctx, uri)))
                         }
                     }.onSuccess { ok++ }.onFailure { failed++ }
                 }
@@ -333,7 +358,10 @@ fun PluginsScreen(onBack: () -> Unit) {
                         }
                     },
                     onOpenDialog = { dialog = it },
-                    onPickFiles = { picker.launch(arrayOf("*/*")) },
+                    // 只传 `*/*` 时部分 ROM 的 SAF 会把没有注册 MIME 的文件（.js / .py / .json）
+                    // 直接隐藏，用户看到的是「选不到文件」。这里显式列出所有相关 MIME，
+                    // 并保留 `*/*` 兜底（个别 ROM 反而只认它）。
+                    onPickFiles = { picker.launch(ImportMimeTypes) },
                 )
             },
         ) { top ->

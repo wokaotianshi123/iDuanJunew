@@ -41,3 +41,34 @@ PY
 | 该地址实测 | `HTTP 206`、`video/mp4`、`ftyp isom` → 真 MP4 |
 
 `device_id` 必须匹配 `^[1-9][0-9]{9,23}$`（10–24 位数字），否则签名抛 `LOCAL_PROFILE_DEVICE`。
+
+### 二次修补：play() 取不到直链 + hosts 未声明（2026-12-14）
+
+上游 `play()` 只接受**以 .mp4/.m3u8 结尾的直链**，而 `detail()` 产出的分集串是播放页路由
+`https://hongguoduanju.com/player/<seriesId>/<vid>` —— 于是「有 80 集，一集都播不了」，
+返回 `error: MISSING_EPISODE`。
+
+修补两处（其余字节不动）：
+
+1. **`play()` 增加播放页解析**：识别 `/player/<seriesId>/<vid>`，用文件里已有的
+   `fetchAppVideoModel(vid)` + `extractStreamFromVideoModel(model)` 取真实直链；
+   再兜底把播放页当 HTML 抓一次找内嵌直链。
+2. **`meta.hosts` 补声明**：播放地址来自 `*.qznovelvod.com`（字节 CDN），接口来自
+   `fqnovel.com`，而脚本里没有这些域名的字面量 → 宿主静态提取不到 → 代理注册被
+   白名单拦掉，libmpv 报 `Failed to open http://127.0.0.1:<port>/stream/<token>.mp4`。
+   补 `hosts` 后宿主会展开出 `*.qznovelvod.com` 通配规则放行。
+
+实测（Node vm + 真实网络）：
+
+| 步骤 | 结果 |
+| --- | --- |
+| `home()` | 3 分类：真人剧 / 漫剧 / AI剧 |
+| `category('real-drama',1)` | 6 条 |
+| `detail()` | 《七零小媳妇，婆家撑腰步步高》83 集 |
+| `play()` | 返回 `v95-aw-reading-video.qznovelvod.com/...` 直链，无 error |
+| 该直链 curl | `HTTP 206` / `video/mp4` / `ftyp`+`moov`+`mdat` 齐全 |
+| 全链路耗时 | 约 3.9 s |
+
+注意：源内部有个 `HEAD` 健康检查，要求 `content-type` 以 `video/` 开头；
+宿主实现 `fetch` 时**必须**支持 `headers.get('content-type')` 与 HEAD 方法，
+否则会误判成 `MEDIA_TYPE_INVALID`（表现为取流失败，但地址其实是好的）。

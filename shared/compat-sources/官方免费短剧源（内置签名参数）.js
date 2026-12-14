@@ -12,6 +12,19 @@ const meta = {
   author: "社区开发者",
   type: "video",
   icon: "",
+  // 播放地址来自字节 CDN（qznovelvod.com 等），接口来自 fqnovel.com；
+  // 不声明 hosts 时宿主会把它们当未授权域名拦掉，表现是「有分集但一集都播不了」。
+  hosts: [
+    "hongguoduanju.com",
+    "fqnovel.com",
+    "snssdk.com",
+    "qznovelvod.com",
+    "byteimg.com",
+    "douyinpic.com",
+    "pstatp.com",
+    "bytedance.com",
+    "volces.com",
+  ],
   features: ["search", "suggestions", "rankingBoards", "rankings", "recommendations", "categories", "danmaku", "seriesSeasons", "feed", "account", "person", "cast"]
 };
 
@@ -1064,9 +1077,44 @@ async function detail(id) {
 
 async function play(flag, id, flags) {
   const target = String(id || '').replace(/^hongguo:/, '');
+
+  // 1) 已经是直链：直接交给播放器（沿用上游行为）
   if (/^https?:\/\/.+\.(?:mp4|m3u8)(?:[?#]|$)/i.test(target) && !/\/video\/public\//i.test(target)) {
     return { parse: 0, url: target, header: { 'User-Agent': USER_AGENT } };
   }
+
+  // 2) detail 给的是播放页路由 `<BASE_URL>/player/<seriesId>/<vid>`：
+  //    上游这里直接返回 MISSING_EPISODE，导致「有分集但一集都播不了」。
+  //    走 App 的 video_model 接口取真实直链（这是 fetchAppVideoModel 存在的意义）。
+  const route = target.match(/\/player\/([^/?#]+)\/([^/?#]+)/i);
+  const vid = route ? route[2] : (/^\d{10,}$/.test(target) ? target : '');
+  if (vid) {
+    try {
+      const model = await fetchAppVideoModel(vid);
+      if (model && !model.isError) {
+        const url = extractStreamFromVideoModel(model);
+        if (url) {
+          return { parse: 0, url: url, header: { 'User-Agent': USER_AGENT } };
+        }
+      }
+    } catch (e) {
+      return { parse: 0, url: '', header: {}, error: 'PLAYER_FETCH_FAILED:' + (e && e.message ? e.message : e) };
+    }
+  }
+
+  // 3) 兜底：把播放页当 HTML 抓一次，找页面里内嵌的直链
+  const pageUrl = route ? target : (target.startsWith('http') ? target : BASE_URL + '/player/' + target);
+  if (pageUrl && pageUrl.startsWith('http')) {
+    try {
+      const resp = await fetch(pageUrl, { headers: { 'User-Agent': USER_AGENT, 'Referer': BASE_URL + '/' } });
+      const body = resp && (typeof resp.text === 'function' ? await resp.text() : resp.body) || '';
+      const direct = body.match(/https?:\/\/[^"'\\\s<>]+\.(?:m3u8|mp4)(?:[?#][^"'\\\s<>]*)?/i);
+      if (direct) {
+        return { parse: 0, url: direct[0].replace(/\\\//g, '/'), header: { 'User-Agent': USER_AGENT, 'Referer': BASE_URL + '/' } };
+      }
+    } catch (e) {}
+  }
+
   return { parse: 0, url: '', header: {}, error: 'MISSING_EPISODE' };
 }
 
