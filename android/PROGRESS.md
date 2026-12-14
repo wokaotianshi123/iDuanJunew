@@ -1,5 +1,19 @@
 # Android 进度
 
+## 2026-12-14 · 构建修复 + XBPQ 测试闭环
+
+- **CI 打包失败已定位并修复**（`:app:assembleRelease` 停在 `:app:compileReleaseKotlin`）：
+  1. `PluginStore.compatImport` 用 `with(CompatDetect.Carrier) { setOf(JsScript, …) }` 把枚举**类**当表达式，Kotlin 不允许 → 改为全限定枚举项；
+  2. `TvSourcesScreen` 的 `when (pasted)` 没补 `Pasted.Compat` 分支 → `'when' expression must be exhaustive`。
+- 本机（JDK 21 + SDK 35 + Gradle 8.11.1 + Python 3.11 + Chaquopy 15）跑通 `:app:assembleRelease -Pidj.python=true`，产出 `app-release.apk`，与 CI 同一命令行。
+- 删掉误提交的 `android/app/src/python/py/__pycache__/idj_compat_py.cpython-313.pyc`（日志里的 “Failed to compile to .pyc format: buildPython version … incompatible” 就是它），`.gitignore` 补 `__pycache__/` 与 `*.pyc`。
+- **XBPQ 测试首次真跑：10 例里 3 例失败，都是引擎真 bug，已修**
+  1. `分类` 的子分类被攒到末尾 → 分组顺序成 `[1,2,12,11]`；改为「就地插在主分类之后」。
+  2. `主页url` 缺省时用 `hostOrigin(分类url)`，路径被丢掉 → MacCMS 站点根在 `/index.php/...`，列表/详情的相对路径全解析错；改为保留完整 `分类url`（与 Go `xbpqRule.homeURL` 一致）。
+  3. 模板注入的 `跳转播放链接`（`var player_*"url":"&&"`）取出来是 `https:\/\/…`，未还原斜杠就拼绝对地址 → `页面/https://cdn…` 这种双段 URL；改为拼接前替换 `\/`。
+- `:core:test --tests "com.iduanjunew.app.core.compat.*"` 现在 **11 例全绿**（10 例 XBPQ + `CompatDetectTest` 的 Dart 对拍 golden）。
+- iOS 侧 XBPQ 引擎已按同一批语义移植（`STV/Compat/XbpqRule.swift` / `XbpqCut.swift` / `XbpqSelect.swift` / `XbpqEngine.swift`，抓取复用 `PluginRuntime.httpRequest`），并补 `STVTests/XbpqEngineTests.swift` 同用例对拍；**本机无 Xcode，Swift 编译与测试未跑**。
+
 ## 2026-12-14 · 兼容层：XBPQ 规则引擎 Kotlin 移植
 
 - 新增 `core/compat/XbpqRule.kt`（规则字段 + 五族内置模板 + 请求头集合 + URL 渲染）、`XbpqCut.kt`（`&&`/`||`/`+` 截取、`*` 惰性通配与 `\$ \# \& \* \[ \]` 转义、`[包含/不包含/替换/序号/排序]` 修饰符、`j:` JSON 路径、`Base64`、`p:`/`jsoup:` 选择器子集）、`XbpqEngine.kt`（`categories` / `catalog` / 搜索 / `detail` / `resolve`）。
@@ -7,7 +21,7 @@
 - `host.compat.xbpq` 改由 `PluginHost` 自带的 Kotlin 引擎执行，**不再依赖 Python**（nopython 包也能跑 XBPQ 源）；抓取统一走 `httpRequest`，域名白名单 / UA / Cookie / 限流 / Cloudflare 与 js 源一致，另补 GBK/GB2312 页面转码。
 - 端上刻意简化三处（只影响取流兜底深度，不影响规则命中）：不做多线路并发预解析、不移植 macplus 加密串云端解析、不移植 `p.`/`c1.` 密文目录名解码。
 - 新增 `XbpqEngineTest`（10 例）：分类串/子分类、`&&` 列表截取与绝对化、`$$$` 线路 + 分隔符自适应、`j:` JSON 模式、`player_aaaa` 取流、直链分集、模板补齐、空筛选段清洗、通配与转义。
-- 未验证：本机无 JDK/Gradle，Kotlin 与测试仅静态自查；iOS 侧 XBPQ 引擎尚未移植（当前如实报 `E_XBPQ_UNSUPPORTED`，不会静默空列表）。
+- 未验证（**已被上一条取代：本机已实跑全绿**）：本机无 JDK/Gradle，Kotlin 与测试仅静态自查；iOS 侧 XBPQ 引擎尚未移植（当前如实报 `E_XBPQ_UNSUPPORTED`，不会静默空列表）。
 
 ## 2026-11-17 · 小说榜单 / 缓存 / 换源
 

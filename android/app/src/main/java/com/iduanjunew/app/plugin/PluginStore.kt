@@ -2,6 +2,7 @@ package com.iduanjunew.app.plugin
 
 import android.content.Context
 import androidx.compose.runtime.mutableStateListOf
+import com.iduanjunew.app.core.compat.CompatDetect
 import com.iduanjunew.app.core.plugin.*
 import org.json.JSONArray
 import org.json.JSONObject
@@ -675,10 +676,13 @@ class PluginStore(private val ctx: Context,
         val probe = runCatching {
             com.iduanjunew.app.core.compat.CompatDetect.detect(text = text, fileName = name ?: "")
         }.getOrNull() ?: return null
-        val supported = with(com.iduanjunew.app.core.compat.CompatDetect.Carrier) {
-            setOf(JsScript, PyScript, XbpqRule, HgxPackage, ModuleZip, ModuleBundle, XbpqBatch, XbpqList,
-                JsSubscription, PySubscription, JsSubscriptionZip, PySubscriptionZip)
-        }
+        val supported = setOf(
+            CompatDetect.Carrier.JsScript, CompatDetect.Carrier.PyScript,
+            CompatDetect.Carrier.XbpqRule, CompatDetect.Carrier.XbpqBatch, CompatDetect.Carrier.XbpqList,
+            CompatDetect.Carrier.HgxPackage, CompatDetect.Carrier.ModuleZip, CompatDetect.Carrier.ModuleBundle,
+            CompatDetect.Carrier.JsSubscription, CompatDetect.Carrier.PySubscription,
+            CompatDetect.Carrier.JsSubscriptionZip, CompatDetect.Carrier.PySubscriptionZip,
+        )
         if (probe.carrier !in supported) return null
         val result = compat.importPayload(
             text = text,

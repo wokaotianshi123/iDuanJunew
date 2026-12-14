@@ -68,7 +68,6 @@ class XbpqEngine(
         if (raw.isEmpty()) return emptyList()
         val out = ArrayList<Pair<String, String>>()
         val seen = HashSet<String>()
-        val subs = ArrayList<Triple<String, String, String>>()
         fun add(id: String, name: String) {
             if (id.isEmpty() || name.isEmpty() || !seen.add(id)) return
             out.add(id to name)
@@ -86,17 +85,13 @@ class XbpqEngine(
                     val main = name.substring(0, dash)
                     val subName = name.substring(dash + 2)
                     if (CATEGORY_ID.matches(main)) {
-                        if (subName.isNotEmpty()) subs.add(Triple(main, id, subName))
+                        // 子分类就地挂在主分类之后（面板分组顺序 = 规则书写顺序，不能攒到末尾）
+                        if (subName.isNotEmpty()) add(id, subName)
                         continue
                     }
                 }
                 if (CATEGORY_ID.matches(id) && name.isNotEmpty()) add(id, name)
             }
-        }
-        // 子分类挂到主分类之后（子 ID 独立成项，名称带主分类前缀的语义由规则自己保证）
-        for (sub in subs) {
-            if (!seen.add(sub.second)) continue
-            out.add(sub.second to sub.third)
         }
         return out
     }
@@ -298,7 +293,9 @@ class XbpqEngine(
         val jump = rule.field("跳转播放链接")
         if (jump.isNotEmpty()) {
             for (candidate0 in jumpCandidates(body, jump)) {
-                val candidate = normalizePlaybackUrl(joinLink(pageUrl, candidate0))
+                // 模板里的跳转多为 JSON 字段（`var player_*"url":"&&"`），取出来是 `https:\/\/…`：
+                // 必须先还原斜杠再拼绝对地址，否则会被当成相对路径拼成 `页面/https://…`。
+                val candidate = normalizePlaybackUrl(joinLink(pageUrl, candidate0.replace("\\/", "/")))
                 if (isHttpUrl(candidate) && looksLikeMedia(candidate)) return mediaReferer to candidate
                 if (candidate.startsWith("http") && !looksLikeMedia(candidate)) {
                     // 跳转到二级播放页：再取一次

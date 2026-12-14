@@ -165,7 +165,7 @@ curl -s http://127.0.0.1:18080/api/info
 | --- | --- | --- | --- |
 | 1 | ~~桌面执行层未落地~~ **已关闭** | 四类源落库后会注册 idj1 虚拟插件，JS/模块走沙箱，py 走子进程，XBPQ 走侧车 | 桌面侧车已随包分发（`scripts/fetch-compat-sidecar.sh` + 打包脚本 + CI Go 1.26）；iOS/Android 原生执行层仍未做 |
 | ~~2~~ | ~~侧车没有 py~~ **已关闭** | 桌面 py 源可用；没有运行时是显式 `unsupported` | 见 `PY_HOST_ZH.md`：随包裁剪 CPython（20.6 MB / 9.1 MB）、一条命令复现、8 项自检 |
-| 3 | XBPQ 引擎只有 Dart 侧没有规则执行 | 判定能过，规则跑不了 | 直接搬 wrxbpq `internal/xbpq`（Go）作侧车能力；三端再按语言移植 |
+| 3 | ~~XBPQ 引擎只有 Dart 侧没有规则执行~~ **已关闭（iOS 待编译验证）** | 判定能过，规则跑不了 | 照 wrxbpq `internal/xbpq` 的语义在端上重写：Android `core/compat/Xbpq*.kt` 本机 10 例全绿；iOS `STV/Compat/Xbpq*.swift` 同用例对拍（`STVTests/XbpqEngineTests.swift`），抓取复用宿主 `httpRequest`，Mac 上跑一次 `xcodebuild test` 即可闭合 |
 | 4 | iDuanJu 三端的类型还没加 `kind` | 前缀分派靠字符串，易错 | S2 时先改模型（`ADAPTER_ZH.md §3.2/§4.2`） |
 | 5 | 模块 host 只有 P0 组清单，没有实现 | 商店模块大约 8 成可跑，剩余 2 成依赖 P1 | 按 `HOST_API_ZH.md §9` 两周节奏推进 |
 | ~~6~~ | ~~四端探测器的编译验证未做~~ **已关闭（Swift 除外）** | Rust / Kotlin 已本机实跑 357 项，CI 也接上了；Swift 仍只有 `STVTests` 里那份测试和 ios 任务的编译 | Swift 侧找台 Mac 跑一次 `xcodebuild test` 即可彻底闭合 |

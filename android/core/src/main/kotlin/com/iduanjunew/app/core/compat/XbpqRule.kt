@@ -33,8 +33,9 @@ class XbpqRule internal constructor(
         if (value.isEmpty()) {
             for (alt in listOf("分类url", "分类Url", "搜索url")) {
                 val category = field(alt)
+                // 路径要保留：MacCMS 站点根在 `/index.php/...`，只取 host 会让详情/列表的相对路径解析全错
                 if (category.startsWith("http")) {
-                    value = hostOrigin(category)
+                    value = category
                     break
                 }
             }

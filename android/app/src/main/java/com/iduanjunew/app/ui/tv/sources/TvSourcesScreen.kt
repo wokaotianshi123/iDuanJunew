@@ -125,6 +125,8 @@ private suspend fun install(
         onSuccess = { pasted ->
             when (pasted) {
                 is PluginStore.Pasted.Plugin -> toast.show("已安装「${pasted.rec.name}」${pasted.rec.version}")
+                is PluginStore.Pasted.Compat ->
+                    toast.show("已导入兼容源 ${pasted.count} 个（${pasted.kind}），已注册为可播放插件")
                 is PluginStore.Pasted.Subscription -> {
                     toast.show("已添加订阅「${pasted.sub.name}」（共 ${pasted.sub.plugins.size} 个插件）")
                     openSubscriptionPicker(pasted.sub, host, scope, toast)

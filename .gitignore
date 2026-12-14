@@ -52,3 +52,5 @@ xcuserdata/
 
 # IDE (IntelliJ/Android Studio) Kotlin output kept alongside sources
 /android/core/bin/
+__pycache__/
+*.pyc

@@ -139,7 +139,8 @@ final class PluginHostContext: @unchecked Sendable {
                 if let compat {
                     caps.insert("compat")
                     if compat.pyAvailable { caps.insert("compat.py") }
-                    if compat.xbpqAvailable { caps.insert("compat.xbpq") }
+                    // XBPQ 由 Swift 规则引擎提供，与 py 运行时无关（无 Python 版本也能跑）。
+                    if xbpqRunner.available { caps.insert("compat.xbpq") }
                 }
                 return .success(try out(caps.contains(str("cap"))))
             case "http.request": return .success(try out(try httpRequest(a)))
@@ -375,14 +376,47 @@ final class PluginHostContext: @unchecked Sendable {
         return value ?? NSNull()
     }
 
+    /// XBPQ 规则引擎：跟宿主实例走（每次插件调用一个宿主），抓取复用 [httpRequest]，
+    /// 所以域名白名单、UA、Cookie、限流、Cloudflare 处理与 js 源完全一致 —— 规则引擎
+    /// 不允许自建 HTTP 通道，否则白名单形同虚设。
+    private lazy var xbpqRunner = XbpqEngine { [weak self] spec, referer, headers in
+        guard let host = self else {
+            throw PluginError.runtime(code: "E_XBPQ", message: "宿主已释放")
+        }
+        return try host.xbpqFetch(spec, referer, headers)
+    }
+
     private func compatXbpq(_ a: [String: Any]) throws -> Any {
-        guard let compat else { throw PluginError.runtime(code: "E_UNSUPPORTED", message: "本端未接入兼容层执行器") }
-        guard compat.xbpqAvailable else { throw PluginError.runtime(code: "E_XBPQ_UNSUPPORTED", message: "本版本未包含 XBPQ 规则引擎") }
+        guard compat != nil else { throw PluginError.runtime(code: "E_UNSUPPORTED", message: "本端未接入兼容层执行器") }
+        guard xbpqRunner.available else { throw PluginError.runtime(code: "E_XBPQ_UNSUPPORTED", message: "本版本未包含 XBPQ 规则引擎") }
         let rule = a["rule"] as? String ?? ""
         guard !rule.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw PluginError.runtime(code: "E_XBPQ", message: "XBPQ 规则为空")
         }
-        return try compat.xbpq(rule: rule, name: a["name"] as? String ?? "兼容源", payload: a) ?? NSNull()
+        return try xbpqRunner.run(ruleText: rule, name: a["name"] as? String ?? "兼容源", payload: a)
+    }
+
+    /// XBPQ 规则的抓取出口：`spec` 形如 `url` 或 `url;post;body`，返回**已按页面
+    /// charset 解码**的文本（GBK 站点不转码，后面所有截取都是乱码）。
+    private func xbpqFetch(_ spec: String, _ referer: String, _ headers: [String: String]) throws -> String {
+        let parts = spec.components(separatedBy: ";")
+        let address = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
+        if address.isEmpty { throw PluginError.runtime(code: "E_XBPQ", message: "规则地址为空") }
+        let post = parts.count > 1 && parts[1].trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "post"
+        var outHeaders = headers
+        func has(_ name: String) -> Bool {
+            outHeaders.keys.contains { $0.caseInsensitiveCompare(name) == .orderedSame }
+        }
+        if !referer.isEmpty && !has("Referer") { outHeaders["Referer"] = referer }
+        if post && !has("Content-Type") { outHeaders["Content-Type"] = "application/x-www-form-urlencoded" }
+        var req: [String: Any] = ["url": address, "headers": outHeaders, "responseType": "text"]
+        if post {
+            req["method"] = "POST"
+            req["body"] = parts.count > 2 ? parts[2...].joined(separator: ";") : ""
+            req["bodyType"] = "text"
+        }
+        let response = try httpRequest(req)
+        return (response["body"] as? String) ?? ""
     }
 
     /// py 源的宿主回调（桌面 `py_host_exec` 的 iOS 等价）。`_idj_http` / `Crypto` shim
