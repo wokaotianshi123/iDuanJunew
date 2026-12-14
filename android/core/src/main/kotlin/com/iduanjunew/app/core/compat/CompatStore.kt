@@ -125,7 +125,9 @@ class CompatStore(private val root: File) {
             CompatDetect.Carrier.JsSubscriptionZip, CompatDetect.Carrier.PySubscriptionZip -> {
                 val kind = if (result.kind == CompatDetect.CompatKind.Py) "py" else "js"
                 val ext = if (kind == "py") "py" else "js"
-                val rows = Subscription.entries(String(payload, Charsets.UTF_8))
+                // origin 形如 `url:https://…/xiaoguo.json`：订阅条目常写相对路径，要按清单目录拼。
+                val subBase = origin.removePrefix("url:").takeIf { it.startsWith("http") } ?: ""
+                val rows = Subscription.entries(String(payload, Charsets.UTF_8), subBase)
                 if (rows.isEmpty()) throw PluginError("E_UNRECOGNIZED", "订阅里没有可导入的源条目")
                 for (row in rows) {
                     val body = try {
@@ -631,12 +633,18 @@ internal object XbpqBatch {
 internal object Subscription {
     data class Entry(val name: String, val url: String)
 
-    fun entries(text: String): List<Entry> {
+    /**
+     * 订阅条目解析。`baseUrl` 是订阅清单自身的地址：真实订阅普遍写**相对路径**
+     * （小果的 `xiaoguo.json` 就是 `".\\hongguo.js"` 这种 Windows 反斜杠形态），
+     * 必须按清单目录拼成绝对地址，否则整份订阅会被判成「没有可导入的源条目」。
+     */
+    fun entries(text: String, baseUrl: String = ""): List<Entry> {
         val root = runCatching { org.json.JSONTokener(text).nextValue() }.getOrNull() ?: return emptyList()
         val out = ArrayList<Entry>()
         fun addRow(obj: JSONObject) {
-            val url = listOf("url", "address", "src", "path", "script", "link")
-                .map { obj.optString(it, "") }.firstOrNull { it.startsWith("http") } ?: return
+            val raw = listOf("url", "address", "src", "path", "script", "link")
+                .map { obj.optString(it, "") }.firstOrNull { it.isNotBlank() } ?: return
+            val url = absolute(baseUrl, raw) ?: return
             out += Entry(obj.optString("name", obj.optString("id", url.substringAfterLast('/'))), url)
         }
         fun walk(value: Any?) {
@@ -644,7 +652,7 @@ internal object Subscription {
                 is JSONArray -> value.forEach { item ->
                     when (item) {
                         is JSONObject -> addRow(item)
-                        is String -> if (item.startsWith("http")) out += Entry(item.substringAfterLast('/'), item)
+                        is String -> absolute(baseUrl, item)?.let { out += Entry(it.substringAfterLast('/'), it) }
                     }
                 }
                 is JSONObject -> {
@@ -656,5 +664,21 @@ internal object Subscription {
         }
         walk(root)
         return out.distinctBy { it.url }
+    }
+
+    /**
+     * 条目地址 → 绝对地址。已经是 http(s) 的原样返回；相对路径按 [baseUrl] 的目录拼。
+     * `.\x.js` / `./x.js` / `x.js` 三种写法等价（Windows 反斜杠统一成正斜杠）。
+     */
+    private fun absolute(baseUrl: String, raw0: String): String? {
+        val raw = raw0.trim()
+        if (raw.isEmpty()) return null
+        if (raw.startsWith("http://") || raw.startsWith("https://")) return raw
+        if (raw.startsWith("data:")) return null
+        if (baseUrl.isEmpty()) return null
+        val rel = raw.replace('\\', '/').removePrefix("./").trimStart('/')
+        if (rel.isEmpty()) return null
+        val dir = baseUrl.substringBefore('?').substringBefore('#').substringBeforeLast('/', "")
+        return if (dir.isEmpty()) rel else "$dir/$rel"
     }
 }
