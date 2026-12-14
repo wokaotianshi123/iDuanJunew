@@ -9,6 +9,7 @@ import '../theme/doodle_kit.dart';
 import '../theme/idj_theme.dart';
 import 'builtin_subscription_chips.dart';
 import 'desktop_chrome.dart';
+import '../core/import_extensions.dart';
 
 /// Unified Modal for adding Plugins, Subscriptions, Local Bundles/Backups, or MacCMS Sites.
 class AddPluginOrCmsDialog extends StatefulWidget {
@@ -76,8 +77,10 @@ class _AddPluginOrCmsDialogState extends State<AddPluginOrCmsDialog> {
 
   Future<void> _pickFile() async {
     final res = await FilePicker.platform.pickFiles(
-      type: Platform.isMacOS ? FileType.any : FileType.custom,
-      allowedExtensions: Platform.isMacOS ? null : ['idjplugin', 'idjbackup', 'json', 'js', 'm3u', 'm3u8'],
+      // macOS 的 file_picker 忽略扩展名清单，直接用 any；
+      // 其它平台按清单过滤（含 py / zip），选不到时可切「所有文件」。
+      type: Platform.isMacOS ? FileType.any : pickerTypeFor(false),
+      allowedExtensions: Platform.isMacOS ? null : pickerExtensionsFor(kImportExtensions, false),
     );
     final path = res?.files.single.path;
     if (path == null) return;
@@ -654,7 +657,7 @@ class _AddLiveSourceDialogState extends State<AddLiveSourceDialog> {
   Future<void> _pickFile() async {
     final res = await FilePicker.platform.pickFiles(
       type: Platform.isMacOS ? FileType.any : FileType.custom,
-      allowedExtensions: Platform.isMacOS ? null : ['m3u', 'm3u8', 'json', 'txt'],
+      allowedExtensions: Platform.isMacOS ? null : kM3uExtensions,
     );
     final path = res?.files.single.path;
     if (path == null) return;

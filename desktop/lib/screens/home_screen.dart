@@ -12,6 +12,7 @@ import '../theme/skeleton_kit.dart';
 import '../widgets/builtin_subscription_chips.dart';
 import '../widgets/desktop_chrome.dart';
 import 'detail_actor_screens.dart';
+import '../core/import_extensions.dart';
 
 class HomeScreen extends StatefulWidget {
   final AppController ctrl;
@@ -55,8 +56,10 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Future<void> _pickLocalPluginOrBackup() async {
     final res = await FilePicker.platform.pickFiles(
-      type: Platform.isMacOS ? FileType.any : FileType.custom,
-      allowedExtensions: Platform.isMacOS ? null : ['idjplugin', 'idjbackup', 'json', 'js', 'm3u', 'm3u8', 'mp4', 'mkv'],
+      // macOS 的 file_picker 忽略扩展名清单，直接用 any；
+      // 其它平台按清单过滤（含 py / zip），选不到时可切「所有文件」。
+      type: Platform.isMacOS ? FileType.any : pickerTypeFor(false),
+      allowedExtensions: Platform.isMacOS ? null : pickerExtensionsFor(kImportExtensions, false),
     );
     final path = res?.files.single.path;
     if (path != null) {

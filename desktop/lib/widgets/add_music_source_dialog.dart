@@ -5,6 +5,7 @@ import '../core/app_controller.dart';
 import '../theme/doodle_kit.dart';
 import '../theme/idj_theme.dart';
 import 'desktop_chrome.dart';
+import '../core/import_extensions.dart';
 
 /// Unified Modal Dialog for adding Music Sources:
 /// 0: Online URL / Subscription (.idjplugin / MusicFree plugins.json / LX .js)
@@ -125,7 +126,7 @@ class _AddMusicSourceDialogState extends State<AddMusicSourceDialog> {
   Future<void> _pickLocalFile() async {
     final res = await FilePicker.platform.pickFiles(
       type: Platform.isMacOS ? FileType.any : FileType.custom,
-      allowedExtensions: Platform.isMacOS ? null : ['idjplugin', 'js', 'json'],
+      allowedExtensions: Platform.isMacOS ? null : kImportExtensions,
     );
     final path = res?.files.single.path;
     if (path == null) return;

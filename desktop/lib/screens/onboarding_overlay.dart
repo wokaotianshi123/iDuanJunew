@@ -5,6 +5,7 @@ import '../core/app_controller.dart';
 import '../theme/doodle_kit.dart';
 import '../theme/idj_theme.dart';
 import '../widgets/desktop_chrome.dart';
+import '../core/import_extensions.dart';
 
 /// First-Launch Interactive Onboarding Guide (Obsidian Doodle 3-step modal):
 /// Step 0: Welcome & Zero-Builtin Shell Overview
@@ -30,8 +31,10 @@ class _OnboardingOverlayState extends State<OnboardingOverlay> {
 
   Future<void> _pickLocalFile() async {
     final res = await FilePicker.platform.pickFiles(
-      type: Platform.isMacOS ? FileType.any : FileType.custom,
-      allowedExtensions: Platform.isMacOS ? null : ['idjplugin', 'idjbackup', 'json', 'js', 'm3u', 'm3u8'],
+      // macOS 的 file_picker 忽略扩展名清单，直接用 any；
+      // 其它平台按清单过滤（含 py / zip），选不到时可切「所有文件」。
+      type: Platform.isMacOS ? FileType.any : pickerTypeFor(false),
+      allowedExtensions: Platform.isMacOS ? null : pickerExtensionsFor(kImportExtensions, false),
     );
     final path = res?.files.single.path;
     if (path != null) {
