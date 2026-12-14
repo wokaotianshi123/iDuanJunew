@@ -1,5 +1,19 @@
 # Android 进度
 
+## 2026-12-14 · 修 resources.include 回归（小说脚本 NPE 真因）
+
+- 上一轮挂 `shared/compat-js` 用的 `resources.include("compat-js/**")` 是 **全局过滤器**：它把
+  `core/src/main/resources` 一起筛掉，`novel-prelude.js`、`medusa_tables.bin` 不进 classpath，
+  表现是小说脚本大面积 `NullPointerException`（`NovelScript.prelude` 取不到资源）—— 编译、打包全绿，
+  只有跑测试才暴露。
+- 改为 `Sync` 任务搬进 `build/generated/compat-js-res/compat-js` 再挂资源根：目录名保留
+  （`CompatRuntime` 读 `/compat-js/<name>`），且不碰 `src/main/resources`。
+- 新增 `CompatResourcesTest`：断言 `/compat-js/*.js`、`/novel-prelude.js`、`/medusa_tables.bin`
+  同时在 classpath，谁再动 resources 配置先炸这里。
+- 验证：`:core:test` 全量从基线 **42 失败 → 22 失败**，失败集合是基线的子集（零新增）；剩余 22 个
+  都是本地代理把 `steamcdn-a.akamaihd.net` 解析到内网触发 SSRF 拦截，CI 正常网络不复现。
+  `:app:assembleRelease` 带 Python / 不带 Python 两种变体均 BUILD SUCCESSFUL。
+
 ## 2026-12-14 · 构建修复 + XBPQ 测试闭环
 
 - **CI 打包失败已定位并修复**（`:app:assembleRelease` 停在 `:app:compileReleaseKotlin`）：
